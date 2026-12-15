@@ -251,7 +251,7 @@ export interface CloakBrowserDiagnosticsGeoIp {
 }
 
 export interface CloakBrowserDiagnosticsFonts {
-  /** Linux-only persona font probes: null means the probe could not run. */
+  /** Linux and Windows font probes: null means the probe could not run; macOS counts are Linux-only. */
   windows?: [present: number, total: number] | null;
   office?: [present: number, total: number] | null;
   macos?: [present: number, total: number] | null;

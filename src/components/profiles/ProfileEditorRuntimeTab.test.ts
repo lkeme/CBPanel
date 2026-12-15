@@ -32,15 +32,14 @@ test("the launch section carries viewport, color mode and watermark", () => {
   assert.equal(html.includes("指纹联动与行为"), false);
 });
 
-// The size only exists in fixed mode: native passes no viewport at all, so the default profile (native)
-// shows no size pair and a fixed one does.
-test("the window size only exists in fixed viewport mode", () => {
+// The size pair exists only when the user selects a custom window size.
+test("the window size inputs only exist in fixed mode", () => {
   const native = renderTab(defaultProfile());
-  assert.equal(native.includes(t("form.windowSize")), false);
+  assert.equal((native.match(/min="320" type="number"/g) ?? []).length, 0);
   const fixed = renderTab(defaultProfile({
     viewport: { ...defaultProfile().viewport, mode: "fixed" },
   }));
-  assert.match(fixed, new RegExp(escapeRegExp(t("form.windowSize"))));
+  assert.equal((fixed.match(/min="320" type="number"/g) ?? []).length, 2);
 });
 
 // Preset cards share one shape: the badge is a corner label outside the title/body stack, and the
@@ -100,8 +99,4 @@ function renderTab(draft: BrowserProfile, overrides: {
 /** zh-CN is statically imported, so translate resolves synchronously and the assertions read as user-visible text. */
 function t(key: TranslationKey, params?: Record<string, string | number>): string {
   return translate("zh-CN", key, params);
-}
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }

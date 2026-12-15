@@ -39,7 +39,6 @@ import {
   snapshotToMarkdown,
   updateDetectionCheck,
   validateStartUrl,
-  viewportRewritesScreen,
 } from "./profile";
 import type { BrowserProfile, LocalizedText } from "./profile";
 import { buildWatermarkScript } from "./watermark";
@@ -703,6 +702,16 @@ test("parseProxyUrlInput rejects unsupported or incomplete proxy URLs", () => {
   assert.equal(parseProxyUrlInput("socks4://proxy.example.com:1080"), undefined);
   assert.equal(parseProxyUrlInput("socks5h://proxy.example.com:1080"), undefined);
   assert.equal(parseProxyUrlInput(""), undefined);
+});
+
+test("proxy credentials accept raw percent signs and preserve already encoded values", () => {
+  for (const scheme of ["http", "socks5"] as const) {
+    for (const password of ["100%sure", "100%25sure"]) {
+      const parsed = parseProxyUrlInput(`${scheme}://user:${password}@proxy.example.com:8080`);
+      assert.equal(parsed?.password, "100%sure");
+      assert.equal(proxyUrlFromParts(parsed!), `${scheme}://user:100%25sure@proxy.example.com:8080`);
+    }
+  }
 });
 
 test("proxyUrlFromParts builds canonical proxy URLs", () => {
@@ -1697,14 +1706,10 @@ test("every preset leaves the identity to the wrapper", () => {
   assert.equal(throwaway.fingerprint.seed, "");
 });
 
-test("a fixed viewport is reported as screen-rewriting, native is not", () => {
+test("a fixed window size is generated without viewport emulation", () => {
   const base = defaultProfile();
-  assert.equal(viewportRewritesScreen({ mode: "native" }), false);
-  assert.equal(viewportRewritesScreen({ mode: "fixed" }), true);
-
-  // Any size is launchable: the notice describes device-metrics emulation, it is not a validation rule.
   const big = defaultProfile({ viewport: { ...base.viewport, mode: "fixed", width: 8000, height: 1080 } });
-  assert.doesNotThrow(() => buildLaunchPreview(big));
+  assert.ok((buildLaunchPreview(big).options.args as string[]).includes("--window-size=8000,1080"));
   assert.equal(preflightProfile(big).items.find((item) => item.id === "viewport")?.severity, "pass");
 });
 

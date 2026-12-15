@@ -1,10 +1,11 @@
 [package]
 name = "cbpanel"
-version = "1.0.20"
+version = "1.0.21"
 description = "CBPanel desktop shell"
 authors = ["CBPanel"]
 edition = "2021"
 rust-version = "1.90.0"
+resolver = "3"
 
 [lib]
 name = "cbpanel_lib"

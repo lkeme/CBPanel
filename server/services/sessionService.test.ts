@@ -3929,6 +3929,18 @@ test("a launch refused for a licence reason carries the licence code", async () 
   assert.equal(denied?.message, "许可证已过期");
 });
 
+test("exit 78 reports an unreachable licence server instead of an invalid key", async () => {
+  const { CloakBrowserLicenseError } = await import("cloakbrowser");
+  const service = new FailingRuntimeSessionService({
+    browserDataDir: "data/browser-data-test",
+    readBinaryInfo: async () => ({ installed: true, binaryPath: "C:/fake/chrome.exe", version: "test" }),
+  }, new CloakBrowserLicenseError("CloakBrowser Pro: couldn't verify your license (license server unreachable or a connection problem)."));
+  const denied = await service.launchProfile(defaultProfile({ id: "license-unreachable-test" })).then(
+    () => undefined, (error: Error & { code?: string }) => error,
+  );
+  assert.equal(denied?.code, "BROWSER_CORE_LICENSE_UNREACHABLE");
+});
+
 test("pre-launch license validation aborts from CloakBrowser 0.5.10 carry the licence code", async () => {
   const messages = [
     "CloakBrowser Pro: license key is invalid or expired (plan=unknown). Check CLOAKBROWSER_LICENSE_KEY, or unset it to use the free binary.",

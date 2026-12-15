@@ -26,7 +26,7 @@
 | `CLOAKBROWSER_AUTO_UPDATE` | `true` | `false` | 面板接管内核的安装、更新与回滚；允许 wrapper 自行更新会让版本与面板记录不一致。显式发起更新时会临时置回 `true`。 | `server/services/binaryService.ts` |
 | `CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS` | `5` | `20` | 住宅代理首次 GeoIP 探测常超过 5 秒；可在浏览器内核设置的自定义环境变量中调回。 | `server/services/binaryService.ts`、`src/shared/settings.ts` |
 | 启动方式 | `headless: true` | 可见窗口，且无绕过入口 | 面板没有 CDP/截图入口，无头会话既不可见也不可操作；上游反检测推荐配置本身也是 `headless=False`。`launchOptions` 不再接受 `headless`（见下方白名单一行），编辑器里已没有任何途径让启动变成无头。 | `src/shared/profile.ts`（`defaultProfile`） |
-| `launchOptions` / `contextOptions` | wrapper 原样转发的自由对象 | `launchOptions` 改为白名单（`timeout`、`slowMo`、`downloadsPath`、`tracesDir`）；`contextOptions` 拒绝面板或 wrapper 已接管的五个键 | `launchOptions` 的键是**替换**而非补充——`args` 会把整份生成的指纹参数换掉——且每个键面板都有对应控件。`contextOptions` 的 `viewport`/`userAgent`/`colorScheme` 由面板字段写入，`locale`/`timezoneId` 会被 wrapper 剥离。两者在解析阶段即报错，启动形状不会与编辑器显示不一致。 | `src/shared/profile.ts`（`parseOptionalJsonObject`、`LAUNCH_OPTION_ALLOWED_KEYS`、`CONTEXT_OPTION_PANEL_OWNED_KEYS`） |
+| `launchOptions` / `contextOptions` | wrapper 原样转发的自由对象 | `launchOptions` 改为白名单（`timeout`、`slowMo`、`downloadsPath`、`tracesDir`）；`contextOptions` 拒绝面板或 wrapper 已接管的五个键 | `launchOptions` 的键是**替换**而非补充——`args` 会把整份生成的指纹参数换掉。wrapper 拒绝固定 `viewport`，`userAgent`/`colorScheme` 由面板字段写入，`locale`/`timezoneId` 会被 wrapper 剥离。两者在解析阶段即报错，启动形状不会与编辑器显示不一致。 | `src/shared/profile.ts`（`parseOptionalJsonObject`、`LAUNCH_OPTION_ALLOWED_KEYS`、`CONTEXT_OPTION_PANEL_OWNED_KEYS`） |
 | 运行器 | 三个 launch API | `launchPersistentContext` / `launchContext` | 面板模型是一个环境对应一个 profile 会话，只需要 BrowserContext；持久模式的扩展加载与登录保持依赖真实 user data dir。 | `src/shared/profile.ts`（`buildLaunchPreview`） |
 | `humanize` | `false` | 每次启动都为 `true`，使用上游 `default` 预设且不传覆盖值 | 面板只打开、导航与注入，从不驱动拟人化层所补丁的元素交互；因此 preset 与 `humanConfig` 只会去调一段本次启动根本不执行的代码。两者都不再暴露——此外未知 preset 会让 wrapper 在浏览器进程已存在之后抛错。 | `src/shared/profile.ts`（`buildLaunchPreview`） |
 | Stealth args | 有开关 | 无开关，恒为缺省开启 | 面板内不存在需要关闭默认隐身参数的场景；关闭会连带停用 `.cloakbrowser-seed` 的读写，使持久环境每次启动都变成新身份，而这正是面板要避免的状态。 | `src/shared/profile.ts`（`buildLaunchPreview`） |
@@ -43,7 +43,6 @@
 | --- | --- | --- |
 | 环境水印（`watermark`） | 关闭 | 在每个页面注入一个可检测的 DOM 节点，用于区分多开窗口；`banner` / `enhanced` 两种样式都会留下可被关联的信号。 |
 | 语音列表裁剪（`voices`） | 开启 | 把 `speechSynthesis.getVoices()` 裁剪为宿主列表的稳定子集；否则每个环境都返回同一份语音表，声明 macos/linux 的环境出现 Windows 语音会穿帮。与内核自带的语音表可能重叠。 |
-| 无代理时的 GeoIP | 跟随本机出口 | 上游的 `geoip` 面向代理场景；未配置代理时面板仍走一次出口探测，跟随本机公网出口推导时区与语言。 |
 | 身份回显与重置 | — | Seed 是只读回显（位于编辑器左侧 tabs 底部，跨页常驻），不是可输入项；`重置身份` 删除用户数据目录中的 `.cloakbrowser-seed`，下次启动生成新身份。 |
 | 面板自更新检查 | 启动时检查一次（24h TTL），结果落 `appUpdate.lastUpdateCheck` | 只检查与提示，不下载、不安装：读取 Release 资产 `app-update-manifest.json`，与 `package.json#version` 比对；有更新时侧边栏设置齿轮显示圆点，关于页提供安装包直链。检查无开关，24h TTL 即上限。 | `server/services/appUpdateService.ts`、`src/shared/appUpdate.ts` |
 | 授权路由派生 | — | 见上表 `--license-route` 一行。 |
@@ -57,6 +56,8 @@
 上游文档把 emoji / CJK / Windows 字体缺失列为代理、GeoIP 和可见窗口都正确之后最常见的被拦原因。
 运行前检查会读取 `fc-list`，缺少字体时给出 warn；需要时安装 `fonts-noto-color-emoji`、`fonts-noto-cjk`
 与 Windows 兼容字体，或设置 `CLOAKBROWSER_SUPPRESS_FONT_WARNING=1`（仅在已接受该取舍时）。
+
+Windows 上的运行前检查还会检测系统与 Office 字体；无法读取字体列表时单独提示，不当作字体缺失。
 
 ### 版本门槛
 

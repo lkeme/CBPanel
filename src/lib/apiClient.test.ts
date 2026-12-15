@@ -51,6 +51,11 @@ test("a licence denial keeps upstream's reason and adds where to fix it", () => 
   assert.equal(message, t("toast.launchLicenseDenied", { reason: UPSTREAM_REASON }));
 });
 
+test("an unreachable licence server shows network guidance", () => {
+  const denial: ApiError = Object.assign(new Error(UPSTREAM_REASON), { code: "BROWSER_CORE_LICENSE_UNREACHABLE" });
+  assert.equal(launchErrorMessage(denial, t), t("toast.launchLicenseUnreachable", { reason: UPSTREAM_REASON }));
+});
+
 // An over-cap seat is not a key problem: pointing at the licence field sends the operator to a setting that
 // is already correct, so the session-limit code carries its own guidance.
 test("an over-cap licence denial points at the running sessions instead of the key", () => {

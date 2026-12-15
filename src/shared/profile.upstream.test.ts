@@ -73,17 +73,50 @@ test("invalid upstream options block launch and identify the field in preflight 
   assert.ok((buildLaunchPreview(defaultProfile({ fingerprint: { ...base.fingerprint, maxTouchPoints: "0" } })).options.args as string[]).includes("--fingerprint-max-touch-points=0"));
 });
 
-test("native viewport leaves the option to CloakBrowser so it can maximize", () => {
+test("native and stored fixed profiles follow the window in both launch modes", () => {
   const base = defaultProfile();
   const nativeOptions = buildLaunchPreview(defaultProfile({ viewport: { ...base.viewport, mode: "native" } })).options;
-  // Upstream adds --start-maximized only when no viewport was passed, and its context builder already
-  // defaults to viewport: null. An explicit null here suppressed that default.
   assert.equal("viewport" in nativeOptions, false);
+  assert.equal((nativeOptions.args as string[]).some((arg) => arg.startsWith("--window-size=")), false);
+  for (const mode of ["persistent", "ephemeral"] as const) {
+    const profile = defaultProfile({ mode, viewport: { ...base.viewport, mode: "fixed", width: 1440, height: 900 } });
+    const fixedOptions = buildLaunchPreview(profile).options;
+    assert.equal("viewport" in fixedOptions, false);
+    assert.ok((fixedOptions.args as string[]).includes("--window-size=1440,900"));
+    assert.ok(generateLaunchCode(profile).includes("--window-size=1440,900"));
+  }
+});
 
-  const fixedOptions = buildLaunchPreview(defaultProfile({
-    viewport: { ...base.viewport, mode: "fixed", width: 1440, height: 900 },
-  })).options;
-  assert.deepEqual(fixedOptions.viewport, { width: 1440, height: 900 });
+test("locale lists reach the wrapper and invalid list members are rejected", () => {
+  const base = defaultProfile();
+  const profile = defaultProfile({ fingerprint: { ...base.fingerprint, locale: "en-US, zh-CN" } });
+  assert.equal(buildLaunchPreview(profile).options.locale, "en-US,zh-CN");
+  for (const locale of ["en-US,", ",en-US", "en-US,not a tag"]) {
+    assert.throws(() => buildLaunchPreview(defaultProfile({ fingerprint: { ...base.fingerprint, locale } })), /Locale must/);
+  }
+});
+
+test("the installed wrapper accepts the migrated window and locale launch options", async () => {
+  const { buildContextOptions, buildLaunchOptions } = await import("cloakbrowser");
+  const previous = process.env.CLOAKBROWSER_BINARY_PATH;
+  process.env.CLOAKBROWSER_BINARY_PATH = "C:/fixture/chrome.exe";
+  try {
+    const base = defaultProfile();
+    const profile = defaultProfile({
+      viewport: { ...base.viewport, mode: "fixed", width: 1440, height: 900 },
+      runtime: { ...base.runtime, geoip: false },
+      fingerprint: { ...base.fingerprint, locale: "en-US,zh-CN" },
+    });
+    const options = buildLaunchPreview(profile).options as Parameters<typeof buildContextOptions>[0];
+    assert.equal(buildContextOptions(options).viewport, null);
+    const launch = await buildLaunchOptions(options, "fixture-status-file");
+    assert.ok(launch.args?.includes("--window-size=1440,900"));
+    assert.ok(launch.args?.includes("--fingerprint-locale=en-US,zh-CN"));
+    assert.equal(launch.args?.includes("--start-maximized"), false);
+  } finally {
+    if (previous === undefined) delete process.env.CLOAKBROWSER_BINARY_PATH;
+    else process.env.CLOAKBROWSER_BINARY_PATH = previous;
+  }
 });
 
 test("the seed-derived overrides are gone from the generated args and from stored rows", () => {

@@ -81,6 +81,11 @@ function scenarios(): Scenario[] {
       environment: { binaryInstalled: true },
     },
     {
+      label: "font listing unavailable",
+      profile: base(),
+      environment: { binaryInstalled: true, fontCheck: { missing: [], unavailable: true } },
+    },
+    {
       label: "missing core license",
       profile: base(),
       environment: { binaryInstalled: true, licenseRequired: true },

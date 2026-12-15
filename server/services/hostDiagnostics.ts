@@ -44,13 +44,6 @@ function nonEmpty(value: string | undefined): string | undefined {
 }
 
 /**
- * Font families the upstream docs name as the most common block cause once proxy, GeoIP and headed
- * mode are correct: emoji, CJK, and the Windows-compatible set a `windows` persona reports.
- *
- * Linux is the host the docs single out. macOS and Windows ship these families, so the probe returns
- * `undefined` there rather than paying a tool call for a list that is always present.
- */
-/**
  * The eight Windows families the docs name for a `windows` persona, plus the emoji/CJK baseline every
  * persona needs. The docs single the missing-Windows-font case out as the most common block cause once
  * proxy, GeoIP and headed mode are correct.
@@ -67,6 +60,15 @@ const WINDOWS_PERSONA_FONT_FAMILIES = [
   "Consolas",
   "Courier New",
 ] as const;
+
+// The same supplemental Office families reported by cloakbrowser info.
+const OFFICE_FONT_FAMILIES = [
+  "MT Extra", "Century", "Century Gothic", "MS Reference Specialty", "Wingdings 2",
+  "Wingdings 3", "Book Antiqua", "Bookshelf Symbol 7", "Monotype Corsiva", "Bookman Old Style",
+] as const;
+const WINDOWS_FONT_LIST_PS = "Add-Type -AssemblyName System.Drawing; (New-Object System.Drawing.Text.InstalledFontCollection).Families.Name";
+let windowsFontListing: Promise<string | undefined> | undefined;
+let windowsFontListingAt = 0;
 
 /** The Mac families `cloakbrowser info` reports for a `macos` persona. */
 const MACOS_PERSONA_FONT_FAMILIES = [
@@ -94,26 +96,31 @@ export function effectiveFontPersona(
 
 export async function checkRequiredFonts(
   persona: FontPersona = "windows",
-): Promise<{ missing: string[]; detail?: string } | undefined> {
-  // Linux is the host the docs single out, and the only one with fontconfig to query. macOS and Windows
-  // ship their own persona fonts, so there is nothing this probe could add there.
-  if (process.platform !== "linux") return undefined;
-  const listing = await runTool("fc-list", [":", "family"]);
+  options: { platform?: NodeJS.Platform; listFonts?: () => Promise<string | undefined> } = {},
+): Promise<{ missing: string[]; unavailable?: boolean } | undefined> {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "linux" && platform !== "win32") return undefined;
+  if (!options.listFonts && platform === "win32" && (!windowsFontListing || Date.now() - windowsFontListingAt > 30000)) {
+    windowsFontListingAt = Date.now();
+    windowsFontListing = runTool("powershell", ["-NoProfile", "-Command", WINDOWS_FONT_LIST_PS], 15000);
+  }
+  const listing = options.listFonts ? await options.listFonts() : platform === "win32"
+    ? await windowsFontListing
+    : await runTool("fc-list", [":", "family"]);
   if (listing === undefined) {
-    return {
-      missing: [],
-      detail: "未找到 fc-list（fontconfig），无法检查 emoji / CJK / Windows 字体；字体缺失是常见的被拦原因。",
-    };
+    return { missing: [], unavailable: true };
   }
   const families = listing.toLowerCase();
-  const required = persona === "macos" ? MACOS_PERSONA_FONT_FAMILIES : WINDOWS_PERSONA_FONT_FAMILIES;
+  const required = platform === "win32"
+    ? [...WINDOWS_PERSONA_FONT_FAMILIES.slice(2), ...OFFICE_FONT_FAMILIES]
+    : persona === "macos" ? MACOS_PERSONA_FONT_FAMILIES : WINDOWS_PERSONA_FONT_FAMILIES;
   const missing = required.filter((family) => !families.includes(family.toLowerCase()));
   return missing.length > 0 ? { missing: [...missing] } : { missing: [] };
 }
 
-function runTool(command: string, args: string[]): Promise<string | undefined> {
+function runTool(command: string, args: string[], timeout = 2000): Promise<string | undefined> {
   return new Promise((resolve) => {
-    execFile(command, args, { timeout: 2000 }, (error, stdout) => {
+    execFile(command, args, { timeout, maxBuffer: 16 * 1024 * 1024, windowsHide: true }, (error, stdout) => {
       resolve(error ? undefined : nonEmpty(stdout));
     });
   });

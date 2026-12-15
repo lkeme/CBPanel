@@ -2916,11 +2916,14 @@ function pushSessionEvent(session: RunningSession, level: SessionEvent["level"],
 // same operator action in CBPanel, so they gain one code that points at the core settings. An over-cap
 // seat is the exception: the key is fine, so the remedy is freeing a session rather than editing one.
 const SESSION_LIMIT_DENIAL_RE = /session limit reached|exitCode=76\b|Code:\s*76\b/;
+const LICENSE_UNREACHABLE_RE = /couldn't verify your license|process did exit:\s*exitCode=78\b|Failed to launch the browser process:\s*Code:\s*78\b|exited with (?:exit )?code 78\b/i;
 
 async function licenseDenialError(error: unknown): Promise<unknown> {
   if (!(await isLicenseDenial(error))) return error;
   const code = SESSION_LIMIT_DENIAL_RE.test((error as Error).message)
     ? "BROWSER_CORE_LICENSE_SESSION_LIMIT"
+    : LICENSE_UNREACHABLE_RE.test((error as Error).message)
+      ? "BROWSER_CORE_LICENSE_UNREACHABLE"
     : "BROWSER_CORE_LICENSE_DENIED";
   return Object.assign(error as Error, { status: 409, code });
 }

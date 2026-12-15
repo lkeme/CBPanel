@@ -343,6 +343,7 @@ const LAUNCH_ERROR_KEYS: Record<string, TranslationKey> = {
   // The reason is upstream's, and it is the only accurate account of why the core refused; the key wraps it
   // with where to act, which the reason alone cannot say.
   BROWSER_CORE_LICENSE_DENIED: "toast.launchLicenseDenied",
+  BROWSER_CORE_LICENSE_UNREACHABLE: "toast.launchLicenseUnreachable",
   // An over-cap seat is not a key problem: the remedy is closing a running session, so it must not send the
   // operator to the licence field.
   BROWSER_CORE_LICENSE_SESSION_LIMIT: "toast.launchLicenseSessionLimit",

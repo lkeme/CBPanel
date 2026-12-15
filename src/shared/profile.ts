@@ -144,19 +144,6 @@ export interface ViewportSettings {
   colorScheme: ColorScheme;
 }
 
-/**
- * A fixed viewport is not merely a window size: Playwright's device-metrics emulation also rewrites
- * `screen.width/height` and `screen.availWidth/availHeight` to the requested geometry, so every
- * `screen`-reading probe sees the entered size instead of the display the core reports. Measured
- * against the private Chromium 156 build: `viewport: null` reports the real 2560x1440 display, while a
- * fixed 1280x720 reports 1280x720 (with matching `avail`) for the same seed. There is therefore no
- * size that can "contradict" the spoofed screen — the fixed viewport replaces it, and only the native
- * mode lets the page follow the window.
- */
-export function viewportRewritesScreen(viewport: Pick<ViewportSettings, "mode">): boolean {
-  return viewport.mode === "fixed";
-}
-
 export interface AdvancedSettings {
   launchOptionsJson: string;
   contextOptionsJson: string;
@@ -341,7 +328,7 @@ export interface ProfilePreflightEnvironment {
   extensionErrors?: Array<{ name: string; detail: string }>;
   extensionWarnings?: Array<{ name: string; detail: string }>;
   /** Font families the host is missing that the upstream docs call the most common block cause. */
-  fontCheck?: { missing: string[]; detail?: string };
+  fontCheck?: { missing: string[]; detail?: string; unavailable?: boolean };
   networkCheck?: NetworkCheckResult;
   /** Present only when the profile's proxy needs the Xray engine; absent means nothing was asked. */
   xrayEngine?: ProfilePreflightXrayEngine;
@@ -1029,8 +1016,7 @@ export function applyProfilePreset(profile: BrowserProfile, presetId: ProfilePre
       next.fingerprint.locale = next.fingerprint.locale || "zh-CN";
       next.fingerprint.webrtcIp = "off";
       next.runtime.geoip = false;
-      // Native, not a fixed 1920x947: upstream removed that headless viewport in 0.7.0, and a fixed
-      // viewport also suppresses the `--start-maximized` the wrapper adds when no size is given.
+      // Native leaves the window size to the wrapper, which opens it maximized.
       next.viewport.mode = "native";
       break;
 
@@ -1052,8 +1038,7 @@ export function applyProfilePreset(profile: BrowserProfile, presetId: ProfilePre
       next.startUrl = next.startUrl || DEFAULT_START_URL;
       // No seed here on purpose: a persistent profile stores its own seed, and an explicit one would
       // override that stored identity.
-      // Native, not fixed: a fixed viewport suppresses `--start-maximized`, which is the opposite of
-      // what a returning account wants a maximized window to look like.
+      // Native leaves the window maximized for returning accounts.
       next.viewport.mode = "native";
       next.viewport.colorScheme = "light";
       break;
@@ -1325,8 +1310,8 @@ export function parseProxyUrlInput(value: string): ProxyUrlParts | undefined {
       scheme,
       host: url.hostname,
       port: url.port,
-      username: decodeURIComponent(url.username),
-      password: decodeURIComponent(url.password),
+      username: decodeURIComponent(url.username.replace(/%(?![0-9A-Fa-f]{2})/g, "%25")),
+      password: decodeURIComponent(url.password.replace(/%(?![0-9A-Fa-f]{2})/g, "%25")),
     };
   } catch {
     return undefined;
@@ -1659,6 +1644,7 @@ export function buildFingerprintArgs(profile: BrowserProfile, extensionPaths: st
   pushFlag(args, "--fingerprint-search-engine", profile.runtime.searchEngine);
   pushFlag(args, "--license-route", licenseRouteFor(profile));
   pushFlag(args, "--fingerprint-storage-quota", fp.storageQuotaMb);
+  if (profile.viewport.mode === "fixed") args.push(`--window-size=${profile.viewport.width},${profile.viewport.height}`);
 
   if (fp.webrtcIp === "auto") args.push("--fingerprint-webrtc-ip=auto");
   if (fp.webrtcIp === "custom") pushFlag(args, "--fingerprint-webrtc-ip", fp.webrtcIpValue);
@@ -1756,8 +1742,8 @@ function upstreamOptionIssues(profile: BrowserProfile): Array<{ id: string; titl
   if (profile.fingerprint.timezone.trim() && !IANA_TIMEZONE_RE.test(profile.fingerprint.timezone.trim())) {
     issues.push({ id: "timezone-format", title: "form.timezone", detail: "error.timezoneFormat", target: "fingerprint", message: "Timezone must be an IANA name such as Asia/Shanghai." });
   }
-  if (profile.fingerprint.locale.trim() && !BCP47_LOCALE_RE.test(profile.fingerprint.locale.trim())) {
-    issues.push({ id: "locale-format", title: "form.locale", detail: "error.localeFormat", target: "fingerprint", message: "Locale must be a BCP 47 tag such as en-US or zh-CN." });
+  if (profile.fingerprint.locale.trim() && !profile.fingerprint.locale.split(",").every((locale) => BCP47_LOCALE_RE.test(locale.trim()))) {
+    issues.push({ id: "locale-format", title: "form.locale", detail: "error.localeFormat", target: "fingerprint", message: "Locale must be a BCP 47 tag or comma-separated list such as en-US,zh-CN." });
   }
   const engine = profile.runtime.searchEngine;
   let validEngine = typeof engine === "string" && ["", "google", "bing", "duckduckgo", "none"].includes(engine.trim());
@@ -1836,7 +1822,7 @@ export function buildLaunchPreview(
   if (proxyOption) options.proxy = proxyOption;
   if (args.length) options.args = args;
   if (profile.fingerprint.timezone.trim()) options.timezone = profile.fingerprint.timezone.trim();
-  if (profile.fingerprint.locale.trim()) options.locale = profile.fingerprint.locale.trim();
+  if (profile.fingerprint.locale.trim()) options.locale = profile.fingerprint.locale.split(",").map((locale) => locale.trim()).join(",");
   // The extension directories travel as the two Chromium switches `buildFingerprintArgs` emits, not as
   // the wrapper's `extensionPaths` option: see `extensionLoaderArgs` for why the switch pair — not the
   // option — is the part that decides whether an unpacked extension loads at all on Chromium 137+.
@@ -1844,13 +1830,7 @@ export function buildLaunchPreview(
   options.launchOptions = launchOptions;
 
   if (profile.viewport.userAgent.trim()) options.userAgent = profile.viewport.userAgent.trim();
-  // Native leaves the option absent on purpose. CloakBrowser adds --start-maximized only when no
-  // viewport was passed, and its own context builder already defaults to viewport: null; passing
-  // null here suppressed that default and left the window without either a fixed size or the
-  // maximized geometry the wrapper otherwise establishes.
-  if (profile.viewport.mode === "fixed") {
-    options.viewport = { width: profile.viewport.width, height: profile.viewport.height };
-  }
+  // The wrapper follows the window; fixed profiles now supply --window-size in generated args.
   options.colorScheme = profile.viewport.colorScheme;
   // `contextOptionsJson` stays in the same option: the wrapper forwards it to `new_context()`, so the
   // field keeps working exactly as it did before the launcher switch was removed.
@@ -2157,13 +2137,15 @@ export function preflightProfile(
 
   // The upstream docs name missing emoji/CJK/Windows fonts as the most common cause of blocks once
   // proxy, GeoIP and headed mode are right. The probe is host-level; only its result reaches here.
-  if (environment.fontCheck && environment.fontCheck.missing.length > 0) {
+  if (environment.fontCheck && (environment.fontCheck.missing.length > 0 || environment.fontCheck.unavailable)) {
     pushPreflight(items, {
       id: "host-fonts",
       category: "environment",
       severity: "warn",
       title: localizedText("preflightItem.hostFonts.title"),
-      detail: environment.fontCheck.detail
+      detail: environment.fontCheck.unavailable
+        ? localizedText("preflightItem.hostFonts.unavailable")
+        : environment.fontCheck.detail
         ? externalText(environment.fontCheck.detail)
         : localizedText("preflightItem.hostFonts.detail", { fonts: environment.fontCheck.missing.join(", ") }),
     });

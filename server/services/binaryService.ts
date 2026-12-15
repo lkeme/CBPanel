@@ -910,7 +910,7 @@ export class BinaryService {
   //
   // The shared root holds more than binaries — GeoIP/Widevine live there, and the private channel's
   // tree is a sibling of it. Neither is the target's own build, so neither is touched; the wrapper's
-  // own clearCache is never called, because it deletes the root wholesale.
+  // own clearCache removes all cached builds, including the keeper, so it is not used here.
   private async clearCacheExclusive(): Promise<{ info: PublicBinaryInfo }> {
     this.startOperation("clear-cache", "clearing", "Clearing CloakBrowser Chromium cache.");
     try {
@@ -2018,7 +2018,7 @@ export class BinaryService {
   private channelCacheRoot(settings: AppSettings, platform = runtimePlatformTag()): string {
     const base = this.officialSharedCacheRoot(settings);
     if (settings.binary.coreChannel !== "private") return base;
-    // A sibling, never a child: upstream clearCache deletes the entire official root recursively.
+    // A sibling, never a child: private builds have a separate lifecycle from the official cache.
     const normalized = path.resolve(base);
     if (path.dirname(normalized) === normalized) throw Object.assign(new Error("A filesystem root cannot be used as a browser cache directory."), { status: 400, code: "BROWSER_CORE_CACHE_ROOT_INVALID" });
     return path.join(`${normalized}-private`, platform);
