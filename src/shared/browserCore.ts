@@ -172,7 +172,7 @@ export interface BrowserCoreImportAnalysis {
   platform: string;
   targetTier: BrowserCoreTier;
   targetChannel?: BrowserCoreChannel;
-  /** Operator-supplied full build version when the archive identifies only Chromium's four parts. */
+  /** Validated full build version supplied by the operator or a matching Pro archive name. */
   versionHint?: string;
   embeddedVersion?: string;
   requiresVersionHint?: boolean;
@@ -188,7 +188,7 @@ export interface BrowserCoreImportAnalysis {
   targetCacheDir?: string;
 }
 
-export type BrowserCoreImportRefusal = "unverified-package" | "sessions-running";
+export type BrowserCoreImportRefusal = "unverified-package" | "version-hint-required" | "sessions-running";
 
 export interface CloakBrowserDiagnosticsEnvironment {
   node?: string;

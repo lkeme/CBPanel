@@ -286,6 +286,47 @@ test("private pointers survive moving the complete portable data directory", asy
   } finally { await f.cleanup(); await fs.rm(moved, { recursive: true, force: true }); }
 });
 
+test("a fresh private offline import can complete a matching Chromium version from the Pro archive name", async () => {
+  const f = await fixture();
+  try {
+    const archive = path.join(f.root, "chromium-v159.0.8154.58.1-pro.zip");
+    const embedded = "159.0.8154.58";
+    const version = "159.0.8154.58.1";
+    f.setExecutableVersion(embedded);
+    await fs.writeFile(archive, zipSync({ [`chromium-v${embedded}/${executableName}`]: new TextEncoder().encode("fixture") }));
+
+    const analysis = await f.service.analyzeImportZip(archive, { targetChannel: "private" });
+    assert.equal(analysis.currentVersion, "");
+    assert.equal(analysis.embeddedVersion, embedded);
+    assert.equal(analysis.versionHint, version);
+    assert.equal(analysis.importedVersion, version);
+    assert.equal(analysis.operation, "install");
+    assert.equal(analysis.allowed, true);
+    assert.equal(analysis.targetCacheDir, path.join(f.root, "cloakbrowser-cache-private", platform, version));
+
+    const installed = await f.service.installImportZip(archive, { targetChannel: "private", versionHint: analysis.versionHint });
+    assert.equal(installed.info.version, version);
+    assert.equal(installed.info.core.channel, "private");
+    assert.equal(installed.info.core.importedBuild?.fileName, path.basename(archive));
+    assert.equal(f.counts().fetches, 0);
+  } finally { await f.cleanup(); }
+});
+
+test("a private archive name cannot replace missing metadata or override an explicit revision hint", async () => {
+  const f = await fixture();
+  try {
+    const archive = path.join(f.root, "chromium-v159.0.8154.58.1-pro.zip");
+    const analyze = (versionHint?: string) => f.service.analyzeImportZip(archive, { targetChannel: "private", versionHint });
+    await fs.writeFile(archive, zipSync({ "readme.txt": new Uint8Array() }));
+    assert.equal((await analyze()).reasonCode, "unverified-package");
+    await fs.writeFile(archive, zipSync({ [`chromium-v158.0.8154.58/${executableName}`]: new Uint8Array() }));
+    assert.equal((await analyze()).allowed, false);
+    await fs.writeFile(archive, zipSync({ [`chromium-v159.0.8154.58/${executableName}`]: new Uint8Array() }));
+    assert.equal((await analyze("158.0.8154.58.1")).allowed, false);
+    assert.equal((await analyze("159.0.8154.58.2")).importedVersion, "159.0.8154.58.2");
+  } finally { await f.cleanup(); }
+});
+
 test("private offline revision hints require known matching metadata and are rechecked against the executable", async () => {
   const f = await fixture();
   try {
@@ -295,6 +336,7 @@ test("private offline revision hints require known matching metadata and are rec
     const missing = await f.service.analyzeImportZip(archive, { targetChannel: "private" });
     assert.equal(missing.requiresVersionHint, true);
     assert.equal(missing.allowed, false);
+    assert.equal(missing.reasonCode, "version-hint-required");
     for (const versionHint of ["156.0.8078.47", "157.0.8078.47.1", "156.0.8078.47.1.2"]) {
       assert.equal((await f.service.analyzeImportZip(archive, { targetChannel: "private", versionHint })).allowed, false);
     }

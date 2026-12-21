@@ -13,6 +13,7 @@ import { KeyValueList } from "../ui/KeyValueList";
 // the translated form instead, and only falls back to that sentence for a code it does not know.
 const IMPORT_REFUSAL_KEYS: Record<BrowserCoreImportRefusal, TranslationKey> = {
   "sessions-running": "browserCore.importRefusalSessionsRunning",
+  "version-hint-required": "browserCore.importRefusalVersionHint",
   "unverified-package": "browserCore.importRefusalUnverified",
 };
 
@@ -91,6 +92,10 @@ export function BrowserCoreImportDialog({
   // a time, so a second selector would let the package land in a cache the operator is not looking at.
   const channel = analysis?.targetChannel ?? state.targetChannel ?? "official";
   const needsVersionHint = channel === "private" && Boolean(analysis?.requiresVersionHint || state.versionHint || versionHintDraft);
+  const awaitingVersion = analysis?.reasonCode === "version-hint-required";
+  const refusalReason = analysis?.reasonCode && IMPORT_REFUSAL_KEYS[analysis.reasonCode]
+    ? t(IMPORT_REFUSAL_KEYS[analysis.reasonCode])
+    : analysis?.reason ?? "-";
   const hintNeedsValidation = importVersionHintNeedsValidation(state, versionHintDraft);
   const hintInvalid = needsVersionHint && Boolean(browserCorePinIssue(versionHintDraft));
   function validateVersionHint() {
@@ -138,7 +143,7 @@ export function BrowserCoreImportDialog({
             value={versionHintDraft}
             onChange={(event) => setVersionHintDraft(event.target.value)}
             disabled={isBusy}
-            placeholder="156.0.8078.47.1"
+            placeholder={analysis?.embeddedVersion ? `${analysis.embeddedVersion}.…` : undefined}
             aria-invalid={hintInvalid && Boolean(versionHintDraft) || undefined}
           />
           <button className="command" disabled={isBusy || hintInvalid || !versionHintDraft.trim()} onClick={validateVersionHint} type="button">{t("browserCore.importValidateVersion")}</button>
@@ -147,7 +152,7 @@ export function BrowserCoreImportDialog({
       </Field>}
       {analysis && (
         <div className="settings-stack no-padding">
-          <div className={analysis.allowed ? "settings-status-line enabled" : "inline-error"}>
+          <div className={analysis.allowed ? "settings-status-line enabled" : awaitingVersion ? "settings-status-line warning" : "inline-error"}>
             <strong>
               {analysis.allowed
                 ? t("browserCore.importAllowed", {
@@ -155,19 +160,17 @@ export function BrowserCoreImportDialog({
                     ? t(IMPORT_KIND_KEYS[analysis.operation])
                     : analysis.operation,
                 })
-                : t("browserCore.importBlocked", {
-                  reason: analysis.reasonCode && IMPORT_REFUSAL_KEYS[analysis.reasonCode]
-                    ? t(IMPORT_REFUSAL_KEYS[analysis.reasonCode])
-                    : analysis.reason ?? "-",
-                })}
+                : awaitingVersion ? refusalReason : t("browserCore.importBlocked", { reason: refusalReason })}
             </strong>
-            <span>{t("browserCore.importVersionChange", { current: analysis.currentVersion, next: analysis.importedVersion ?? "-" })}</span>
+            {analysis.currentVersion && analysis.importedVersion && (
+              <span>{t("browserCore.importVersionChange", { current: analysis.currentVersion, next: analysis.importedVersion })}</span>
+            )}
           </div>
           <KeyValueList
             items={[
               { label: t("browserCore.importZipPath"), value: analysis.filePath, mono: true },
               { label: t("form.platform"), value: analysis.platform },
-              { label: t("form.version"), value: analysis.importedVersion ?? "-" },
+              { label: t("form.version"), value: analysis.importedVersion ?? analysis.embeddedVersion ?? "-" },
               { label: t("browserCore.tier"), value: t(analysis.targetTier === "pro" ? "browserCore.tierPro" : "browserCore.tierFree") },
               { label: t("browserCore.channel"), value: t(channel === "private" ? "browserCore.channelPrivate" : "browserCore.channelOfficial") },
               { label: "SHA-256", value: analysis.sha256, mono: true },

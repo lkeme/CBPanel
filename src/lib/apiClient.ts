@@ -319,6 +319,7 @@ const BROWSER_CORE_ERROR_KEYS: Record<string, TranslationKey> = {
   // The import refusals reuse the dialog's reason strings so the toast and the dialog say the same
   // thing. Those are clause fragments, so they are wrapped below instead of duplicated as sentences.
   BROWSER_CORE_IMPORT_SESSIONS_RUNNING: "browserCore.importRefusalSessionsRunning",
+  BROWSER_CORE_IMPORT_VERSION_HINT_REQUIRED: "browserCore.importRefusalVersionHint",
   BROWSER_CORE_IMPORT_UNVERIFIED: "browserCore.importRefusalUnverified",
 };
 

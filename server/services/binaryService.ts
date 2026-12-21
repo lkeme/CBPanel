@@ -17,6 +17,7 @@ import {
   type CloakBrowserDiagnosticsSessionState,
   type BrowserCoreEnvRuntimeValue,
   type BrowserCoreImportAnalysis,
+  type BrowserCoreImportRefusal,
   type BrowserCoreImportedBuild,
   type BrowserCoreInfo,
   type BrowserCoreLicenseState,
@@ -30,6 +31,7 @@ import {
   type BrowserCorePrivateRelease,
   type BrowserCoreChannelStates,
   type BrowserCoreOfficialLicenseState,
+  browserCorePinIssue,
   maskEnvValue,
 } from "../../src/shared/browserCore";
 import {
@@ -108,6 +110,20 @@ export type BinaryServiceOptions = {
 };
 
 const UNSAFE_IMPORT_ARCHIVE = "CloakBrowser import archive contains an unsafe path.";
+const IMPORT_REFUSALS: Record<BrowserCoreImportRefusal, { code: string; reason: string }> = {
+  "sessions-running": {
+    code: "BROWSER_CORE_IMPORT_SESSIONS_RUNNING",
+    reason: "A browser session is running. Stop it first — importing this version replaces the build it may be using.",
+  },
+  "version-hint-required": {
+    code: "BROWSER_CORE_IMPORT_VERSION_HINT_REQUIRED",
+    reason: "Enter and validate a five-part build version matching the Chromium version in the archive.",
+  },
+  "unverified-package": {
+    code: "BROWSER_CORE_IMPORT_UNVERIFIED",
+    reason: "Import package platform or version could not be verified.",
+  },
+};
 const CLOAKBROWSER_DEFAULT_BASE_URL = "https://cloakbrowser.dev";
 // Deliberately outside the `chromium-<version>[-pro]` shape listManagedCacheCandidates matches, so
 // a staging directory is never mistaken for an installed build.
@@ -1361,16 +1377,21 @@ export class BinaryService {
         ? this.sdkBinaryInfo(await this.cloakbrowser(), target.pinnedVersion, target.releaseChannel).version
         : current.version;
     const discoveredVersion = await readChromeVersionFromArchive(resolvedPath, archiveBytes, archiveKind, targetChannel === "private");
-    const versionHint = options.versionHint?.trim() || undefined;
-    const completeHint = versionHint && /^\d+(?:\.\d+){4}$/.test(versionHint) && versionHint.split(".").every((part) => Number.isSafeInteger(Number(part))) ? versionHint : undefined;
     const embeddedParts = discoveredVersion?.split(".").length;
     const requiresVersionHint = targetChannel === "private" && embeddedParts === 4;
+    // A Pro archive name can supply the revision only after the contents identify Chromium.
+    // Treat it like a manual hint so the same checks run during analysis and installation.
+    const versionHint = options.versionHint?.trim() || (requiresVersionHint
+      ? fileName.match(/^chromium-v([\d.]+)-pro\.(?:zip|tar\.gz|tgz)$/i)?.[1]
+      : undefined);
+    const completeHint = versionHint && !browserCorePinIssue(versionHint) ? versionHint : undefined;
     const importedVersion = targetChannel === "private"
       ? discoveredVersion && embeddedParts === 5 && (!versionHint || completeHint === discoveredVersion)
         ? discoveredVersion
         : discoveredVersion && embeddedParts === 4 && completeHint && releaseVersionMatches(completeHint, discoveredVersion) ? completeHint : undefined
       : normalizeImportedVersion(discoveredVersion, currentVersion);
-    const operation = importOperation(currentVersion, importedVersion, platform === current.platform);
+    const platformOk = platform === current.platform;
+    const operation = importOperation(currentVersion, importedVersion, platformOk);
     if (options.targetTier === "free") throw Object.assign(new Error("CloakBrowser 0.7 only supports the authenticated -pro cache layout."), { status: 400 });
     const targetTier = target.tier;
     const targetRoot = targetChannel === "private" ? this.channelCacheRoot({ ...settings, binary: { ...settings.binary, coreChannel: "private" } }, platform) : this.channelCacheRoot({ ...settings, binary: { ...settings.binary, coreChannel: "official" } }, platform);
@@ -1388,7 +1409,9 @@ export class BinaryService {
     // nothing, which is the common case of importing a newer build while browsing.
     const replacesBuildOnDisk = targetCacheDir ? await pathExists(targetCacheDir) : false;
     const sessionsRunning = Boolean(this.options.hasActiveSessions?.()) && (replacesBuildOnDisk || (targetChannel === "private" && settings.binary.coreChannel === "private"));
-    const allowed = operation !== "blocked" && !sessionsRunning;
+    let reasonCode: BrowserCoreImportRefusal | undefined;
+    if (sessionsRunning) reasonCode = "sessions-running";
+    else if (operation === "blocked") reasonCode = platformOk && requiresVersionHint ? "version-hint-required" : "unverified-package";
 
     return {
       filePath: resolvedPath,
@@ -1404,13 +1427,9 @@ export class BinaryService {
       currentVersion,
       importedVersion,
       operation,
-      allowed,
-      reason: allowed
-        ? undefined
-        : sessionsRunning
-          ? "A browser session is running. Stop it first — importing this version replaces the build it may be using."
-          : "Import package platform or version could not be verified.",
-      reasonCode: allowed ? undefined : sessionsRunning ? "sessions-running" : "unverified-package",
+      allowed: !reasonCode,
+      reason: reasonCode && IMPORT_REFUSALS[reasonCode].reason,
+      reasonCode,
       targetCacheDir,
     };
   }
@@ -1433,11 +1452,7 @@ export class BinaryService {
       // was already showing in Chinese.
       throw Object.assign(new Error(analysis.reason ?? "CloakBrowser import package cannot be installed safely."), {
         status: 400,
-        code: analysis.reasonCode === "sessions-running"
-          ? "BROWSER_CORE_IMPORT_SESSIONS_RUNNING"
-          : analysis.reasonCode === "unverified-package"
-            ? "BROWSER_CORE_IMPORT_UNVERIFIED"
-            : undefined,
+        code: analysis.reasonCode && IMPORT_REFUSALS[analysis.reasonCode].code,
       });
     }
     this.startOperation("import-zip", "preparing", `Importing CloakBrowser Chromium ${analysis.importedVersion}.`);

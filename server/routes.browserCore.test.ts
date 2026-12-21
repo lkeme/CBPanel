@@ -71,6 +71,7 @@ test("HTTP offline import carries and validates a full private build revision hi
   assert.equal((first.body as { allowed: boolean }).allowed, false);
   const wrong = await panel.request("POST", "/api/browser-core/import/install", { path: archive, targetChannel: "private", versionHint: "157.0.8078.47.1" });
   assert.equal(wrong.status, 400);
+  assert.equal((wrong.body as { code: string }).code, "BROWSER_CORE_IMPORT_VERSION_HINT_REQUIRED");
   const body = { path: archive, targetChannel: "private", versionHint: "156.0.8078.47.3" };
   const analyzed = await panel.request("POST", "/api/browser-core/import/analyze", body);
   assert.equal((analyzed.body as { versionHint: string }).versionHint, body.versionHint);

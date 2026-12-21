@@ -102,10 +102,27 @@ test("the import dialog names the target channel but never offers to change it",
 });
 
 test("a private four-part archive requests a full build version instead of enabling an unverified import", () => {
-  const html = renderDialog({ targetChannel: "private", allowed: false, requiresVersionHint: true, embeddedVersion: "156.0.8078.47", importedVersion: undefined });
+  const html = renderDialog({
+    targetChannel: "private", allowed: false, requiresVersionHint: true, embeddedVersion: "159.0.8154.58",
+    currentVersion: "", importedVersion: undefined, reasonCode: "version-hint-required",
+  });
   assert.ok(html.includes(t("browserCore.importFullVersion")));
-  assert.ok(html.includes(t("browserCore.importFullVersionHelp", { version: "156.0.8078.47" })));
+  assert.ok(html.includes(t("browserCore.importFullVersionHelp", { version: "159.0.8154.58" })));
+  assert.ok(html.includes(t("browserCore.importRefusalVersionHint")));
+  assert.ok(!html.includes("156.0.8078.47.1"));
+  assert.ok(!html.includes("-&gt;"));
   assert.match(html, new RegExp(`<button[^>]*disabled[^>]*>${t("browserCore.confirmImport")}</button>`));
+});
+
+test("a validated archive revision is visible and ready to confirm on a fresh install", () => {
+  const html = renderDialog({
+    targetChannel: "private", requiresVersionHint: true, embeddedVersion: "159.0.8154.58",
+    currentVersion: "", versionHint: "159.0.8154.58.1", importedVersion: "159.0.8154.58.1", operation: "install",
+  });
+  assert.ok(html.includes('value="159.0.8154.58.1"'));
+  assert.ok(html.includes(t("browserCore.importKindInstall")));
+  assert.ok(!html.includes("-&gt;"));
+  assert.match(html, new RegExp(`<button(?:(?!disabled)[^>])*>${t("browserCore.confirmImport")}</button>`));
 });
 
 test("editing the full build version invalidates the verdict and confirmation waits for server reanalysis", () => {
