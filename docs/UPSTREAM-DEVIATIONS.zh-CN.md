@@ -51,13 +51,14 @@
 
 ## 相关取舍与排障
 
-### Linux 字体
+### 宿主字体
 
-上游文档把 emoji / CJK / Windows 字体缺失列为代理、GeoIP 和可见窗口都正确之后最常见的被拦原因。
-运行前检查会读取 `fc-list`，缺少字体时给出 warn；需要时安装 `fonts-noto-color-emoji`、`fonts-noto-cjk`
-与 Windows 兼容字体，或设置 `CLOAKBROWSER_SUPPRESS_FONT_WARNING=1`（仅在已接受该取舍时）。
+在 Linux 宿主机上，运行前检查通过 `fc-list` 检查 emoji、CJK 和所选平台的字体。
+需要时可安装 `fonts-noto-color-emoji`、`fonts-noto-cjk` 并补齐所选平台的字体。
+`CLOAKBROWSER_SUPPRESS_FONT_WARNING=1` 仅关闭上游的字体警告，面板仍会显示检查结果。
 
-Windows 上的运行前检查还会检测系统与 Office 字体；无法读取字体列表时单独提示，不当作字体缺失。
+在 Windows 宿主机上，选择「自动」或「Windows」时，运行前检查会检测 Windows 系统与 Office 字体。
+选择「Mac」时只检查 macOS 字体。无法读取字体列表时会单独提示。字体警告不会阻止启动。
 
 ### 版本门槛
 

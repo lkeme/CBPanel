@@ -59,15 +59,16 @@ These capabilities are not part of the CloakBrowser docs; **do not** mix them wi
 
 ## Related trade-offs and troubleshooting
 
-### Linux fonts
+### Host fonts
 
-Upstream calls missing emoji / CJK / Windows fonts the most common block cause once proxy, GeoIP and
-headed mode are correct. The preflight runs `fc-list` and warns when families are missing; install
-`fonts-noto-color-emoji`, `fonts-noto-cjk` and a Windows-compatible set, or set
-`CLOAKBROWSER_SUPPRESS_FONT_WARNING=1` (only if you accept the trade-off).
+On Linux hosts, preflight uses `fc-list` to check emoji, CJK and the selected platform's fonts.
+Install `fonts-noto-color-emoji`, `fonts-noto-cjk` and the selected platform's fonts as needed.
+`CLOAKBROWSER_SUPPRESS_FONT_WARNING=1` silences only the upstream warning. The panel still shows
+the preflight results.
 
-On Windows, preflight also checks system and Office fonts. An unavailable font listing is reported
-separately rather than treated as missing fonts.
+On Windows hosts, preflight checks Windows system and Office fonts for Auto and Windows profiles.
+Selecting Mac checks only macOS fonts. Preflight reports an unavailable font list separately.
+Font warnings do not prevent launch.
 
 ### Version gates
 

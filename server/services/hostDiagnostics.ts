@@ -43,14 +43,10 @@ function nonEmpty(value: string | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
-/**
- * The eight Windows families the docs name for a `windows` persona, plus the emoji/CJK baseline every
- * persona needs. The docs single the missing-Windows-font case out as the most common block cause once
- * proxy, GeoIP and headed mode are correct.
- */
+// Linux needs the emoji and CJK baseline for either persona.
+const LINUX_BASE_FONT_FAMILIES = ["Noto Color Emoji", "Noto Sans CJK"] as const;
+
 const WINDOWS_PERSONA_FONT_FAMILIES = [
-  "Noto Color Emoji",
-  "Noto Sans CJK",
   "Segoe UI",
   "Segoe UI Light",
   "Calibri",
@@ -70,10 +66,7 @@ const WINDOWS_FONT_LIST_PS = "Add-Type -AssemblyName System.Drawing; (New-Object
 let windowsFontListing: Promise<string | undefined> | undefined;
 let windowsFontListingAt = 0;
 
-/** The Mac families `cloakbrowser info` reports for a `macos` persona. */
 const MACOS_PERSONA_FONT_FAMILIES = [
-  "Noto Color Emoji",
-  "Noto Sans CJK",
   "Helvetica Neue",
   "Menlo",
   "SF Pro",
@@ -111,11 +104,12 @@ export async function checkRequiredFonts(
     return { missing: [], unavailable: true };
   }
   const families = listing.toLowerCase();
-  const required = platform === "win32"
-    ? [...WINDOWS_PERSONA_FONT_FAMILIES.slice(2), ...OFFICE_FONT_FAMILIES]
-    : persona === "macos" ? MACOS_PERSONA_FONT_FAMILIES : WINDOWS_PERSONA_FONT_FAMILIES;
-  const missing = required.filter((family) => !families.includes(family.toLowerCase()));
-  return missing.length > 0 ? { missing: [...missing] } : { missing: [] };
+  const required = [
+    ...(platform === "linux" ? LINUX_BASE_FONT_FAMILIES : []),
+    ...(persona === "macos" ? MACOS_PERSONA_FONT_FAMILIES : WINDOWS_PERSONA_FONT_FAMILIES),
+    ...(platform === "win32" && persona === "windows" ? OFFICE_FONT_FAMILIES : []),
+  ];
+  return { missing: required.filter((family) => !families.includes(family.toLowerCase())) };
 }
 
 function runTool(command: string, args: string[], timeout = 2000): Promise<string | undefined> {
