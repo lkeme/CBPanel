@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-15T06:05:32.771Z",
+  "generatedAt": "2026-12-23T16:00:26.120Z",
   "tool": "scripts/check-bundle-baseline.mjs",
   "limits": {
     "perChunkBytes": 32768,
@@ -10,92 +10,92 @@
   },
   "chunks": [
     {
-      "file": "index-DAL-Ksrx.js",
+      "file": "index-D6q-XVYK.js",
       "name": "index.js",
       "role": "entry",
-      "bytes": 327431,
-      "gzipBytes": 99469,
-      "brotliBytes": 81487
+      "bytes": 324047,
+      "gzipBytes": 99037,
+      "brotliBytes": 81165
     },
     {
-      "file": "react-vendor-BrXiSmqu.js",
+      "file": "react-vendor-CJ9CVo1A.js",
       "name": "react-vendor.js",
       "role": "vendor",
-      "bytes": 206260,
-      "gzipBytes": 64009,
-      "brotliBytes": 55405
+      "bytes": 205918,
+      "gzipBytes": 63780,
+      "brotliBytes": 55280
     },
     {
-      "file": "locale-en-US-kLdIADaN.js",
+      "file": "locale-en-US-8djv1z7G.js",
       "name": "locale-en-US.js",
       "role": "locale",
-      "bytes": 120512,
-      "gzipBytes": 33065,
-      "brotliBytes": 28005
+      "bytes": 120599,
+      "gzipBytes": 33069,
+      "brotliBytes": 27993
     },
     {
-      "file": "radix-vendor-CPE-f93j.js",
+      "file": "radix-vendor-CE2tg0vL.js",
       "name": "radix-vendor.js",
       "role": "vendor",
-      "bytes": 113268,
-      "gzipBytes": 37132,
-      "brotliBytes": 31805
+      "bytes": 120020,
+      "gzipBytes": 39308,
+      "brotliBytes": 33787
     },
     {
-      "file": "SettingsDrawer-CeM-rqaB.js",
+      "file": "SettingsDrawer-DozKTlW7.js",
       "name": "SettingsDrawer.js",
       "role": "settings",
-      "bytes": 111466,
-      "gzipBytes": 32296,
-      "brotliBytes": 26661
+      "bytes": 109271,
+      "gzipBytes": 32107,
+      "brotliBytes": 26554
     },
     {
-      "file": "RegistryModuleView-BRpK8vvl.js",
+      "file": "RegistryModuleView-CIh351By.js",
       "name": "RegistryModuleView.js",
       "role": "registry-view",
-      "bytes": 89756,
-      "gzipBytes": 21708,
-      "brotliBytes": 19325
+      "bytes": 88009,
+      "gzipBytes": 21571,
+      "brotliBytes": 19215
     },
     {
-      "file": "ui-vendor-CdnOY1Tx.js",
-      "name": "ui-vendor.js",
-      "role": "vendor",
-      "bytes": 63371,
-      "gzipBytes": 18441,
-      "brotliBytes": 16273
-    },
-    {
-      "file": "vendor-5CBE_JyY.js",
+      "file": "vendor-BNUNETYW.js",
       "name": "vendor.js",
       "role": "vendor",
-      "bytes": 60388,
-      "gzipBytes": 18109,
-      "brotliBytes": 16451
+      "bytes": 64548,
+      "gzipBytes": 20356,
+      "brotliBytes": 18534
     },
     {
-      "file": "icons-vendor-LNFsiI_Z.js",
+      "file": "ui-vendor-D_gq_1vJ.js",
+      "name": "ui-vendor.js",
+      "role": "vendor",
+      "bytes": 63345,
+      "gzipBytes": 18405,
+      "brotliBytes": 16210
+    },
+    {
+      "file": "icons-vendor-YjKH2slk.js",
       "name": "icons-vendor.js",
       "role": "vendor",
-      "bytes": 37947,
-      "gzipBytes": 12915,
-      "brotliBytes": 10881
+      "bytes": 37936,
+      "gzipBytes": 12850,
+      "brotliBytes": 10869
     },
     {
-      "file": "ProfileEditorDrawer-C7-kgVy_.js",
+      "file": "ProfileEditorDrawer-LqMFkd6d.js",
       "name": "ProfileEditorDrawer.js",
       "role": "profile-editor",
-      "bytes": 35545,
-      "gzipBytes": 9351,
-      "brotliBytes": 8409
+      "bytes": 34368,
+      "gzipBytes": 9271,
+      "brotliBytes": 8309
     },
     {
-      "file": "RegistryDialogs-BlwquJPJ.js",
+      "file": "RegistryDialogs-BFGd2JUZ.js",
       "name": "RegistryDialogs.js",
       "role": "registry-dialogs",
-      "bytes": 30740,
-      "gzipBytes": 7811,
-      "brotliBytes": 6981
+      "bytes": 29755,
+      "gzipBytes": 7769,
+      "brotliBytes": 6935
     },
     {
       "file": "locale-extensionAcquisition.zh-CN-CiYJg0yi.js",
@@ -106,140 +106,140 @@
       "brotliBytes": 4459
     },
     {
-      "file": "ExtensionAcquisitionResults-vdvvrI9j.js",
+      "file": "ExtensionAcquisitionResults-DlxjCyxO.js",
       "name": "ExtensionAcquisitionResults.js",
       "role": "other",
-      "bytes": 19425,
-      "gzipBytes": 4200,
-      "brotliBytes": 3701
+      "bytes": 18641,
+      "gzipBytes": 4178,
+      "brotliBytes": 3684
     },
     {
-      "file": "ExtensionAcquisitionSessionPanel-CPpEADQf.js",
+      "file": "ExtensionAcquisitionSessionPanel-C7L0szy5.js",
       "name": "ExtensionAcquisitionSessionPanel.js",
       "role": "other",
-      "bytes": 17481,
-      "gzipBytes": 4155,
-      "brotliBytes": 3698
+      "bytes": 16908,
+      "gzipBytes": 4119,
+      "brotliBytes": 3670
     },
     {
-      "file": "ExtensionRegistryDetail-THbjC1uk.js",
+      "file": "ExtensionRegistryDetail-DERh0X56.js",
       "name": "ExtensionRegistryDetail.js",
       "role": "other",
-      "bytes": 9463,
-      "gzipBytes": 2133,
-      "brotliBytes": 1926
+      "bytes": 9003,
+      "gzipBytes": 2110,
+      "brotliBytes": 1893
     },
     {
-      "file": "ExtensionAcquisitionSources-G6vPPRKq.js",
+      "file": "ExtensionAcquisitionSources-Cbz9qMiP.js",
       "name": "ExtensionAcquisitionSources.js",
       "role": "other",
-      "bytes": 4985,
-      "gzipBytes": 1470,
-      "brotliBytes": 1304
+      "bytes": 4805,
+      "gzipBytes": 1457,
+      "brotliBytes": 1290
     },
     {
-      "file": "ColumnSettingsDrawer-oMN5gjkZ.js",
-      "name": "ColumnSettingsDrawer.js",
-      "role": "column-settings",
-      "bytes": 4285,
-      "gzipBytes": 1653,
-      "brotliBytes": 1491
-    },
-    {
-      "file": "BrowserCoreImportDialog-BDgkSn-y.js",
+      "file": "BrowserCoreImportDialog-ro6UqEqE.js",
       "name": "BrowserCoreImportDialog.js",
       "role": "browser-core-import",
-      "bytes": 4203,
-      "gzipBytes": 1601,
-      "brotliBytes": 1440
+      "bytes": 4348,
+      "gzipBytes": 1648,
+      "brotliBytes": 1481
     },
     {
-      "file": "XrayProxyFields-CYWMwgeD.js",
+      "file": "ColumnSettingsDrawer-BDkNF3Qw.js",
+      "name": "ColumnSettingsDrawer.js",
+      "role": "column-settings",
+      "bytes": 4169,
+      "gzipBytes": 1639,
+      "brotliBytes": 1471
+    },
+    {
+      "file": "XrayProxyFields-CLKWDfAY.js",
       "name": "XrayProxyFields.js",
       "role": "other",
-      "bytes": 3924,
-      "gzipBytes": 1663,
-      "brotliBytes": 1468
+      "bytes": 3842,
+      "gzipBytes": 1649,
+      "brotliBytes": 1459
     },
     {
-      "file": "SelectMenu-Bo4Zi19q.js",
+      "file": "SelectMenu-BrQkX_-6.js",
       "name": "SelectMenu.js",
       "role": "other",
-      "bytes": 2567,
-      "gzipBytes": 1176,
-      "brotliBytes": 1048
+      "bytes": 2501,
+      "gzipBytes": 1168,
+      "brotliBytes": 1038
     },
     {
-      "file": "RegistryEntityRow-C54p6so2.js",
+      "file": "RegistryEntityRow-Cj4hhSBS.js",
       "name": "RegistryEntityRow.js",
       "role": "other",
-      "bytes": 2418,
-      "gzipBytes": 1010,
-      "brotliBytes": 901
+      "bytes": 2339,
+      "gzipBytes": 1001,
+      "brotliBytes": 896
     },
     {
-      "file": "RuntimeCheckContent-Bb8G0Ino.js",
+      "file": "RuntimeCheckContent-Ba9b5_2t.js",
       "name": "RuntimeCheckContent.js",
       "role": "other",
-      "bytes": 2153,
-      "gzipBytes": 869,
-      "brotliBytes": 774
+      "bytes": 2094,
+      "gzipBytes": 865,
+      "brotliBytes": 768
     },
     {
-      "file": "appBackupClient-YveTFHoZ.js",
+      "file": "appBackupClient-RQyKcP1B.js",
       "name": "appBackupClient.js",
       "role": "other",
       "bytes": 1998,
-      "gzipBytes": 882,
-      "brotliBytes": 759
+      "gzipBytes": 885,
+      "brotliBytes": 771
     },
     {
-      "file": "EnvironmentPackageOperationDialog-Ckx_6naU.js",
+      "file": "EnvironmentPackageOperationDialog-XBypLIUr.js",
       "name": "EnvironmentPackageOperationDialog.js",
       "role": "other",
-      "bytes": 1880,
-      "gzipBytes": 838,
-      "brotliBytes": 716
+      "bytes": 1811,
+      "gzipBytes": 821,
+      "brotliBytes": 695
     },
     {
-      "file": "ConfirmDialog-Wd04PoN7.js",
+      "file": "ConfirmDialog-B12tdqMg.js",
       "name": "ConfirmDialog.js",
       "role": "other",
-      "bytes": 1804,
-      "gzipBytes": 781,
-      "brotliBytes": 711
+      "bytes": 1745,
+      "gzipBytes": 768,
+      "brotliBytes": 676
     },
     {
-      "file": "tauri-vendor-BfU6L95U.js",
+      "file": "tauri-vendor-GTU2diMz.js",
       "name": "tauri-vendor.js",
       "role": "vendor",
-      "bytes": 1386,
-      "gzipBytes": 687,
-      "brotliBytes": 569
+      "bytes": 1377,
+      "gzipBytes": 683,
+      "brotliBytes": 565
     },
     {
-      "file": "DialogShell-DYmtZsFM.js",
+      "file": "DialogShell-D1EII9Gm.js",
       "name": "DialogShell.js",
       "role": "other",
-      "bytes": 1247,
-      "gzipBytes": 562,
-      "brotliBytes": 487
+      "bytes": 1196,
+      "gzipBytes": 558,
+      "brotliBytes": 480
     },
     {
-      "file": "extensionAcquisitionUi-B5sLwuEN.js",
+      "file": "extensionAcquisitionUi-Z-6_oKyj.js",
       "name": "extensionAcquisitionUi.js",
       "role": "other",
-      "bytes": 1197,
-      "gzipBytes": 711,
-      "brotliBytes": 629
+      "bytes": 1180,
+      "gzipBytes": 704,
+      "brotliBytes": 622
     },
     {
-      "file": "extensionIcons-DRKPV-dO.js",
+      "file": "extensionIcons-Bitim6dS.js",
       "name": "extensionIcons.js",
       "role": "other",
-      "bytes": 993,
+      "bytes": 985,
       "gzipBytes": 576,
-      "brotliBytes": 520
+      "brotliBytes": 516
     },
     {
       "file": "rolldown-runtime-BLXQ4ufn.js",
@@ -250,84 +250,84 @@
       "brotliBytes": 390
     },
     {
-      "file": "utils-BB6BY9Fm.js",
+      "file": "utils-Dm82mGFf.js",
       "name": "utils.js",
       "role": "other",
       "bytes": 389,
-      "gzipBytes": 268,
-      "brotliBytes": 229
+      "gzipBytes": 267,
+      "brotliBytes": 220
     }
   ],
   "summary": [
     {
       "role": "vendor",
       "files": 6,
-      "bytes": 482620,
-      "gzipBytes": 151293,
-      "brotliBytes": 131384
+      "bytes": 493144,
+      "gzipBytes": 155382,
+      "brotliBytes": 135245
     },
     {
       "role": "entry",
       "files": 1,
-      "bytes": 327431,
-      "gzipBytes": 99469,
-      "brotliBytes": 81487
+      "bytes": 324047,
+      "gzipBytes": 99037,
+      "brotliBytes": 81165
     },
     {
       "role": "locale",
       "files": 2,
-      "bytes": 140487,
-      "gzipBytes": 38724,
-      "brotliBytes": 32464
+      "bytes": 140574,
+      "gzipBytes": 38728,
+      "brotliBytes": 32452
     },
     {
       "role": "settings",
       "files": 1,
-      "bytes": 111466,
-      "gzipBytes": 32296,
-      "brotliBytes": 26661
+      "bytes": 109271,
+      "gzipBytes": 32107,
+      "brotliBytes": 26554
     },
     {
       "role": "registry-view",
       "files": 1,
-      "bytes": 89756,
-      "gzipBytes": 21708,
-      "brotliBytes": 19325
+      "bytes": 88009,
+      "gzipBytes": 21571,
+      "brotliBytes": 19215
     },
     {
       "role": "other",
       "files": 16,
-      "bytes": 72703,
-      "gzipBytes": 21742,
-      "brotliBytes": 19261
+      "bytes": 70216,
+      "gzipBytes": 21574,
+      "brotliBytes": 19068
     },
     {
       "role": "profile-editor",
       "files": 1,
-      "bytes": 35545,
-      "gzipBytes": 9351,
-      "brotliBytes": 8409
+      "bytes": 34368,
+      "gzipBytes": 9271,
+      "brotliBytes": 8309
     },
     {
       "role": "registry-dialogs",
       "files": 1,
-      "bytes": 30740,
-      "gzipBytes": 7811,
-      "brotliBytes": 6981
-    },
-    {
-      "role": "column-settings",
-      "files": 1,
-      "bytes": 4285,
-      "gzipBytes": 1653,
-      "brotliBytes": 1491
+      "bytes": 29755,
+      "gzipBytes": 7769,
+      "brotliBytes": 6935
     },
     {
       "role": "browser-core-import",
       "files": 1,
-      "bytes": 4203,
-      "gzipBytes": 1601,
-      "brotliBytes": 1440
+      "bytes": 4348,
+      "gzipBytes": 1648,
+      "brotliBytes": 1481
+    },
+    {
+      "role": "column-settings",
+      "files": 1,
+      "bytes": 4169,
+      "gzipBytes": 1639,
+      "brotliBytes": 1471
     }
   ]
 }
