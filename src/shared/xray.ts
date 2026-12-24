@@ -114,16 +114,28 @@ export interface XrayStreamSettings {
   httpupgradeSettings?: Record<string, unknown>;
   hysteriaSettings?: XrayHysteriaSettings;
   finalmask?: XrayFinalMask;
-  sockopt?: { domainStrategy?: string };
+  sockopt?: { domainStrategy?: string; dialerProxy?: string };
 }
 
 export interface XrayOutbound {
   tag: string;
   protocol: XrayProtocol;
-  settings: Record<string, unknown>;
+  /** Xray-core expects one endpoint and its credentials directly in the outbound settings. */
+  settings: {
+    address: string;
+    port: number;
+    id?: string;
+    encryption?: string;
+    flow?: string;
+    security?: string;
+    password?: string;
+    method?: string;
+    uot?: boolean;
+    user?: string;
+    pass?: string;
+    version?: 2;
+  };
   streamSettings?: XrayStreamSettings;
-  proxySettings?: { tag: string; transportLayer: boolean };
-  mux?: { enabled: boolean; concurrency?: number };
 }
 
 /** Everything about a node that is safe to show and search without leaking a credential. */
@@ -386,21 +398,16 @@ export function xrayOutboundFromProxy(proxy: XrayUpstreamProxy, tag = XRAY_MAIN_
   if (proxy.scheme === "xray") return parseXrayShareLink(proxy.shareLink, tag);
   const address = normalizeAddress(proxy.host);
   const port = parsePort(proxy.port);
-  const users = proxy.username.trim() || proxy.password
-    ? [{ user: proxy.username.trim(), pass: proxy.password }]
-    : [];
+  const user = proxy.username.trim();
+  const settings = { address, port, ...(user || proxy.password ? { user, pass: proxy.password } : {}) };
   if (proxy.scheme === "socks5") {
     return {
-      outbound: { tag, protocol: "socks", settings: { servers: [{ address, port, users }] } },
+      outbound: { tag, protocol: "socks", settings },
       summary: { protocol: "socks", address, port, network: "tcp", security: "none", remark: "", warnings: [] },
     };
   }
   const security: XraySecurity = proxy.scheme === "https" ? "tls" : "none";
-  const outbound: XrayOutbound = {
-    tag,
-    protocol: "http",
-    settings: { servers: [{ address, port, users }] },
-  };
+  const outbound: XrayOutbound = { tag, protocol: "http", settings };
   if (security === "tls") {
     outbound.streamSettings = { network: "tcp", security, tlsSettings: { serverName: address } };
   }
@@ -463,14 +470,8 @@ export function buildXrayConfig(options: XrayConfigOptions): XrayConfig {
   if (pre) applyUtlsFingerprint(pre, options.utlsFingerprint?.pre);
   // The dialing outbound is the one that resolves a hostname locally: with a chain that is the
   // front proxy, since the main node's address travels to the front proxy as a name.
-  const dialing = pre ?? main;
-  if (domainStrategy) {
-    dialing.streamSettings = {
-      ...(dialing.streamSettings ?? { network: "tcp", security: "none" }),
-      sockopt: { ...(dialing.streamSettings?.sockopt ?? {}), domainStrategy },
-    };
-  }
-  if (pre) main.proxySettings = { tag: pre.tag, transportLayer: true };
+  if (domainStrategy) applySocketOptions(pre ?? main, { domainStrategy });
+  if (pre) applySocketOptions(main, { dialerProxy: pre.tag });
 
   const outbounds: XrayConfig["outbounds"] = [main];
   if (pre) outbounds.push(pre);
@@ -567,8 +568,8 @@ function parseVmess(link: string, tag: string): ParsedXrayShareLink {
       host: payload.params.get("obfsParam") ?? payload.params.get("peer") ?? undefined,
       path: payload.params.get("path") ?? undefined,
     }, address);
-    return finishNode(tag, "vmess", address, port, {
-      vnext: [{ address, port, users: [{ id: payload.id, alterId: 0, security: payload.security || "auto" }] }],
+    return finishNode(tag, "vmess", {
+      address, port, id: payload.id, security: payload.security || "auto",
     }, stream, payload.remark, []);
   }
 
@@ -594,13 +595,8 @@ function parseVmess(link: string, tag: string): ParsedXrayShareLink {
     fingerprint: stringField(json.fp),
     alpn: stringField(json.alpn),
   }, address);
-  const alterId = Number.parseInt(stringField(json.aid) || "0", 10);
-  return finishNode(tag, "vmess", address, port, {
-    vnext: [{
-      address,
-      port,
-      users: [{ id, alterId: Number.isFinite(alterId) ? alterId : 0, security: stringField(json.scy) || "auto" }],
-    }],
+  return finishNode(tag, "vmess", {
+    address, port, id, security: stringField(json.scy) || "auto",
   }, stream, stringField(json.ps), []);
 }
 
@@ -616,10 +612,9 @@ function parseVless(link: string, tag: string): ParsedXrayShareLink {
   const transport = transportParamsFromQuery(params);
   transport.allowInsecure = hasInsecureParam(link);
   const stream = buildStreamSettings(transport, address);
-  const user: Record<string, unknown> = { id, encryption: params.get("encryption") || "none" };
+  const encryption = params.get("encryption") || "none";
   const flow = params.get("flow")?.trim();
-  if (flow) user.flow = flow;
-  return finishNode(tag, "vless", address, port, { vnext: [{ address, port, users: [user] }] }, stream, fragmentRemark(url), warnings);
+  return finishNode(tag, "vless", { address, port, id, encryption, ...(flow ? { flow } : {}) }, stream, fragmentRemark(url), warnings);
 }
 
 function parseTrojan(link: string, tag: string): ParsedXrayShareLink {
@@ -636,7 +631,7 @@ function parseTrojan(link: string, tag: string): ParsedXrayShareLink {
   // Trojan is TLS by definition; a link that says nothing means "tls", not "none".
   if (!params.has("security")) transport.security = "tls";
   const stream = buildStreamSettings(transport, address);
-  return finishNode(tag, "trojan", address, port, { servers: [{ address, port, password }] }, stream, fragmentRemark(url), warnings);
+  return finishNode(tag, "trojan", { address, port, password }, stream, fragmentRemark(url), warnings);
 }
 
 function parseShadowsocks(link: string, tag: string): ParsedXrayShareLink {
@@ -676,8 +671,8 @@ function parseShadowsocks(link: string, tag: string): ParsedXrayShareLink {
   const port = parsePort(portText);
   if (!method) throw new XrayShareLinkError("MALFORMED", "ss 链接缺少加密方法");
 
-  const server: Record<string, unknown> = { address, port, method, password };
-  if (isTruthyParam(query.get("uot"))) server.uot = true;
+  const settings: XrayOutbound["settings"] = { address, port, method, password };
+  if (isTruthyParam(query.get("uot"))) settings.uot = true;
   const warnings: string[] = [];
   let stream: XrayStreamSettings | undefined;
   const plugin = query.get("plugin");
@@ -707,9 +702,7 @@ function parseShadowsocks(link: string, tag: string): ParsedXrayShareLink {
       warnings.push(`未知插件 ${pluginOptions.name} 已忽略。`);
     }
   }
-  const parsed = finishNode(tag, "shadowsocks", address, port, { servers: [server] }, stream, remark, warnings);
-  parsed.outbound.mux = { enabled: false, concurrency: -1 };
-  return parsed;
+  return finishNode(tag, "shadowsocks", settings, stream, remark, warnings);
 }
 
 function parseSocksUrl(link: string, tag: string): ParsedXrayShareLink {
@@ -718,8 +711,7 @@ function parseSocksUrl(link: string, tag: string): ParsedXrayShareLink {
   const address = normalizeAddress(url.hostname);
   const port = url.port ? parsePort(url.port) : 1080;
   const credentials = decodeSocksUserInfo(url);
-  const users = credentials ? [{ user: credentials.user, pass: credentials.pass }] : [];
-  return finishNode(tag, "socks", address, port, { servers: [{ address, port, users }] }, undefined, fragmentRemark(url), []);
+  return finishNode(tag, "socks", { address, port, ...credentials }, undefined, fragmentRemark(url), []);
 }
 
 function parseHostPortCredentials(link: string, tag: string): ParsedXrayShareLink {
@@ -729,8 +721,8 @@ function parseHostPortCredentials(link: string, tag: string): ParsedXrayShareLin
   }
   const address = normalizeAddress(parts[0]);
   const port = parsePort(parts[1]);
-  const users = parts.length === 4 ? [{ user: parts[2], pass: parts[3] }] : [];
-  return finishNode(tag, "socks", address, port, { servers: [{ address, port, users }] }, undefined, "", []);
+  const credentials = parts.length === 4 ? { user: parts[2], pass: parts[3] } : undefined;
+  return finishNode(tag, "socks", { address, port, ...credentials }, undefined, "", []);
 }
 
 /** Hysteria2 URI values carry "100" or "100 mbps"; Xray's Brutal rates want an explicit unit. */
@@ -824,20 +816,20 @@ function parseHysteria2(link: string, tag: string): ParsedXrayShareLink {
       ? { finalmask: { ...(udp.length ? { udp } : {}), ...(Object.keys(quicParams).length ? { quicParams } : {}) } }
       : {}),
   };
-  return finishNode(tag, "hysteria", address, port, { version: 2, address, port }, stream, fragmentRemark(url), warnings);
+  return finishNode(tag, "hysteria", { version: 2, address, port }, stream, fragmentRemark(url), warnings);
 }
 
 function parseHttpUrl(link: string, tag: string): ParsedXrayShareLink {
   const url = parseUrl(link, "http");
   const address = normalizeAddress(url.hostname);
   const port = url.port ? parsePort(url.port) : url.protocol === "https:" ? 443 : 80;
-  const users = url.username
-    ? [{ user: safeDecodeUriComponent(url.username), pass: safeDecodeUriComponent(url.password) }]
-    : [];
+  const credentials = url.username
+    ? { user: safeDecodeUriComponent(url.username), pass: safeDecodeUriComponent(url.password) }
+    : undefined;
   const stream = url.protocol === "https:"
     ? buildStreamSettings({ network: "tcp", security: "tls", sni: url.hostname }, address)
     : undefined;
-  return finishNode(tag, "http", address, port, { servers: [{ address, port, users }] }, stream, fragmentRemark(url), []);
+  return finishNode(tag, "http", { address, port, ...credentials }, stream, fragmentRemark(url), []);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -953,7 +945,7 @@ function buildStreamSettings(params: TransportParams, address: string): XrayStre
       }
       break;
     case "ws":
-      stream.wsSettings = { path, ...(host ? { host, headers: { Host: host } } : {}) };
+      stream.wsSettings = { path, ...(host ? { host } : {}) };
       break;
     case "grpc":
       stream.grpcSettings = {
@@ -1031,9 +1023,7 @@ function transportDetail(stream: XrayStreamSettings | undefined): string | undef
 function finishNode(
   tag: string,
   protocol: XrayProtocol,
-  address: string,
-  port: number,
-  settings: Record<string, unknown>,
+  settings: XrayOutbound["settings"],
   stream: XrayStreamSettings | undefined,
   remark: string,
   warnings: string[],
@@ -1044,8 +1034,8 @@ function finishNode(
     outbound,
     summary: {
       protocol,
-      address,
-      port,
+      address: settings.address,
+      port: settings.port,
       network: stream?.network ?? "tcp",
       security: stream?.security ?? "none",
       remark: remark.trim(),
@@ -1053,6 +1043,11 @@ function finishNode(
       warnings,
     },
   };
+}
+
+function applySocketOptions(outbound: XrayOutbound, options: NonNullable<XrayStreamSettings["sockopt"]>): void {
+  const stream = outbound.streamSettings ??= { network: "tcp", security: "none" };
+  stream.sockopt = { ...stream.sockopt, ...options };
 }
 
 function applyUtlsFingerprint(outbound: XrayOutbound, fingerprint: string | undefined): void {

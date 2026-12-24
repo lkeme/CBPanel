@@ -376,7 +376,7 @@ function proxySettingsFrom(proxy: ProxyEntity): ProxySettings {
 
 /**
  * The front proxy a chained proxy names, with its credentials. One level only: a front proxy that is
- * itself chained is used as a plain node, since Xray's proxySettings hop is a single indirection.
+ * itself chained is used as a plain node. Only the main outbound sets a dialerProxy.
  */
 async function resolveXrayPreProxy(proxy: ProxySettings): Promise<ProxySettings | undefined> {
   const preProxyId = proxy.preProxyId.trim();

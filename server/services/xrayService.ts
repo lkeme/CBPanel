@@ -782,10 +782,15 @@ export function engineLogHint(logTail: string): string | undefined {
 }
 
 function logSummary(logTail: string): string {
-  const trimmed = logTail.trim();
-  if (!trimmed) return "";
-  const lines = trimmed.split(/\r?\n/).filter(Boolean);
-  return `；引擎日志：${lines.slice(-3).join(" | ").slice(0, 600)}`;
+  const lines = logTail.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length === 0) return "";
+  // Xray appends the root cause after the config path and any intermediate errors. Trim each line first:
+  // real stderr lines may carry leading whitespace or a timestamp prefix before the failure marker.
+  const failure = [...lines].reverse().find((line) => line.includes("Failed to start:"));
+  const marker = failure?.slice(failure.indexOf("Failed to start:"));
+  const detail = marker?.replace(/^Failed to start: main: failed to load config files: \[.*?\] > /, "")
+    ?? lines.slice(-3).join(" | ");
+  return `；引擎日志：${detail.length > 600 ? `…${detail.slice(-599)}` : detail}`;
 }
 
 function safeFileName(value: string): string {

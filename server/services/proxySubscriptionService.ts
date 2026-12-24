@@ -479,15 +479,14 @@ export function proxyInputFromShareLink(link: string, sourceUrl?: string): Parti
   const name = summary.remark || `${summary.address}:${summary.port}`;
   const notes = sourceUrl ? subscriptionNote(sourceUrl) : "";
   if (summary.protocol === "socks" || summary.protocol === "http") {
-    const server = (parsed.outbound.settings as { servers: Array<{ address: string; port: number; users?: Array<{ user: string; pass: string }> }> }).servers[0];
-    const user = server.users?.[0];
+    const { address, port, user, pass } = parsed.outbound.settings;
     return {
       name,
       scheme: summary.protocol === "socks" ? "socks5" : summary.security === "tls" ? "https" : "http",
-      host: server.address,
-      port: String(server.port),
-      username: user?.user ?? "",
-      password: user?.pass ?? "",
+      host: address,
+      port: String(port),
+      username: user ?? "",
+      password: pass ?? "",
       notes,
     };
   }

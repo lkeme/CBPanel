@@ -92,6 +92,9 @@ test("remembering a subscription imports its nodes as members, and a refresh mak
 
     const after = (await repository.listProxies({ includeSecrets: true })).filter((proxy) => proxy.subscriptionId === subscriptionId);
     assert.deepEqual(after.map((proxy) => proxy.name).sort(), ["Node A v2", "Node D", "Plain C"]);
+    const socks = after.find((proxy) => proxy.name === "Plain C");
+    assert.equal(socks?.username, "user");
+    assert.equal(socks?.password, "pass");
     const renamed = after.find((proxy) => proxy.name === "Node A v2");
     assert.equal(renamed?.id, members.find((proxy) => proxy.name === "Node A")?.id, "a renamed node keeps its record");
     assert.equal(renamed?.shareLink, VLESS_A_RENAMED);

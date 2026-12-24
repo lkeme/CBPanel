@@ -32,7 +32,9 @@ if (process.env.FAKE_XRAY_FAIL_BIND === "1") {
   process.exit(23);
 }
 if (process.env.FAKE_XRAY_EXIT_CODE) {
-  console.error("Failed to start: main: failed to load config files: [config.json] > fake failure");
+  console.error("[Warning] " + "Deprecated transport. ".repeat(30));
+  const prefix = process.env.FAKE_XRAY_PREFIXED_FAILURE === "1" ? "2026/12/24 10:00:00.000000 [Fatal] " : "";
+  console.error(prefix + 'Failed to start: main: failed to load config files: [config.json] > common/errors: The feature VLESS outbound "settings.vnext" has been removed');
   process.exit(Number(process.env.FAKE_XRAY_EXIT_CODE));
 }
 const server = net.createServer((socket) => {
@@ -60,6 +62,7 @@ process.on("SIGINT", stop);
 export type FakeEngineLaunchPlan = {
   failBind?: boolean;
   exitCode?: number;
+  prefixedFailure?: boolean;
   crashAfterMs?: number;
 };
 
@@ -85,6 +88,7 @@ export async function writeFakeXrayEngine(directory: string): Promise<FakeXrayEn
       const env: NodeJS.ProcessEnv = { ...(options?.env ?? process.env) };
       if (plan.failBind) env.FAKE_XRAY_FAIL_BIND = "1";
       if (plan.exitCode !== undefined) env.FAKE_XRAY_EXIT_CODE = String(plan.exitCode);
+      if (plan.prefixedFailure) env.FAKE_XRAY_PREFIXED_FAILURE = "1";
       if (plan.crashAfterMs !== undefined) env.FAKE_XRAY_CRASH_AFTER_MS = String(plan.crashAfterMs);
       return spawn(process.execPath, [scriptPath, ...args], { ...options, env });
     }) as unknown as typeof spawn,

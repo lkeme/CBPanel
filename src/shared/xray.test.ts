@@ -65,11 +65,11 @@ test("parseXrayShareLink builds a VMess outbound with WebSocket + TLS stream set
   assert.equal(parsed.outbound.tag, XRAY_MAIN_OUTBOUND_TAG);
   assert.equal(parsed.outbound.protocol, "vmess");
   assert.deepEqual(parsed.outbound.settings, {
-    vnext: [{ address: "vm.example.com", port: 443, users: [{ id: UUID, alterId: 0, security: "auto" }] }],
+    address: "vm.example.com", port: 443, id: UUID, security: "auto",
   });
   assert.equal(parsed.outbound.streamSettings?.network, "ws");
   assert.equal(parsed.outbound.streamSettings?.security, "tls");
-  assert.deepEqual(parsed.outbound.streamSettings?.wsSettings, { path: "/ws", host: "cdn.example.com", headers: { Host: "cdn.example.com" } });
+  assert.deepEqual(parsed.outbound.streamSettings?.wsSettings, { path: "/ws", host: "cdn.example.com" });
   assert.deepEqual(parsed.outbound.streamSettings?.tlsSettings, { serverName: "sni.example.com", alpn: ["h2", "http/1.1"] });
   assert.equal(parsed.summary.remark, "US 节点");
   assert.equal(parsed.summary.address, "vm.example.com");
@@ -87,6 +87,7 @@ test("parseXrayShareLink maps VMess gRPC and the Shadowrocket legacy VMess form"
   const legacy = `vmess://${Buffer.from(`auto:${UUID}@legacy.example.com:10086`).toString("base64")}?remarks=Legacy%20Node&obfs=websocket&path=/legacy&tls=1&obfsParam=host.example.com`;
   const parsed = parseXrayShareLink(legacy);
   assert.equal(parsed.outbound.protocol, "vmess");
+  assert.deepEqual(parsed.outbound.settings, { address: "legacy.example.com", port: 10086, id: UUID, security: "auto" });
   assert.equal(parsed.summary.address, "legacy.example.com");
   assert.equal(parsed.summary.port, 10086);
   assert.equal(parsed.summary.remark, "Legacy Node");
@@ -100,7 +101,7 @@ test("parseXrayShareLink builds a VLESS REALITY + XHTTP outbound with flow and f
   const parsed = parseXrayShareLink(link);
   assert.equal(parsed.outbound.protocol, "vless");
   assert.deepEqual(parsed.outbound.settings, {
-    vnext: [{ address: "reality.example.com", port: 443, users: [{ id: UUID, encryption: "none", flow: "xtls-rprx-vision" }] }],
+    address: "reality.example.com", port: 443, id: UUID, encryption: "none", flow: "xtls-rprx-vision",
   });
   assert.equal(parsed.outbound.streamSettings?.network, "xhttp");
   assert.equal(parsed.outbound.streamSettings?.security, "reality");
@@ -142,7 +143,7 @@ test("parseXrayShareLink covers mKCP, HTTP/2, HTTPUpgrade and QUIC transports", 
 test("parseXrayShareLink defaults Trojan to TLS and keeps an explicit security", () => {
   const plain = parseXrayShareLink("trojan://pa%3Ass@trojan.example.com:443?type=ws&path=%2Ftj&host=tj.example.com#TJ");
   assert.equal(plain.outbound.protocol, "trojan");
-  assert.deepEqual(plain.outbound.settings, { servers: [{ address: "trojan.example.com", port: 443, password: "pa:ss" }] });
+  assert.deepEqual(plain.outbound.settings, { address: "trojan.example.com", port: 443, password: "pa:ss" });
   assert.equal(plain.outbound.streamSettings?.security, "tls");
   assert.equal(plain.outbound.streamSettings?.tlsSettings?.serverName, "tj.example.com");
   assert.equal(plain.summary.remark, "TJ");
@@ -155,15 +156,14 @@ test("parseXrayShareLink defaults Trojan to TLS and keeps an explicit security",
 test("parseXrayShareLink reads SIP002, legacy and Shadowsocks-2022 links", () => {
   const sip002 = parseXrayShareLink(`ss://${Buffer.from("aes-256-gcm:pass").toString("base64")}@ss.example.com:8388#SS%20One`);
   assert.equal(sip002.outbound.protocol, "shadowsocks");
-  assert.deepEqual(sip002.outbound.settings, { servers: [{ address: "ss.example.com", port: 8388, method: "aes-256-gcm", password: "pass" }] });
-  assert.deepEqual(sip002.outbound.mux, { enabled: false, concurrency: -1 });
+  assert.deepEqual(sip002.outbound.settings, { address: "ss.example.com", port: 8388, method: "aes-256-gcm", password: "pass" });
   assert.equal(sip002.summary.remark, "SS One");
 
   const legacy = parseXrayShareLink(`ss://${Buffer.from("chacha20-ietf-poly1305:pw@[2001:db8::1]:9000").toString("base64")}`);
-  assert.deepEqual(legacy.outbound.settings, { servers: [{ address: "2001:db8::1", port: 9000, method: "chacha20-ietf-poly1305", password: "pw" }] });
+  assert.deepEqual(legacy.outbound.settings, { address: "2001:db8::1", port: 9000, method: "chacha20-ietf-poly1305", password: "pw" });
 
   const ss2022 = parseXrayShareLink("ss://2022-blake3-aes-128-gcm:YctPZ6U7xPPcU%2Bgp3u%2B0tx%2FtRizJN9K8y%2BuKlW2qjlI%3D:extra@[2001:db8::2]:8443?uot=1#2022");
-  const server = (ss2022.outbound.settings as { servers: Array<Record<string, unknown>> }).servers[0];
+  const server = ss2022.outbound.settings;
   assert.equal(server.method, "2022-blake3-aes-128-gcm");
   assert.equal(server.password, "YctPZ6U7xPPcU+gp3u+0tx/tRizJN9K8y+uKlW2qjlI=:extra");
   assert.equal(server.address, "2001:db8::2");
@@ -185,27 +185,27 @@ test("parseXrayShareLink maps Shadowsocks plugins and warns about unsupported on
   const v2rayPlugin = parseXrayShareLink(`ss://${Buffer.from("aes-128-gcm:x").toString("base64")}@ss.example.com:443?plugin=v2ray-plugin%3Btls%3Bhost%3Dcdn.example.com%3Bpath%3D%2Fv2`);
   assert.equal(v2rayPlugin.outbound.streamSettings?.network, "ws");
   assert.equal(v2rayPlugin.outbound.streamSettings?.security, "tls");
-  assert.deepEqual(v2rayPlugin.outbound.streamSettings?.wsSettings, { path: "/v2", host: "cdn.example.com", headers: { Host: "cdn.example.com" } });
+  assert.deepEqual(v2rayPlugin.outbound.streamSettings?.wsSettings, { path: "/v2", host: "cdn.example.com" });
 });
 
 test("parseXrayShareLink handles SOCKS and HTTP links in every common shape", () => {
   const v2rayN = parseXrayShareLink(`socks://${Buffer.from("alice:s3cret").toString("base64")}@socks.example.com:1080#S5`);
-  assert.deepEqual(v2rayN.outbound.settings, { servers: [{ address: "socks.example.com", port: 1080, users: [{ user: "alice", pass: "s3cret" }] }] });
+  assert.deepEqual(v2rayN.outbound.settings, { address: "socks.example.com", port: 1080, user: "alice", pass: "s3cret" });
   assert.equal(v2rayN.summary.remark, "S5");
 
   const plainAuth = parseXrayShareLink("socks5://bob:p%40ss@10.1.1.1:1081");
-  assert.deepEqual(plainAuth.outbound.settings, { servers: [{ address: "10.1.1.1", port: 1081, users: [{ user: "bob", pass: "p@ss" }] }] });
+  assert.deepEqual(plainAuth.outbound.settings, { address: "10.1.1.1", port: 1081, user: "bob", pass: "p@ss" });
 
   const noAuth = parseXrayShareLink("socks5h://[::1]");
-  assert.deepEqual(noAuth.outbound.settings, { servers: [{ address: "::1", port: 1080, users: [] }] });
+  assert.deepEqual(noAuth.outbound.settings, { address: "::1", port: 1080 });
 
   const colonForm = parseXrayShareLink("107.150.98.193:1536:user:pass");
-  assert.deepEqual(colonForm.outbound.settings, { servers: [{ address: "107.150.98.193", port: 1536, users: [{ user: "user", pass: "pass" }] }] });
-  assert.deepEqual(parseXrayShareLink("107.150.98.193:1536").outbound.settings, { servers: [{ address: "107.150.98.193", port: 1536, users: [] }] });
+  assert.deepEqual(colonForm.outbound.settings, { address: "107.150.98.193", port: 1536, user: "user", pass: "pass" });
+  assert.deepEqual(parseXrayShareLink("107.150.98.193:1536").outbound.settings, { address: "107.150.98.193", port: 1536 });
 
   const http = parseXrayShareLink("http://carol:pw@proxy.example.com:8080");
   assert.equal(http.outbound.protocol, "http");
-  assert.deepEqual(http.outbound.settings, { servers: [{ address: "proxy.example.com", port: 8080, users: [{ user: "carol", pass: "pw" }] }] });
+  assert.deepEqual(http.outbound.settings, { address: "proxy.example.com", port: 8080, user: "carol", pass: "pw" });
   assert.equal(http.outbound.streamSettings, undefined);
 
   const https = parseXrayShareLink("https://proxy.example.com");
@@ -267,12 +267,12 @@ test("extractXrayShareLinks splits pasted lists and decodes base64 subscription 
 test("xrayOutboundFromProxy wraps the native schemes and delegates share links", () => {
   const socks = xrayOutboundFromProxy({ scheme: "socks5", host: "10.0.0.2", port: "1080", username: "u", password: "p", shareLink: "" }, "custom");
   assert.equal(socks.outbound.tag, "custom");
-  assert.deepEqual(socks.outbound.settings, { servers: [{ address: "10.0.0.2", port: 1080, users: [{ user: "u", pass: "p" }] }] });
+  assert.deepEqual(socks.outbound.settings, { address: "10.0.0.2", port: 1080, user: "u", pass: "p" });
 
   const https = xrayOutboundFromProxy({ scheme: "https", host: "proxy.example.com", port: "443", username: "", password: "", shareLink: "" });
   assert.equal(https.outbound.protocol, "http");
   assert.equal(https.outbound.streamSettings?.security, "tls");
-  assert.deepEqual(https.outbound.settings, { servers: [{ address: "proxy.example.com", port: 443, users: [] }] });
+  assert.deepEqual(https.outbound.settings, { address: "proxy.example.com", port: 443 });
 
   const xray = xrayOutboundFromProxy({ scheme: "xray", host: "", port: "", username: "", password: "", shareLink: `vless://${UUID}@x.example.com:443` });
   assert.equal(xray.outbound.protocol, "vless");
@@ -280,7 +280,7 @@ test("xrayOutboundFromProxy wraps the native schemes and delegates share links",
 });
 
 test("buildXrayConfig exposes one loopback SOCKS inbound routed to the main outbound", () => {
-  const main = parseXrayShareLink(`vless://${UUID}@main.example.com:443?security=tls&type=ws&path=/m`).outbound;
+  const main = parseXrayShareLink(`vless://${UUID}@main.example.com:443?security=tls&type=ws&path=/m&host=cdn.example.com`).outbound;
   const config = buildXrayConfig({ localPort: 34567, main, logLevel: "error" });
   assert.deepEqual(config.log, { loglevel: "error" });
   assert.equal(config.inbounds.length, 1);
@@ -293,25 +293,29 @@ test("buildXrayConfig exposes one loopback SOCKS inbound routed to the main outb
     domainStrategy: "AsIs",
     rules: [{ type: "field", inboundTag: ["socks-in"], outboundTag: XRAY_MAIN_OUTBOUND_TAG }],
   });
-  const mainOutbound = config.outbounds[0] as { proxySettings?: unknown; streamSettings: { tlsSettings: { fingerprint?: string } } };
-  assert.equal(mainOutbound.proxySettings, undefined);
-  assert.equal(mainOutbound.streamSettings.tlsSettings.fingerprint, undefined);
+  const mainOutbound = config.outbounds[0] as typeof main;
+  assert.deepEqual(mainOutbound.settings, { address: "main.example.com", port: 443, id: UUID, encryption: "none" });
+  assert.deepEqual(mainOutbound.streamSettings?.wsSettings, { path: "/m", host: "cdn.example.com" });
+  assert.deepEqual(mainOutbound.streamSettings?.tlsSettings, { serverName: "cdn.example.com" });
+  assert.equal(mainOutbound.streamSettings?.sockopt, undefined);
   // The caller's outbound is never mutated.
   assert.equal(main.tag, XRAY_MAIN_OUTBOUND_TAG);
-  assert.equal(main.proxySettings, undefined);
+  assert.equal(main.streamSettings?.sockopt, undefined);
 });
 
 test("buildXrayConfig chains the main node through the front proxy at the transport layer", () => {
   const main = parseXrayShareLink(`vless://${UUID}@main.example.com:443?security=reality&pbk=SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc&sni=s`).outbound;
   const pre = parseXrayShareLink("socks5://u:p@front.example.com:1080").outbound;
   const config = buildXrayConfig({ localPort: 1, main, pre, ipStrategy: "ipv4-first", utlsFingerprint: { main: "chrome" } });
-  const [mainOut, preOut] = config.outbounds as Array<{ tag: string; proxySettings?: unknown; streamSettings?: { sockopt?: unknown; realitySettings?: { fingerprint?: string } } }>;
+  const [mainOut, preOut] = config.outbounds as Array<typeof main>;
   assert.equal(mainOut.tag, XRAY_MAIN_OUTBOUND_TAG);
   assert.equal(preOut.tag, XRAY_PRE_OUTBOUND_TAG);
-  assert.deepEqual(mainOut.proxySettings, { tag: XRAY_PRE_OUTBOUND_TAG, transportLayer: true });
+  assert.equal("proxySettings" in mainOut, false);
+  assert.deepEqual(mainOut.streamSettings?.sockopt, { dialerProxy: XRAY_PRE_OUTBOUND_TAG });
+  assert.equal(main.streamSettings?.sockopt, undefined);
   assert.equal(mainOut.streamSettings?.realitySettings?.fingerprint, "chrome");
   // Only the dialing outbound — the front proxy — resolves names locally.
-  assert.equal(mainOut.streamSettings?.sockopt, undefined);
+  assert.deepEqual(preOut.settings, { address: "front.example.com", port: 1080, user: "u", pass: "p" });
   assert.deepEqual(preOut.streamSettings?.sockopt, { domainStrategy: "UseIPv4v6" });
   const direct = config.outbounds[2] as { settings: Record<string, unknown> };
   assert.deepEqual(direct.settings, { domainStrategy: "UseIPv4v6" });

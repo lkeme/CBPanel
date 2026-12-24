@@ -143,12 +143,14 @@ test("start chains a native proxy behind a front proxy and masks both", async ()
     assert.equal(handle.upstream, "socks5://target.example.com:1081");
     assert.equal(handle.preProxy, "vless://****@node.example.com:443#Node");
     const config = JSON.parse(await fs.readFile(path.join(harness.dataDir, "xray", "instances", "profile-chain", "config.json"), "utf8")) as {
-      outbounds: Array<{ tag: string; protocol: string; proxySettings?: { tag: string; transportLayer: boolean } }>;
+      outbounds: Array<{ tag: string; protocol: string; settings: unknown; streamSettings?: { sockopt?: unknown } }>;
     };
     assert.equal(config.outbounds[0].protocol, "socks");
-    assert.deepEqual(config.outbounds[0].proxySettings, { tag: "proxy-pre", transportLayer: true });
+    assert.deepEqual(config.outbounds[0].settings, { address: "target.example.com", port: 1081 });
+    assert.deepEqual(config.outbounds[0].streamSettings?.sockopt, { dialerProxy: "proxy-pre" });
     assert.equal(config.outbounds[1].tag, "proxy-pre");
     assert.equal(config.outbounds[1].protocol, "vless");
+    assert.deepEqual(config.outbounds[1].settings, { address: "node.example.com", port: 443, id: UUID, encryption: "none" });
   } finally {
     await harness.dispose();
   }
@@ -196,17 +198,35 @@ test("start retries on another port when the engine reports a bind failure", asy
   }
 });
 
-test("start fails with XRAY_STARTUP_FAILED and leaves no instance when the engine exits", async () => {
+test("start preserves the fatal error after long warnings and leaves no instance when the engine exits", async () => {
   const harness = await createHarness();
   try {
-    harness.engine.plans.push({ exitCode: 5 });
+    harness.engine.plans.push({ exitCode: 23 });
     await assert.rejects(
       harness.service.start({ ownerId: "profile-dead", proxy: xrayProxy() }),
-      (error: unknown) => (error as { code?: string }).code === "XRAY_STARTUP_FAILED" && /fake failure/.test((error as Error).message),
+      { code: "XRAY_STARTUP_FAILED", message: /code 23.*settings\.vnext.*has been removed/ },
     );
     assert.equal(harness.engine.spawnCount, 1);
     assert.deepEqual((await harness.service.readStatus()).instances, []);
-    assert.match((await harness.service.readStatus()).lastError ?? "", /Xray 引擎启动失败/);
+    const lastError = (await harness.service.readStatus()).lastError ?? "";
+    assert.match(lastError, /Xray 引擎启动失败.*settings\.vnext/);
+    assert.doesNotMatch(lastError, /\[Warning\]/);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("start keeps the root cause when the failure line carries a timestamp prefix", async () => {
+  const harness = await createHarness();
+  try {
+    harness.engine.plans.push({ exitCode: 23, prefixedFailure: true });
+    await assert.rejects(
+      harness.service.start({ ownerId: "profile-prefixed", proxy: xrayProxy() }),
+      { code: "XRAY_STARTUP_FAILED", message: /code 23.*settings\.vnext.*has been removed/ },
+    );
+    const lastError = (await harness.service.readStatus()).lastError ?? "";
+    assert.match(lastError, /Xray 引擎启动失败.*settings\.vnext/);
+    assert.doesNotMatch(lastError, /\[Warning\]/);
   } finally {
     await harness.dispose();
   }
