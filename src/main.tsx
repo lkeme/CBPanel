@@ -25,7 +25,6 @@ import {
   proxyNameFromSettings,
   reservedProfileNames,
   sortProfiles,
-  workbenchViewBodyKey,
   workbenchViewTitleKey,
 } from "./components/profiles/profileWorkbenchHelpers";
 import type { ExtensionImportDialogState, TextInputDialogState } from "./components/registry/RegistryDialogs";
@@ -1165,7 +1164,7 @@ function App() {
       bodyCode: ADVANCED_WEB_ENTRY_CODE,
       label: t("confirm.advancedWebEntryLabel"),
       placeholder: t("confirm.advancedWebEntryPlaceholder"),
-      confirmLabel: t("actions.apply"),
+      confirmLabel: t("actions.enable"),
       secret: true,
       busyKey: "settings",
       validate: (value) => (value === ADVANCED_WEB_ENTRY_CODE ? null : t("error.invalidTarget")),
@@ -1699,8 +1698,6 @@ function App() {
     });
   }
 
-  const workbenchViewBody = workbenchViewBodyKey(workbenchView, browserCoreMissing);
-
   return (
     <TooltipProvider delayDuration={180}>
       <main
@@ -1756,7 +1753,6 @@ function App() {
                   <WorkbenchViewIcon size={18} view={workbenchView} />
                 </span>
                 <h1>{t(workbenchViewTitleKey(workbenchView))}</h1>
-                {workbenchViewBody && <p>{t(workbenchViewBody)}</p>}
               </div>
             </header>
 
@@ -1764,7 +1760,6 @@ function App() {
               <div className="offline-banner" role="status">
                 <WifiOff size={17} aria-hidden="true" />
                 <span>{t("workspace.offlineBody")}</span>
-                <strong>{t("workspace.offlineShort")}</strong>
               </div>
             )}
 

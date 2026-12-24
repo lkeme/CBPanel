@@ -2,57 +2,29 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Search, SearchX } from "lucide-react";
 
 import { EmptyState } from "../ui/EmptyState";
-import { ModuleHeader } from "../runtime/ModuleHeader";
 import { matchesQuery } from "./registrySearch";
 
-/**
- * One page surface for every workbench view: an optional toolbar band above a single card,
- * mirroring the environment table. Sidebar pages already own their heading in the page header, so
- * they pass no `title`; only a sub-view that names itself (the extension acquisition workspace)
- * renders the inner heading.
- */
 export function RegistryModuleShell({
-  body,
   bodyClassName,
   children,
   flush = false,
-  icon,
-  title,
   toolbar,
 }: {
-  body?: string;
   /** Modifier for the scrolling body slot, e.g. `is-empty` so an empty panel fills it. */
   bodyClassName?: string;
   children: ReactNode;
   /** Drops the card chrome so the inner surface (the proxy table card) is the only card. */
   flush?: boolean;
-  icon?: ReactNode;
-  title?: string;
   toolbar?: ReactNode;
 }) {
   return (
     <div className="module-frame">
       {toolbar && <div className="registry-toolbar">{toolbar}</div>}
       <section className={flush ? "module-surface is-flush" : "module-surface"}>
-        {title && <ModuleHeader body={body ?? ""} icon={icon} title={title} />}
         <div className={bodyClassName ? `module-surface-body ${bodyClassName}` : "module-surface-body"}>{children}</div>
       </section>
     </div>
   );
-}
-
-export function RegistryModuleEmpty({
-  action,
-  body,
-  icon,
-  title,
-}: {
-  action?: ReactNode;
-  body?: string;
-  icon?: ReactNode;
-  title: string;
-}) {
-  return <EmptyState action={action} description={body} icon={icon} title={title} />;
 }
 
 /**
@@ -85,9 +57,7 @@ export function RegistryListShell<T>({
   action,
   beforeList,
   beforeListWhenEmpty = false,
-  emptyBody,
   emptyTitle,
-  filterEmptyBody,
   filterEmptyTitle,
   filterResetLabel,
   footer,
@@ -111,10 +81,8 @@ export function RegistryListShell<T>({
   beforeList?: (context: { pagedItems: T[]; visibleItems: T[] }) => ReactNode;
   /** Render `beforeList` even when there are no items, e.g. for the sources a list is fed from. */
   beforeListWhenEmpty?: boolean;
-  emptyBody: string;
-  /** Headline for the never-had-any-items state; the module's own title is a poor empty-state title. */
-  emptyTitle: string;
-  filterEmptyBody: string;
+  /** Omit to place the primary action in the empty panel. */
+  emptyTitle?: string;
   filterEmptyTitle: string;
   filterResetLabel: string;
   /** Rendered after the list, still inside the scrolling body. */
@@ -163,36 +131,27 @@ export function RegistryListShell<T>({
   // `is-empty` centres every child; a pinned panel must stay full width at the top instead, so the
   // empty state moves into its own slot that takes the remaining height.
   const usesEmptySlot = pinnedBeforeList && !hasVisibleItems;
-  // One empty state, two placements: inside the slot that takes the height left below a pinned
-  // panel, or filling the whole body when nothing else is rendered above it.
-  const renderEmpty = (empty: { action?: ReactNode; body?: string; icon?: ReactNode; title: string }) =>
-    usesEmptySlot ? (
-      <div className="registry-empty-slot">
-        <RegistryModuleEmpty {...empty} />
-      </div>
-    ) : (
-      <RegistryModuleEmpty {...empty} />
-    );
-  const emptyState = {
-    action:
-      filtered && hasItems ? (
+  const noMatches = filtered && hasItems;
+  const showEmptyAction = !hasItems && !emptyTitle;
+  const emptyState = (
+    <EmptyState
+      icon={noMatches ? <SearchX size={26} aria-hidden="true" /> : icon}
+      title={noMatches ? filterEmptyTitle : emptyTitle}
+      action={noMatches ? (
         <button className="command subtle" onClick={() => setQuery("")} type="button">
           {filterResetLabel}
         </button>
-      ) : undefined,
-    body: filtered && hasItems ? filterEmptyBody : emptyBody,
-    icon: filtered && hasItems ? <SearchX size={26} aria-hidden="true" /> : icon,
-    title: filtered && hasItems ? filterEmptyTitle : emptyTitle,
-  };
-  const list =
-    hasVisibleItems ? (
-      <div className={listClassName} role={listRole}>
-        {listHeader?.({ pagedItems, visibleItems })}
-        {pagedItems.map(renderItem)}
-      </div>
-    ) : (
-      renderEmpty(emptyState)
-    );
+      ) : showEmptyAction ? action : undefined}
+    />
+  );
+  const list = hasVisibleItems ? (
+    <div className={listClassName} role={listRole}>
+      {listHeader?.({ pagedItems, visibleItems })}
+      {pagedItems.map(renderItem)}
+    </div>
+  ) : usesEmptySlot ? (
+    <div className="registry-empty-slot">{emptyState}</div>
+  ) : emptyState;
   const paginationFooter =
     pagination && visibleItems.length > 0 ? (
       <footer className="registry-pagination">
@@ -249,8 +208,7 @@ export function RegistryListShell<T>({
       // height to the empty panel, so the state centres in the window instead of hugging the header.
       bodyClassName={usesEmptySlot ? "empty-with-pinned" : hasVisibleItems || pinnedBeforeList ? undefined : "is-empty"}
       toolbar={
-        // The shell renders this outside the scrolling body, so the create action stays reachable.
-        hasItems && !listToolbar ? (
+        showEmptyAction ? null : hasItems && !listToolbar ? (
           <>
             {action}
             <label className="search-box registry-search" aria-label={searchPlaceholder}>

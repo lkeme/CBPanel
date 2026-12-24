@@ -52,7 +52,6 @@ export type ExtensionAcquisitionUiKey =
   | "extension.acquisition.cancelled"
   | "extension.acquisition.channel.googleDescription"
   | "extension.acquisition.channel.mirrorDescription"
-  | "extension.acquisition.channel.noneBody"
   | "extension.acquisition.channel.noneTitle"
   | "extension.acquisition.channel.providerError"
   | "extension.acquisition.channel.selected"

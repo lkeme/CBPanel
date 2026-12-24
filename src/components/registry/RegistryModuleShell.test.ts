@@ -14,8 +14,9 @@ test("an empty list renders one centred empty panel instead of a stranded card",
 
   assert.ok(html.includes("module-surface-body is-empty"));
   assert.ok(html.includes("empty-panel"));
-  assert.ok(html.includes("empty.title"));
-  assert.ok(html.includes("empty.body"));
+  assert.doesNotMatch(html, /empty-panel-title|empty-panel-description|registry-toolbar/);
+  assert.match(html, /class="empty-panel-action"><button[^>]*>new<\/button>/);
+  assert.equal(html.match(/>new<\/button>/g)?.length, 1);
   assert.equal(html.includes("module-list"), false, "an empty list must not render its list grid");
   assert.equal(html.includes("summary"), false);
   assert.equal(searchInput.test(html), false, "there is nothing to search yet, so the box stays out");
@@ -40,7 +41,7 @@ test("a filtered list with no matches explains the filter and offers a reset", (
 
   assert.ok(html.includes("empty-panel"));
   assert.ok(html.includes("filter.title"));
-  assert.ok(html.includes("filter.body"));
+  assert.doesNotMatch(html, /empty-panel-description/);
   assert.ok(html.includes("clear-but-done"), "the reset action lives in the empty panel");
   // The search box stays, so the query can be edited as well as cleared.
   assert.equal(searchInput.test(html), true);
@@ -52,10 +53,7 @@ test("a list with its own toolbar keeps search, rows and paging in one surface",
   const html = renderToStaticMarkup(
     React.createElement(RegistryListShell<Row>, {
       action: React.createElement("button", { type: "button" }, "add"),
-      emptyTitle: "empty.title",
-      emptyBody: "empty.body",
       filterEmptyTitle: "filter.title",
-      filterEmptyBody: "filter.body",
       filterResetLabel: "clear-but-done",
       haystack: (item: Row) => item.name,
       icon: null,
@@ -103,10 +101,7 @@ function renderList({
   return renderToStaticMarkup(
     React.createElement(RegistryListShell<Row>, {
       action: React.createElement("button", { className: "command primary", type: "button" }, "new"),
-      emptyTitle: "empty.title",
-      emptyBody: "empty.body",
       filterEmptyTitle: "filter.title",
-      filterEmptyBody: "filter.body",
       filterResetLabel: "clear-but-done",
       haystack: (item: Row) => item.name,
       icon: React.createElement("span", null, "icon"),

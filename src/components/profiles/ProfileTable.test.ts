@@ -45,7 +45,7 @@ test("an idle stopped profile exposes Launch", () => {
 test("an empty collection offers a clear next action", () => {
   const html = renderTable({ empty: true });
 
-  assert.ok(html.includes(t("empty.title")));
+  assert.doesNotMatch(html, /empty-panel-title|empty-panel-description/);
   assert.ok(html.includes(t("actions.new")));
 });
 

@@ -835,7 +835,7 @@ function PrivateChannelFields({
   const releasesStale = !connected || configurationDirty;
   return (
     <>
-      <Field label={t("browserCore.privateRepository")} help={t("browserCore.privateRepositoryHelp")} error={repositoryError} wide>
+      <Field label={t("browserCore.privateRepository")} error={repositoryError} wide>
         <input
           value={privateRepositoryUrl}
           onChange={(event) => setPrivateRepositoryUrl(event.target.value)}

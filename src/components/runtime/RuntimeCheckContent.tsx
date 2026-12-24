@@ -1,4 +1,4 @@
-import { Download, Settings2 } from "lucide-react";
+import { CircleAlert, CircleCheck, Settings2 } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
 import { binaryPathOverrideFrom, browserCoreLicenseIssue, type BrowserCoreInfo } from "../../shared/browserCore";
@@ -24,7 +24,6 @@ export function RuntimeCheckContent({
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }) {
   const core = binaryInfo?.core;
-  const update = core?.update;
   const licenseApplies = core?.licensePolicy !== "not-applicable" && core?.channel !== "private";
   const licenseIssue = licenseApplies ? browserCoreLicenseIssue(binaryInfo) : undefined;
   const license = core?.license;
@@ -33,41 +32,34 @@ export function RuntimeCheckContent({
   const coreStatusValue = licenseIssue
     ? t(licenseIssue === "required" ? "browserCore.licenseRequiredShort" : "browserCore.licenseInvalidShort")
     : unverified ? t(license?.checkedAt ? "browserCore.licensePlanUnknown" : "browserCore.licensePlanValidating")
-    : browserCoreMissing ? t("browserCore.missingShort") : t("browserCore.readyShort");
-  const detail = licenseIssue
-    ? t(licenseIssue === "required" ? "error.browserCoreLicenseRequired" : "error.browserCoreLicenseInvalid")
-    : unverified ? t(license?.checkedAt ? "browserCore.licenseCheckUnavailable" : "browserCore.licenseCheckPending")
-    : browserCoreMissing ? t("browserCore.installRequiredDetail") : t("browserCore.launchReadyDetail");
+    : browserCoreMissing ? t("browserCore.missingShort") : t("browserCore.launchReady");
+  const StatusIcon = unavailable ? CircleAlert : CircleCheck;
   return (
     <section className="module-surface runtime-check-page">
       <div className={`runtime-check-hero ${unavailable ? "missing" : "ready"}`}>
         <span className="runtime-check-hero-icon">
-          <Download size={18} aria-hidden="true" />
+          <StatusIcon size={18} aria-hidden="true" />
         </span>
         <div className="runtime-check-hero-copy">
           <div className="runtime-check-hero-title-row">
-            <strong>{licenseIssue || unverified ? t("browserCore.runtimeNotReady") : browserCoreMissing ? t("browserCore.installRequired") : t("browserCore.launchReady")}</strong>
+            <strong>CloakBrowser Chromium</strong>
             <StatusPill tone={licenseIssue || browserCoreMissing ? "error" : unverified ? "warning" : "running"}>{coreStatusValue}</StatusPill>
           </div>
-          <small>{detail}</small>
-          {!browserCoreMissing && (
+          {unverified && license?.checkedAt && <small>{t("browserCore.licenseCheckUnavailable")}</small>}
+          {!browserCoreMissing && binaryInfo?.version && (
             <div className="runtime-check-hero-meta">
-              <span>{t("browserCore.installation")}</span>
-              <strong>{licenseIssue || unverified ? `${t("browserCore.installedShort")} · ${binaryInfo?.version ?? "-"}` : t("browserCore.runtimeCoreReadyDetail", { version: binaryInfo?.version ?? "-" })}</strong>
+              <span>{t("browserCore.installedVersion")}</span>
+              <strong>{binaryInfo.version}</strong>
             </div>
           )}
         </div>
         <div className="row-actions">
           <button className="command primary" onClick={openBrowserCoreSettings} type="button">
             <Settings2 size={17} aria-hidden="true" />
-            {update?.updateAvailable ? t("browserCore.goToUpdate") : t("browserCore.openSettings")}
+            {licenseIssue ? t("preflightItem.action.configureLicense") : t("browserCore.openSettings")}
           </button>
         </div>
       </div>
-
-      {/* The operation panel lives only in Settings → Kernel. It used to be rendered here too, which
-          meant one download appeared as two independently updating copies of the same progress; the
-          page keeps its one job, deciding whether a launch can start. */}
     </section>
   );
 }

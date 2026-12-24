@@ -714,6 +714,7 @@ export function ExtensionArtifactChannelChoice({
   installed = false,
   onCancel,
   onOpenListing,
+  onOpenSources,
   onSelect: _onSelect,
   onStart,
   providerFailure,
@@ -726,6 +727,7 @@ export function ExtensionArtifactChannelChoice({
   installed?: boolean;
   onCancel?: () => void | Promise<void>;
   onOpenListing: (resolution: ExtensionReferenceResolution) => void;
+  onOpenSources: () => void;
   onSelect: (providerId: ExtensionArtifactProviderId) => void;
   onStart: (offer: ExtensionArtifactOffer) => void | Promise<void>;
   providerFailure?: ExtensionArtifactProviderFailure;
@@ -826,7 +828,10 @@ export function ExtensionArtifactChannelChoice({
         <div className="module-empty acquisition-channel-empty">
           <Store aria-hidden="true" size={20} />
           <strong>{t("extension.acquisition.channel.noneTitle")}</strong>
-          <span>{t("extension.acquisition.channel.noneBody")}</span>
+          <button className="command subtle" disabled={busy} onClick={onOpenSources} type="button">
+            <Settings2 aria-hidden="true" size={16} />
+            {t("extension.acquisition.sources.open")}
+          </button>
         </div>
       )}
 

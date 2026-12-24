@@ -168,7 +168,7 @@ export function ProfileEditorProxyTab({
     <div className="editor-grid">
       {/* The master switch sits at the right of the source row: one glance reads source plus state. */}
       <div className="proxy-source-row wide">
-        <Field label={t("form.proxySource")} help={proxyMode === "managed" ? t("form.proxyManagedHint") : t("form.proxyLocalHint")}>
+        <Field label={t("form.proxySource")}>
           <Segmented<ProxySourceMode>
             value={proxyMode}
             options={[

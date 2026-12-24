@@ -62,19 +62,17 @@ export function BrowserCoreOperationPanel({
         {label}
         {detail && <span className="operation-progress-detail">{detail}</span>}
       </p>
-      <div className="operation-log">
-        {!operation || operation.logs.length === 0 ? (
-          <div className="preflight-empty">{t("browserCore.noLogs")}</div>
-        ) : (
-          operation.logs.slice(-8).map((log) => (
+      {operation && operation.logs.length > 0 && (
+        <div className="operation-log">
+          {operation.logs.slice(-8).map((log) => (
             <div className={`operation-log-row ${log.level}`} key={`${log.at}-${log.message}`}>
               <span>{formatTime(log.at)}</span>
               <strong>{log.message}</strong>
               {log.detail && <small>{log.detail}</small>}
             </div>
-          ))
-        )}
-      </div>
+          ))}
+        </div>
+      )}
     </section>
   );
 }

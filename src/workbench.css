@@ -477,11 +477,9 @@ select:focus-visible,
   min-height: 52px;
 }
 
-/* One title row: icon, h1, then the one-line explanation beside it. The breadcrumb duplicated the
-   h1 and the icon, so the header now carries a single identity per view. */
 .workspace-title {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 12px;
   min-width: 0;
 }
@@ -507,17 +505,6 @@ select:focus-visible,
   line-height: 1.18;
 }
 
-.workspace-header p {
-  min-width: 0;
-  margin: 0;
-  overflow: hidden;
-  color: var(--foreground-muted);
-  font-size: var(--text-md);
-  line-height: 1.5;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .offline-banner {
   display: flex;
   align-items: center;
@@ -528,12 +515,6 @@ select:focus-visible,
   border: 1px solid color-mix(in srgb, var(--warning) 26%, var(--border));
   border-radius: 9px;
   font-size: var(--text-md);
-}
-
-.offline-banner strong {
-  flex: 0 0 auto;
-  margin-left: auto;
-  font-size: var(--text-sm);
 }
 
 .workbench-toolbar {
@@ -861,13 +842,6 @@ select:focus-visible,
   color: var(--foreground);
   font-size: var(--font-size-base);
   font-weight: 700;
-}
-
-.empty-panel-description {
-  max-width: 400px;
-  color: var(--foreground-muted);
-  font-size: var(--text-md);
-  line-height: 1.65;
 }
 
 .empty-panel-action {
@@ -1732,17 +1706,6 @@ select:focus-visible,
     align-items: flex-start;
   }
 
-  /* Below tablet width the explanation wraps under the title instead of being clipped. */
-  .workspace-title {
-    flex-wrap: wrap;
-    row-gap: 4px;
-  }
-
-  .workspace-header p {
-    flex: 1 1 100%;
-    white-space: normal;
-  }
-
   .workbench-toolbar {
     flex-wrap: wrap;
   }
@@ -1777,11 +1740,6 @@ select:focus-visible,
     font-size: calc(var(--font-size-base) * 1.44);
   }
 
-  .workspace-header p {
-    flex: 1 1 100%;
-    white-space: normal;
-  }
-
   .toolbar-left {
     min-width: 0;
   }
@@ -1797,10 +1755,6 @@ select:focus-visible,
 
   .offline-banner {
     align-items: flex-start;
-  }
-
-  .offline-banner strong {
-    display: none;
   }
 
   .profile-empty-state {

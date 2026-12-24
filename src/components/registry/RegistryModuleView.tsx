@@ -255,10 +255,7 @@ export function RegistryModuleView({
         summaryText={(shown, total, filtered) =>
           filtered ? t("module.groupSummaryFiltered", { shown, total }) : t("module.groupSummaryTotal", { total })
         }
-        emptyTitle={t("module.groupsEmptyTitle")}
-        emptyBody={t("module.groupsEmptyBody")}
         filterEmptyTitle={t("module.filterEmptyTitle")}
-        filterEmptyBody={t("module.filterEmptyBody")}
         filterResetLabel={t("actions.clearSearch")}
         renderItem={(group) => {
           const entity = group.id ? groupsById.get(group.id) : undefined;
@@ -386,10 +383,7 @@ export function RegistryModuleView({
         summaryText={(shown, total, filtered) =>
           filtered ? t("module.tagSummaryFiltered", { shown, total }) : t("module.tagSummaryTotal", { total })
         }
-        emptyTitle={t("module.tagsEmptyTitle")}
-        emptyBody={t("module.tagsEmptyBody")}
         filterEmptyTitle={t("module.filterEmptyTitle")}
-        filterEmptyBody={t("module.filterEmptyBody")}
         filterResetLabel={t("actions.clearSearch")}
         renderItem={(tag) => {
           const entity = tag.id ? tagsById.get(tag.id) : undefined;
@@ -498,7 +492,6 @@ export function RegistryModuleView({
     const subscriptionPanel = (
       <ProxySubscriptionPanel
         busy={busy}
-        compact={proxies.length === 0 && subscriptions.length === 0}
         editSubscription={editProxySubscription}
         inUseIds={inUseProxyIds}
         locale={locale}
@@ -646,10 +639,8 @@ export function RegistryModuleView({
         summaryText={(shown, total, filtered) =>
           filtered ? t("module.proxySummaryFiltered", { shown, total }) : t("module.proxySummaryTotal", { total })
         }
-        emptyTitle={activeScope ? t("proxy.scope.emptyTitle", { name: activeScope.name }) : t("module.proxiesEmptyTitle")}
-        emptyBody={activeScope ? t("proxy.scope.emptyBody") : t("module.proxiesEmptyBody")}
+        emptyTitle={activeScope ? t("proxy.scope.emptyTitle", { name: activeScope.name }) : undefined}
         filterEmptyTitle={t("module.filterEmptyTitle")}
-        filterEmptyBody={t("module.filterEmptyBody")}
         filterResetLabel={t("actions.clearSearch")}
         renderItem={(stat, index, page) => {
           const proxy = proxiesById.get(stat.id ?? "");
@@ -734,17 +725,17 @@ export function RegistryModuleView({
   return (
     <RegistryListShell
       icon={<Archive size={19} />}
-      action={
+      action={trashRows.length > 0 && (
         <button
           className="command danger subtle"
-          disabled={trashRows.length === 0 || busy === "trash-clear"}
+          disabled={busy === "trash-clear"}
           onClick={() => void clearTrashEnvironments()}
           type="button"
         >
           <Trash2 size={16} aria-hidden="true" />
           {t("actions.emptyTrash")}
         </button>
-      }
+      )}
       beforeList={() => (
         <RegistrySummaryStrip
           items={[
@@ -763,9 +754,7 @@ export function RegistryModuleView({
         filtered ? t("module.trashSummaryFiltered", { shown, total }) : t("module.trashSummaryTotal", { total })
       }
       emptyTitle={t("module.trashEmptyTitle")}
-      emptyBody={t("module.trashEmptyBody")}
       filterEmptyTitle={t("module.filterEmptyTitle")}
-      filterEmptyBody={t("module.filterEmptyBody")}
       filterResetLabel={t("actions.clearSearch")}
       renderItem={({ deletedAtLabel, entry }) => {
         const environment = entry.environment;

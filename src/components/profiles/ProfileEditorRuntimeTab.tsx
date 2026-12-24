@@ -70,7 +70,7 @@ export function ProfileEditorRuntimeTab({
         <Field label={t("form.profileName")} wide error={nameError}>
           <input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} placeholder={t("placeholder.profileName")} />
         </Field>
-        <Field label={t("table.group")} wide help={t("tips.group")}>
+        <Field label={t("table.group")} wide>
           <GroupPicker
             groups={groups}
             value={draft.group}
@@ -78,7 +78,7 @@ export function ProfileEditorRuntimeTab({
             t={t}
           />
         </Field>
-        <Field label={t("table.tags")} wide help={t("tips.tags")}>
+        <Field label={t("table.tags")} wide>
           <TagPicker
             tags={tags}
             value={draft.tags}
@@ -92,7 +92,7 @@ export function ProfileEditorRuntimeTab({
       </FormSection>
 
       <FormSection title={t("editor.section.runtime")}>
-        <Field label={t("table.startUrl")} wide help={t("tips.startUrl")} error={profileStartUrlValidationError(draft, t)}>
+        <Field label={t("table.startUrl")} wide error={profileStartUrlValidationError(draft, t)}>
           <StartUrlCombobox
             customLabel={t("form.startUrlCustom")}
             onChange={(startUrl) => setDraft({ ...draft, startUrl })}
@@ -144,7 +144,7 @@ export function ProfileEditorRuntimeTab({
           launch section. The section names they used to sit under each held one or two rows once their
           neighbours moved here.
         */}
-        <Field label={t("form.viewportMode")} help={t("tips.viewport")}>
+        <Field label={t("form.viewportMode")}>
           <Segmented<ViewportMode>
             value={draft.viewport.mode}
             options={[

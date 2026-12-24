@@ -50,23 +50,6 @@ export function workbenchViewTitleKey(view: WorkbenchView): TranslationKey {
   return "workspace.environmentTitle";
 }
 
-/**
- * The one-line explanation under the page title. It used to sit in a card header inside every
- * module, which repeated the page heading; the page header is now the only heading.
- */
-export function workbenchViewBodyKey(view: WorkbenchView, browserCoreMissing: boolean): TranslationKey | undefined {
-  if (view === "runtimeCheck") {
-    return browserCoreMissing ? "browserCore.runtimeCheckBodyMissing" : "browserCore.runtimeCheckBodyReady";
-  }
-  if (view === "profiles") return "workspace.environmentBody";
-  if (view === "groups") return "module.groupsBody";
-  if (view === "tags") return "module.tagsBody";
-  if (view === "proxies") return "module.proxiesBody";
-  if (view === "extensions") return "module.extensionsBody";
-  if (view === "trash") return "module.trashBody";
-  return undefined;
-}
-
 export function parseProxyInput(value: string, invalidMessage: string): Partial<ProxyEntity> {
   const proxy = parseProxyUrlInput(value);
   if (!proxy) {

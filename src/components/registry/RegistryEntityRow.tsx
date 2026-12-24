@@ -88,18 +88,16 @@ export function RegistryEntityRow({
               {trimmedDescription}
             </span>
           )}
-          <span className="entity-row-previews">
-            {previews.length === 0 ? (
-              <small>{t("registry.noEnvironments")}</small>
-            ) : (
-              previews.map((preview) => (
+          {previews.length > 0 && (
+            <span className="entity-row-previews">
+              {previews.map((preview) => (
                 <span className="entity-preview" key={preview} title={preview}>
                   {preview}
                 </span>
-              ))
-            )}
-            {previewMore > 0 && <span className="entity-preview more">+{previewMore}</span>}
-          </span>
+              ))}
+              {previewMore > 0 && <span className="entity-preview more">+{previewMore}</span>}
+            </span>
+          )}
         </div>
         {usage && usage.total > 0 && (
           <div

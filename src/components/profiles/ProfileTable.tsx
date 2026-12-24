@@ -126,8 +126,7 @@ export function ProfileTable({
           <div className="profile-empty-state">
             <EmptyState
               icon={emptyBecauseFiltering ? <SearchX size={26} /> : <Layers3 size={26} />}
-              title={emptyBecauseFiltering ? t("empty.noResultsTitle") : t("empty.title")}
-              description={emptyBecauseFiltering ? t("empty.noResultsBody") : t("empty.body")}
+              title={emptyBecauseFiltering ? t("empty.noResultsTitle") : undefined}
               action={emptyBecauseFiltering ? (
                 <button className="command subtle" onClick={resetFilters} type="button">{t("filter.reset")}</button>
               ) : (

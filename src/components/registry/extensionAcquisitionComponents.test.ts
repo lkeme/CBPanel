@@ -465,6 +465,7 @@ test("exact ID resolution failures are announced as acquisition failures rather 
 test("a Google failure keeps Google as the corner channel and exposes mirror only as an explicit action", () => {
   const html = renderToStaticMarkup(React.createElement(ExtensionArtifactChannelChoice, {
     onOpenListing: () => undefined,
+    onOpenSources: () => undefined,
     onSelect: () => undefined,
     onStart: () => undefined,
     providerFailure: { providerId: "chrome-web-store", message: "offline" },
@@ -493,6 +494,7 @@ test("a Google failure keeps Google as the corner channel and exposes mirror onl
 test("a Google failure still offers an explicit CRX搜搜 action when the server returned only the selected channel", () => {
   const html = renderToStaticMarkup(React.createElement(ExtensionArtifactChannelChoice, {
     onOpenListing: () => undefined,
+    onOpenSources: () => undefined,
     onSelect: () => undefined,
     onStart: () => undefined,
     providerFailure: { providerId: "chrome-web-store", message: "offline" },
@@ -517,6 +519,7 @@ test("a Google failure still offers an explicit CRX搜搜 action when the server
 test("an originally empty exact-resolution offer list never invents a fallback channel", () => {
   const html = renderToStaticMarkup(React.createElement(ExtensionArtifactChannelChoice, {
     onOpenListing: () => undefined,
+    onOpenSources: () => undefined,
     onSelect: () => undefined,
     onStart: () => undefined,
     providerFailure: { providerId: "chrome-web-store", message: "offline" },
@@ -539,6 +542,7 @@ test("session creation exposes a safe cancellation action while the chosen chann
   const html = renderToStaticMarkup(React.createElement(ExtensionArtifactChannelChoice, {
     onCancel: () => undefined,
     onOpenListing: () => undefined,
+    onOpenSources: () => undefined,
     onSelect: () => undefined,
     onStart: () => undefined,
     resolution: {
@@ -566,6 +570,7 @@ test("an installed result exposes status without another Get-page install action
   const html = renderToStaticMarkup(React.createElement(ExtensionArtifactChannelChoice, {
     installed: true,
     onOpenListing: () => undefined,
+    onOpenSources: () => undefined,
     onSelect: () => undefined,
     onStart: () => undefined,
     providerFailure: { providerId: "crxsoso", message: "stale failure" },

@@ -123,7 +123,7 @@ export function NetworkSettingsPanel({
           />
         </Field>
         {trace.githubMirrorProviderId === "custom" && (
-          <Field label={t("githubMirror.customPrefix")} wide help={t("githubMirror.customPrefixHelp")}>
+          <Field label={t("githubMirror.customPrefix")} wide>
             <input
               value={trace.customGithubMirrorPrefix}
               onChange={(event) => saveTrace({ customGithubMirrorPrefix: event.target.value })}
@@ -257,7 +257,7 @@ function XrayEngineSection({
           </div>
         </div>
       )}
-      <Field label={t("xray.customBinaryPath")} wide help={t("xray.customBinaryPathHelp")}>
+      <Field label={t("xray.customBinaryPath")} wide>
         <input
           value={settings.customBinaryPath}
           onChange={(event) => saveXray({ customBinaryPath: event.target.value })}

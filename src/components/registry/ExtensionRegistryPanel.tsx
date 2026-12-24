@@ -625,6 +625,7 @@ export function ExtensionRegistryPanel({
           ? undefined
           : async () => { await acquisition.cancelSession(); }}
         onOpenListing={openListing}
+        onOpenSources={() => setSourceSettingsOpen(true)}
         onSelect={(providerId) => acquisition.selectProvider(providerId)}
         onStart={(offer) => startOffer(offer.artifactProviderId)}
         providerFailure={providerFailure}
@@ -723,9 +724,6 @@ export function ExtensionRegistryPanel({
     return (
       <>
         <RegistryModuleShell
-          body={t("extension.acquisition.get.description")}
-          icon={<Puzzle size={19} />}
-          title={t("extension.acquisition.get.title")}
           toolbar={
             <>
               {viewSwitch}
@@ -917,9 +915,7 @@ export function ExtensionRegistryPanel({
             ...(summary.failing > 0 ? [t("extension.summaryFailing", { count: summary.failing })] : []),
           ].join(" · ")}
       emptyTitle={t("module.extensionsEmptyTitle")}
-      emptyBody={t("module.extensionsEmptyBody")}
       filterEmptyTitle={t("extension.filterEmptyTitle")}
-      filterEmptyBody={t("module.filterEmptyBody")}
       filterResetLabel={t("actions.clearSearch")}
       action={
         viewSwitch

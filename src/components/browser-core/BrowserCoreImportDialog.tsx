@@ -121,7 +121,6 @@ export function BrowserCoreImportDialog({
       }
       close={close}
       closeDisabled={isBusy}
-      description={t("browserCore.manualImportHelp")}
       labelledBy="browser-core-import-title"
       panelClassName="registry-editor-panel"
       t={t}

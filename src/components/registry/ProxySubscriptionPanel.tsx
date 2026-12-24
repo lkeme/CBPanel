@@ -16,7 +16,6 @@ type Translate = (key: TranslationKey, params?: Record<string, string | number>)
  */
 export function ProxySubscriptionPanel({
   busy,
-  compact = false,
   editSubscription,
   inUseIds,
   locale,
@@ -31,8 +30,6 @@ export function ProxySubscriptionPanel({
   updateSubscription,
 }: {
   busy: string;
-  /** One dense row instead of the full panel, for a library that holds neither proxies nor subscriptions. */
-  compact?: boolean;
   editSubscription: (subscription: ProxySubscriptionEntity) => Promise<void>;
   /** Proxies named by a live environment, for the "in use" count. */
   inUseIds: Set<string>;
@@ -49,8 +46,7 @@ export function ProxySubscriptionPanel({
 }) {
   const refreshingAll = busy === "subscription-refresh-all";
   const [collapsed, setCollapsed] = useState(false);
-  // The compact one-liner has no toggle of its own, so a collapse chosen earlier must not hide it.
-  const showList = compact || !collapsed;
+  const compact = subscriptions.length === 0;
   const toggleLabel = t(collapsed ? "subscription.expand" : "subscription.collapse");
   return (
     <section className={`subscription-panel${compact ? " is-compact" : ""}`} aria-label={t("subscription.title")}>
@@ -82,9 +78,7 @@ export function ProxySubscriptionPanel({
           {t("subscription.new")}
         </button>
       </header>
-      {!showList ? null : subscriptions.length === 0 ? (
-        <p className="subscription-empty">{t(compact ? "subscription.compactHint" : "subscription.empty")}</p>
-      ) : (
+      {!compact && !collapsed && (
         <div className="subscription-list">
           {subscriptions.map((subscription) => {
             const members = proxies.filter((proxy) => proxy.subscriptionId === subscription.id);

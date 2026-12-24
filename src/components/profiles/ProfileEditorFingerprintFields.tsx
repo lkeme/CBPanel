@@ -120,7 +120,7 @@ export function WebrtcFields({
           onChange={(value) => updateWebrtcMode(value as BrowserProfile["fingerprint"]["webrtcIp"])}
         />
       </Field>
-      <Field label="WebRTC IP" help={t("tips.webrtcIp")}>
+      <Field label="WebRTC IP">
         <input
           disabled={fp.webrtcIp !== "custom"}
           value={webrtcIpInputValue}

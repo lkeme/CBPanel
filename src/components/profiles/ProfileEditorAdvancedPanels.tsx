@@ -182,7 +182,6 @@ export function ExtensionBindingPanel({
     <section className="extension-binding-panel wide">
       <div className="panel-heading">
         <strong>{t("form.extensionLibrary")}</strong>
-        <span>{t("tips.extensionLibrary")}</span>
       </div>
       {ephemeral && (
         <div className="preflight-empty">{t("editor.extensionNeedsPersistentMode")}</div>
@@ -193,7 +192,6 @@ export function ExtensionBindingPanel({
       {extensions.length === 0 ? (
         <div className="module-empty compact">
           <strong>{t("module.extensionsEmptyTitle")}</strong>
-          <span>{t("module.extensionsEmptyBody")}</span>
         </div>
       ) : (
         <div className="extension-binding-list">
@@ -204,7 +202,7 @@ export function ExtensionBindingPanel({
               ? t("module.webStoreMetadataOnly")
               : draftIsNew
                 ? t("editor.saveBeforeExtensionBinding")
-                : t("module.extensionNotInstalled");
+                : t(extension.status === "disabled" ? "status.disabled" : "module.extensionNotInstalled");
             const highRiskCount = extension.permissionRisks.filter((risk) => risk.level === "high").length;
             const mediumRiskCount = extension.permissionRisks.filter((risk) => risk.level === "medium").length;
             const stateLabel = extensionInstallStateLabel(extension.installState, t);
@@ -260,10 +258,7 @@ export function ExtensionBindingPanel({
                         {mediumRiskCount > 0 && <span className="risk-badge risk-medium">{t("module.extensionRiskMedium", { count: mediumRiskCount })}</span>}
                       </span>
                     )}
-                    {/* `bound` no longer needs a path comparison: every bound extension reaches the launch
-                        from the library, so "bound but not loadable yet" is exactly the state worth naming. */}
-                    {bound && !installable && <small className="extension-binding-note">{t("module.extensionNotInstalled")}</small>}
-                    {!installable && !bound && <small className="extension-binding-note">{disabledReason}</small>}
+                    {!installable && <small className="extension-binding-note">{disabledReason}</small>}
                     {busy === `extension-bind-draft:${extension.id}` && <small className="extension-binding-note">{t("status.saving")}</small>}
                   </span>
                 </div>

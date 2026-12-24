@@ -51,6 +51,7 @@ export function ConfirmDialog({
   }, [defaultChoice, state]);
 
   const context = { choice: selectedChoice || undefined };
+  const confirmLabel = state.choice?.options.find((option) => option.value === selectedChoice)?.label ?? state.confirmLabel;
 
   return (
     <DialogShell
@@ -68,7 +69,7 @@ export function ConfirmDialog({
             </button>
           )}
           <button className={`command ${state.tone === "danger" ? "danger" : "primary"}`} disabled={isBusy} onClick={() => void state.onConfirm(context)} type="button">
-            {state.confirmLabel}
+            {confirmLabel}
           </button>
         </>
       }

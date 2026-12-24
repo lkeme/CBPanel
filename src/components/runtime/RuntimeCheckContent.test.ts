@@ -18,10 +18,10 @@ test("an installed core with a missing or rejected key is not advertised as laun
     assert.ok(html.includes(translate("zh-CN", invalid ? "browserCore.licenseInvalidShort" : "browserCore.licenseRequiredShort")));
     const state = translate("zh-CN", invalid ? "browserCore.licenseInvalidShort" : "browserCore.licenseRequiredShort");
     assert.equal(html.split(`>${state}<`).length - 1, 1);
-    assert.ok(html.includes(translate("zh-CN", "browserCore.runtimeNotReady")));
-    assert.ok(html.includes(translate("zh-CN", "browserCore.installedShort")));
+    assert.ok(html.includes(translate("zh-CN", "preflightItem.action.configureLicense")));
+    assert.ok(html.includes(translate("zh-CN", "browserCore.installedVersion")));
+    assert.ok(html.includes("156.0.8078.47"));
     assert.equal(html.includes(translate("zh-CN", "browserCore.launchReady")), false);
-    assert.equal(html.includes(translate("zh-CN", "browserCore.launchReadyDetail")), false);
   }
 });
 

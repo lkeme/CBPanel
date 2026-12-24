@@ -3,7 +3,6 @@ import type { BinaryInfo, BrowserCorePrivateRelease } from "../../shared/browser
 import type { XrayEngineStatus } from "../../shared/entities";
 import type { GithubMirrorProbeResponse } from "../../shared/githubMirror";
 import {
-  ADVANCED_WEB_ENTRY_CODE,
   type AppSettings,
   type AppSettingsPatch,
   type BrowserCoreTierMode,
@@ -146,7 +145,7 @@ export function SettingsDrawer({
                 />
               </Field>
               {runtime?.shell === "desktop" && runtime.platform === "windows" && (
-                <Field label={t("settings.closeBehavior")} help={t("settings.closeBehaviorHelp")}>
+                <Field label={t("settings.closeBehavior")}>
                   <Segmented<DesktopCloseBehavior>
                     value={normalized.desktop.closeBehavior}
                     options={[
@@ -197,7 +196,7 @@ export function SettingsDrawer({
                   }
                 />
               </Field>
-              <Field label={t("settings.monoFont")} help={t("settings.monoFontHelp")}>
+              <Field label={t("settings.monoFont")}>
                 <input
                   value={normalized.appearance.monoFontFamily}
                   onChange={(event) =>
@@ -288,10 +287,7 @@ export function SettingsDrawer({
               </div>
             </section>
             <section className="settings-section">
-              <div className="settings-section-title-with-tip">
-                <h2>{t("settings.maintenanceEntry")}</h2>
-                <InfoTip text={t("tips.advancedWebEntry", { code: ADVANCED_WEB_ENTRY_CODE })} />
-              </div>
+              <h2>{t("settings.maintenanceEntry")}</h2>
               <ToggleField
                 label={t("settings.advancedWebEntry")}
                 checked={normalized.desktop.advancedWebEntry}

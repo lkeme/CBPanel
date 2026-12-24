@@ -2380,12 +2380,6 @@ button:disabled {
   line-height: 1.12;
 }
 
-.workspace-header p {
-  margin: 3px 0 0;
-  color: var(--foreground-muted);
-  font-size: 13px;
-}
-
 /* The page's only title now that module cards no longer repeat it. The tile carries the same icon
    as the sidebar entry, so the current view reads the same in both places. */
 .workspace-title {
@@ -3673,35 +3667,6 @@ dl.browser-core-download-details .mono-cell {
   }
 }
 
-.module-header {
-  display: grid;
-  grid-template-columns: 42px minmax(0, 1fr);
-  gap: 12px;
-  align-items: center;
-}
-
-.module-header > span {
-  display: grid;
-  place-items: center;
-  width: 42px;
-  height: 42px;
-  color: var(--primary);
-  background: var(--primary-soft);
-  border: 1px solid color-mix(in srgb, var(--primary) 24%, var(--border));
-  border-radius: var(--radius);
-}
-
-.module-header h2 {
-  margin: 0;
-  font-size: 19px;
-  font-weight: 850;
-}
-
-.module-header p {
-  margin: 4px 0 0;
-  color: var(--foreground-muted);
-}
-
 .module-card-grid,
 .module-chip-grid,
 .module-list {
@@ -4481,15 +4446,6 @@ dl.browser-core-download-details .mono-cell {
   font-size: 16px;
   font-weight: 800;
   line-height: 1.35;
-}
-
-.empty-panel-description {
-  max-width: 44ch;
-  margin: 0;
-  color: var(--foreground-muted);
-  font-size: 13px;
-  line-height: 1.6;
-  overflow-wrap: anywhere;
 }
 
 .empty-panel-action {
@@ -8976,12 +8932,6 @@ body.is-column-dragging .column-config-row:not(.dragging) {
   flex: 0 0 auto;
 }
 
-.subscription-empty {
-  margin: 0;
-  color: var(--foreground-muted);
-  font-size: 12px;
-}
-
 .subscription-list {
   display: grid;
   gap: 6px;
@@ -10102,10 +10052,6 @@ body.is-column-dragging .column-config-row:not(.dragging) {
 
 .subscription-panel.is-compact {
   padding: 8px 12px;
-}
-
-.subscription-panel.is-compact .subscription-empty {
-  line-height: 1.5;
 }
 
 .subscription-row.tone-warning {

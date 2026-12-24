@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { X } from "lucide-react";
+import { CircleAlert, X } from "lucide-react";
 
 import type { Locale, TranslationKey } from "../../i18n";
 import type {
@@ -351,7 +351,7 @@ export function RegistryEntityDialog({
       bodyClassName="modal-body registry-editor-body"
       close={close}
       closeDisabled={isBusy}
-      description={t(kind === "group" ? "registry.editor.groupDescription" : "registry.editor.tagDescription")}
+      description={kind === "group" && "isDefault" in draft && draft.isDefault ? t("module.defaultGroupLocked") : undefined}
       labelledBy="registry-editor-title"
       panelClassName="registry-editor-panel"
       t={t}
@@ -380,7 +380,7 @@ export function RegistryEntityDialog({
       <div className="registry-editor-preview">
         <span className="registry-color-dot" style={{ background: draft.color }} aria-hidden="true" />
         <strong>{draft.name || t(kind === "group" ? "actions.newGroup" : "actions.newTag")}</strong>
-        <small>{draft.description || t("registry.editor.noDescription")}</small>
+        {draft.description && <small>{draft.description}</small>}
       </div>
     </DialogShell>
   );
@@ -451,7 +451,7 @@ export function RegistryMergeDialog({
       <div className="reference-summary">
         <span>{t("registry.merge.source")}</span>
         <strong>{entity.name}</strong>
-        <small>{entity.description || t("registry.editor.noDescription")}</small>
+        {entity.description && <small>{entity.description}</small>}
       </div>
       <Field label={t("registry.merge.target")}>
         <SelectMenu
@@ -621,7 +621,6 @@ export function ExtensionImportDialog({
       }
       close={close}
       closeDisabled={isBusy}
-      description={t("extension.import.description")}
       labelledBy="extension-import-title"
       panelClassName="registry-editor-panel"
       t={t}
@@ -702,9 +701,11 @@ export function ExtensionImportDialog({
       {state.kind === "directory" && directoryImportResult?.failed.length ? (
         <ExtensionDirectoryImportFailures failed={directoryImportResult.failed} t={t} />
       ) : null}
-      <div className="preflight-empty">
-        {t(archiveKind ? "extension.import.archiveNote" : "extension.import.webPathNote")}
-      </div>
+      {(!archiveKind || !isTauri()) && (
+        <div className="preflight-empty">
+          {t(archiveKind ? "extension.import.archiveNote" : "extension.import.webPathNote")}
+        </div>
+      )}
     </DialogShell>
   );
 }
@@ -849,7 +850,10 @@ export function ExtensionReferenceDialog({
           </li>
         ))}
       </ul>
-      <p className="muted-line">{t("extension.references.cleanupNote")}</p>
+      <p className="muted-line flex items-center gap-2">
+        <CircleAlert aria-hidden="true" className="shrink-0" size={16} />
+        {t("extension.references.cleanupNote")}
+      </p>
       <div className="reference-action-grid">
         <button
           className="command"
@@ -1211,7 +1215,6 @@ export function ProxyEditorDialog({
       bodyClassName="modal-body proxy-editor-body"
       close={close}
       closeDisabled={isBusy}
-      description={t("proxy.editor.description")}
       labelledBy="proxy-editor-title"
       panelClassName="proxy-editor-panel"
       t={t}
@@ -1319,7 +1322,6 @@ export function ProxyAddDialog({
             <div className="proxy-editor-preview proxy-import-result is-error" role="alert">
               <span>{t("proxy.import.errorTitle")}</span>
               <strong>{proxyImportErrorMessage(error, t)}</strong>
-              <small>{t("proxy.import.errorHint")}</small>
             </div>
           )}
           {result && (

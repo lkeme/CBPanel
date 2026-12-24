@@ -68,7 +68,6 @@ export function DetailsDrawer({
       }
       close={close}
       contentClassName="drawer-scroll detail-drawer"
-      subtitle={t("workspace.inspectorHint")}
       t={t}
       title={draft.name}
     >
@@ -295,7 +294,6 @@ function EffectiveArgPanel({
       <button aria-expanded={open} className="panel-heading panel-toggle" onClick={() => setOpen((current) => !current)} type="button">
         {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
         <strong>{t("preflight.effectiveArgs")}</strong>
-        <span>{t("preflight.effectiveArgsHint")}</span>
       </button>
       {open && (
         <>
