@@ -18,6 +18,10 @@ import {
 } from "../../src/shared/entities";
 import {
   chromeWebStoreListingUrl,
+  compareExtensionPackage,
+  compareExtensionVersions,
+  extensionUpdateDisposition,
+  type ExtensionUpdateState,
   selectedExtensionArtifactProvider,
 } from "../../src/shared/extensionAcquisition";
 import { createId, nowIso } from "../../src/shared/profile";
@@ -455,6 +459,9 @@ export class ExtensionService {
       ? createId("extension")
       : request.targetExtensionId?.trim();
     if (!targetId) throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "Acquisition target is missing.");
+    if (acquisition.purpose === "update" && acquisition.targetExtensionId !== targetId) {
+      throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "An update must retain its checked target.");
+    }
     assertServerExtensionId(targetId);
     if (request.disposition !== "create") {
       const candidate = acquisition.conflictCandidates.find((item) => item.extensionId === targetId);
@@ -541,12 +548,21 @@ export class ExtensionService {
       if (request.disposition !== "create" && acquisition.targetUpdatedAt && existing.updatedAt !== acquisition.targetUpdatedAt) {
         throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The extension changed after this update session was created.");
       }
-      if (request.disposition === "upgrade" && compareExtensionVersions(acquisition.package.version, existing.version) < 0) {
-        throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The verified package is older than the installed extension.");
+      const replacing = request.disposition === "upgrade" || request.disposition === "reinstall";
+      if (acquisition.purpose === "update" || request.disposition === "reinstall") {
+        const { kind } = compareExtensionPackage(existing, acquisition.package.version, acquisition.verification.crxSha256);
+        if (acquisition.purpose !== "update" || request.disposition !== extensionUpdateDisposition(kind)) {
+          throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The requested operation does not match the verified package version.");
+        }
+      } else if (replacing) {
+        const order = compareExtensionVersions(acquisition.package.version, existing.version);
+        if (order < 0 || (order === 0 && isLoadableInstallState(existing.installState))) {
+          throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "An upgrade requires a newer package.");
+        }
       }
       const developerFingerprint = persistedDeveloperFingerprint(existing);
       if (
-        request.disposition === "upgrade"
+        replacing
         && existing.provenance?.verification.level === "cws-publisher-verified"
         && (
           existing.provenance.verification.publisherTrustRootId !== acquisition.verification.publisherTrustRootId
@@ -576,7 +592,7 @@ export class ExtensionService {
         throw acquisitionError("ACQUISITION_IDENTITY_CONFLICT", "The selected extension has a different canonical store identity.");
       }
       if (
-        request.disposition === "upgrade"
+        replacing
         && !metadataOnlyWithoutIdentity
         && (existing.updateProviderId !== acquisition.selectedProviderId || existing.storeIdentity?.storeId !== acquisition.storeId)
       ) {
@@ -689,6 +705,7 @@ export class ExtensionService {
       },
       provenance: {
         schemaVersion: 1,
+        ...(existing && existing.installState !== "metadata-only" ? { previousVersion: existing.version } : {}),
         ...(acquisition.catalog ? {
           catalog: {
             providerId: acquisition.catalog.providerId,
@@ -1239,7 +1256,7 @@ export class ExtensionService {
       });
     }
     if (extension.provenance?.verification.level === "cws-publisher-verified") {
-      return this.ensureVerifiedStoreSnapshot(extension);
+      return this.ensureVerifiedStoreSnapshot(extension, true);
     }
     if (extension.sourceKind === "managed-snapshot") {
       if (extension.localPath && isLoadableInstallState(extension.installState)) return this.checkInternal(id);
@@ -1508,7 +1525,6 @@ export class ExtensionService {
           {
             updateProviderId: providerId,
             updateState: { status: "idle", checkedAt: nowIso() },
-            updatePolicy: providerId === "chrome-web-store" ? "auto" : "notify",
           },
           () => throwIfProviderProbeAborted(signal),
         );
@@ -1527,7 +1543,7 @@ export class ExtensionService {
   async recordRemoteUpdateObservation(
     id: string,
     providerId: "chrome-web-store" | "crxsoso",
-    observation: { status: "idle" | "available" | "provider-disabled" | "provider-unavailable" | "takedown"; availableVersion?: string; errorCode?: string },
+    observation: Omit<ExtensionUpdateState, "checkedAt">,
     expectedUpdatedAt?: string,
   ): Promise<ExtensionEntity> {
     return this.withExtensionMutation([id], async () => {
@@ -2109,18 +2125,18 @@ export class ExtensionService {
     }
   }
 
-  private async ensureVerifiedStoreSnapshot(extension: ExtensionEntity): Promise<ExtensionEntity> {
+  private async ensureVerifiedStoreSnapshot(extension: ExtensionEntity, reinstall = false): Promise<ExtensionEntity> {
     let candidate = extension;
     if (candidate.localPath && isLoadableInstallState(candidate.installState)) {
       candidate = await this.checkInternal(candidate.id);
-      if (candidate.localPath && isLoadableInstallState(candidate.installState)) return candidate;
+      if (candidate.localPath && isLoadableInstallState(candidate.installState) && !reinstall) return candidate;
     }
     try {
       return await this.restoreVerifiedStoreSnapshot(candidate);
     } catch (error) {
       if ((error as { reconciliationRequired?: unknown }).reconciliationRequired) throw error;
       await this.options.repository.updateExtension(candidate.id, {
-        installState: "local-missing",
+        installState: candidate.localPath && isLoadableInstallState(candidate.installState) ? candidate.installState : "local-missing",
         lastCheckedAt: nowIso(),
         lastError: (error as Error).message,
       }).catch(() => undefined);
@@ -2217,6 +2233,7 @@ export class ExtensionService {
       const bindings = await this.options.repository.listExtensionEnvironmentBindings(extension.id);
       const restoredEntity: ExtensionEntity = {
         ...extension,
+        provenance: { ...extension.provenance, previousVersion: extension.version },
         localPath: path.resolve(this.options.extensionCacheDir, extension.id),
         installState: "installed",
         lastInstalledAt: timestamp,
@@ -3018,17 +3035,6 @@ function sameStringSet(left: readonly string[], right: readonly string[]): boole
   const a = [...left].sort();
   const b = [...right].sort();
   return a.every((value, index) => value === b[index]);
-}
-
-function compareExtensionVersions(left: string, right: string): number {
-  const a = left.split(".").map((part) => Number.parseInt(part, 10));
-  const b = right.split(".").map((part) => Number.parseInt(part, 10));
-  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
-    const av = Number.isFinite(a[index]) ? a[index] : 0;
-    const bv = Number.isFinite(b[index]) ? b[index] : 0;
-    if (av !== bv) return av - bv;
-  }
-  return 0;
 }
 
 function assertServerExtensionId(value: string): void {

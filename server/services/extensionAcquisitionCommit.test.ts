@@ -223,7 +223,26 @@ test("verified metadata upgrade preserves identity and bindings while added perm
     permissionApprovalToken: risky.permissionApprovalToken,
   });
   assert.equal(approved.version, "3.0.0");
+  assert.equal(approved.provenance?.previousVersion, "2.0.0");
   assert.deepEqual(approved.permissions.sort(), ["cookies", "storage"]);
+  const repackaged = createSyntheticStoreCrx3({
+    name: "Repacked Extension", version: "3.0.0", permissions: ["storage"], signingKeys,
+  });
+  const replacement = await prepareAcquisition(
+    directory, repackaged.bytes, repackaged.storeId, verifier.verifyFile, "abcdefghijklmnopqrstuvwxyzABCDEI",
+  );
+  replacement.purpose = "update";
+  replacement.targetUpdatedAt = approved.updatedAt;
+  replacement.targetExtensionId = approved.id;
+  replacement.conflictCandidates = [{ ...risky.conflictCandidates[0], version: approved.version }];
+  await assert.rejects(service.commitPreparedAcquisition(replacement, {
+    disposition: "upgrade", targetExtensionId: approved.id,
+  }), { code: "ACQUISITION_CONFLICT_TARGET_INVALID" });
+  assert.equal((await repository.getExtension(approved.id))?.sha256, approved.sha256);
+  const replaced = await service.commitPreparedAcquisition(replacement, { disposition: "reinstall", targetExtensionId: approved.id });
+  assert.equal(replaced.version, approved.version);
+  assert.equal(replaced.provenance?.previousVersion, approved.version);
+  assert.notEqual(replaced.sha256, approved.sha256);
   repository.close();
 });
 
@@ -497,6 +516,21 @@ test("provider disablement at the repository boundary prevents a stale provider 
     false,
   );
   setup.repository.close();
+});
+
+test("an explicit reinstall republishes a healthy retained extension and records the same version", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-explicit-reinstall-"));
+  const { repository, service, extension } = await committedStoreExtension(directory);
+  try {
+    const result = await service.reinstall(extension.id);
+    assert.equal(result.sha256, extension.sha256);
+    assert.equal(result.version, extension.version);
+    assert.equal(result.provenance?.previousVersion, extension.version);
+    assert.notEqual(result.lastInstalledAt, extension.lastInstalledAt);
+  } finally {
+    repository.close();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("verified reinstall rebuilds a missing unpacked tree from the retained CRX without network access", async () => {

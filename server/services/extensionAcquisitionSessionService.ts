@@ -5,6 +5,9 @@ import path from "node:path";
 import type { ExtensionEntity } from "../../src/shared/entities";
 import {
   chromeWebStoreListingUrl,
+  compareExtensionPackage,
+  extensionUpdateDisposition,
+  type ExtensionUpdateState,
   isCanonicalChromeExtensionId,
   type ExtensionAcquisitionConflictCandidate,
   type ExtensionAcquisitionErrorCode,
@@ -85,11 +88,7 @@ export interface ExtensionAcquisitionSessionServiceOptions {
   recordUpdateObservation?: (
     targetExtensionId: string,
     providerId: ExtensionArtifactProviderId,
-    observation: {
-      status: "idle" | "available" | "provider-disabled" | "provider-unavailable" | "takedown";
-      availableVersion?: string;
-      errorCode?: string;
-    },
+    observation: Omit<ExtensionUpdateState, "checkedAt">,
     expectedUpdatedAt?: string,
   ) => Promise<ExtensionEntity>;
   now?: () => number;
@@ -105,7 +104,6 @@ export interface ExtensionAcquisitionSessionServiceOptions {
 type AcquisitionSession = {
   view: ExtensionAcquisitionSessionView;
   targetExtensionId?: string;
-  targetVersion?: string;
   targetUpdatedAt?: string;
   permissionApprovalToken?: string;
   addedPermissions: string[];
@@ -250,7 +248,6 @@ export class ExtensionAcquisitionSessionService {
         expiresAt: new Date(expiresAtMs).toISOString(),
       },
       targetExtensionId: normalized.targetExtensionId,
-      targetVersion: purposeTarget?.version,
       targetUpdatedAt: purposeTarget?.updatedAt,
       root,
       artifactPath,
@@ -462,12 +459,6 @@ export class ExtensionAcquisitionSessionService {
         limits: this.options.archiveLimits,
         signal: session.controller.signal,
       });
-      if (session.view.purpose === "update" && session.targetVersion) {
-        const ordering = compareExtensionVersions(packageFacts.version, session.targetVersion);
-        if (ordering < 0) {
-          throw new ExtensionAcquisitionError("ARTIFACT_UNAVAILABLE", "The provider returned an older package than the installed extension.");
-        }
-      }
       session.package = packageFacts;
       this.throwIfStopped(session);
       const conflicts = await this.resolveConflicts(session.view.storeId, verification.developerSpkiSha256);
@@ -485,12 +476,16 @@ export class ExtensionAcquisitionSessionService {
         if (!currentTarget || (session.targetUpdatedAt && currentTarget.updatedAt !== session.targetUpdatedAt)) {
           throw new ExtensionAcquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The extension changed while the update was being prepared.");
         }
+        if (!conflicts.some((candidate) => candidate.extensionId === currentTarget.id && candidate.eligible)) {
+          throw new ExtensionAcquisitionError("ACQUISITION_IDENTITY_CONFLICT", "The package does not match the installed extension.");
+        }
+        const comparison = compareExtensionPackage(currentTarget, packageFacts.version, verification.crxSha256);
         const observed = await this.options.recordUpdateObservation?.(
           session.targetExtensionId,
           session.view.selectedProviderId,
-          packageFacts.version === session.targetVersion
-            ? { status: "idle" }
-            : { status: "available", availableVersion: packageFacts.version },
+          comparison.kind === "newer"
+            ? { status: "available", availableVersion: packageFacts.version }
+            : { status: "idle", checkedVersion: packageFacts.version, packageChanged: comparison.kind === "repackaged" },
           session.targetUpdatedAt,
         );
         // Recording the provider observation is itself a server-owned row
@@ -507,6 +502,7 @@ export class ExtensionAcquisitionSessionService {
           throw new ExtensionAcquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The update target changed while its provider observation was recorded.");
         }
         session.targetUpdatedAt = observedTarget.updatedAt;
+        session.view.comparison = comparison;
       }
       const report = buildReport({
         session,
@@ -866,7 +862,7 @@ function normalizeConfirmRequest(input: ExtensionAcquisitionSessionConfirmReques
     throw new ExtensionAcquisitionError("ACQUISITION_INPUT_UNSUPPORTED", "Confirmation request must be an object.");
   }
   assertAllowedKeys(input as unknown as Record<string, unknown>, ["disposition", "targetExtensionId", "environmentIds", "permissionApprovalToken"]);
-  if (input.disposition !== "create" && input.disposition !== "upgrade" && input.disposition !== "reuse") {
+  if (input.disposition !== "create" && input.disposition !== "upgrade" && input.disposition !== "reinstall" && input.disposition !== "reuse") {
     throw new ExtensionAcquisitionError("ACQUISITION_INPUT_UNSUPPORTED", "Confirmation disposition is unsupported.");
   }
   const targetExtensionId = normalizeOptionalId(input.targetExtensionId);
@@ -889,6 +885,13 @@ function assertServerIssuedTarget(
   request: ExtensionAcquisitionSessionConfirmRequest,
 ): void {
   const conflicts = session.conflicts ?? [];
+  if (session.view.purpose === "update") {
+    if (request.disposition !== extensionUpdateDisposition(session.view.comparison?.kind)) {
+      throw new ExtensionAcquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "This package does not match the requested version change.");
+    }
+  } else if (request.disposition === "reinstall") {
+    throw new ExtensionAcquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "Reinstallation requires a checked update target.");
+  }
   const mismatch = conflicts.some((candidate) => (
     candidate.matchBy === "store-identity"
     && candidate.blockingReason === "developer-identity-mismatch"
@@ -1002,18 +1005,6 @@ function computeAddedPermissions(
   packageFacts: ExtensionPackagePreflightResult,
 ): string[] {
   return extensionPermissionIncreases(target, packageFacts);
-}
-
-function compareExtensionVersions(left: string, right: string): number {
-  const parse = (value: string): number[] => value.split(".").map((part) => Number.parseInt(part, 10));
-  const a = parse(left);
-  const b = parse(right);
-  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
-    const av = Number.isFinite(a[index]) ? a[index] : 0;
-    const bv = Number.isFinite(b[index]) ? b[index] : 0;
-    if (av !== bv) return av - bv;
-  }
-  return 0;
 }
 
 function artifactProviderEnabled(settings: AppSettings, providerId: ExtensionArtifactProviderId): boolean {

@@ -225,7 +225,7 @@ export function decodeSessionCreateRequest(input: unknown): ExtensionAcquisition
 
 export function decodeSessionConfirmRequest(input: unknown): ExtensionAcquisitionSessionConfirmRequest {
   const body = strictBody(input, ["disposition", "targetExtensionId", "environmentIds", "permissionApprovalToken"]);
-  if (body.disposition !== "create" && body.disposition !== "upgrade" && body.disposition !== "reuse") {
+  if (body.disposition !== "create" && body.disposition !== "upgrade" && body.disposition !== "reinstall" && body.disposition !== "reuse") {
     throw new ExtensionAcquisitionError("ACQUISITION_INPUT_UNSUPPORTED", "Confirmation disposition is unsupported.");
   }
   if (body.environmentIds !== undefined && !Array.isArray(body.environmentIds)) {

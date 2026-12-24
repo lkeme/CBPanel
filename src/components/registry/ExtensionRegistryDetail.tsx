@@ -4,6 +4,7 @@ import { FolderOpen } from "lucide-react";
 
 import type { Locale, TranslationKey } from "../../i18n";
 import { errorMessage } from "../../lib/apiClient";
+import { compareExtensionVersions } from "../../shared/extensionAcquisition";
 import type {
   ExtensionEntity,
   ExtensionPermissionRisk,
@@ -62,8 +63,14 @@ function extensionVerificationLabel(level: ExtensionVerificationLevel | undefine
   return t(`extension.detail.verification.${level}` as TranslationKey);
 }
 
-function extensionUpdateStateLabel(state: ExtensionUpdateState | undefined, t: Translate): string {
+function extensionUpdateStateLabel(state: ExtensionUpdateState | undefined, version: string, t: Translate): string {
   if (!state) return t("extension.detail.notRecorded");
+  if (state.status === "idle" && state.checkedVersion) {
+    if (compareExtensionVersions(state.checkedVersion, version) < 0) {
+      return t("extension.update.olderBody", { from: version, to: state.checkedVersion });
+    }
+    return t(state.packageChanged ? "extension.update.repackaged" : "extension.update.current");
+  }
   return t(`extension.detail.updateState.${state.status}` as TranslationKey);
 }
 
@@ -260,8 +267,16 @@ export function ExtensionRowDetail({
             </div>
             <div>
               <dt>{t("extension.detail.updateState")}</dt>
-              <dd>{extensionUpdateStateLabel(updateState, t)}</dd>
+              <dd>{extensionUpdateStateLabel(updateState, effectiveExtension.version, t)}</dd>
             </div>
+            {provenance?.previousVersion && (
+              <div>
+                <dt>{t("extension.update.lastChange")}</dt>
+                <dd>{compareExtensionVersions(provenance.previousVersion, effectiveExtension.version) === 0
+                  ? t("extension.update.reinstalled", { version: effectiveExtension.version })
+                  : t("extension.update.change", { from: provenance.previousVersion, to: effectiveExtension.version })}</dd>
+              </div>
+            )}
             <div>
               <dt>{t("extension.detail.updateCheckedAt")}</dt>
               <dd>{updateState?.checkedAt

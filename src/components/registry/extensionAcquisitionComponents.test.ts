@@ -648,6 +648,37 @@ test("confirmation uses one heading to label the choices and shows its descripti
   }
 });
 
+test("verified update outcomes only offer the matching operation and keep permission approval explicit", () => {
+  for (const kind of ["current", "older", "newer", "repackaged"] as const) {
+    const installedVersion = kind === "newer" ? "1.0" : kind === "older" ? "2.0" : "1.2.3";
+    const report = preflight({
+      conflicts: [{ extensionId: "ext", name: "Example", version: installedVersion, installState: "installed", matchBy: "store-identity", eligible: true }],
+      permissionApproval: { token: "test-token", added: ["cookies"] },
+    });
+    const session: ExtensionAcquisitionSessionView = {
+      ...readySession(report), purpose: "update", comparison: { kind, installedVersion, packageVersion: report.package.version },
+    };
+    const choices = extensionAcquisitionConfirmationChoices(session, "ext");
+    const render = (status: "ready" | "consumed") => renderToStaticMarkup(React.createElement(ExtensionAcquisitionSessionPanel, {
+      locale: "en-US", session: { ...session, status }, t: localeTranslator(extensionAcquisitionEnUS),
+      operation: "idle", targetExtensionId: "ext", onCancel: () => undefined, onConfirm: () => undefined,
+      onRetry: () => undefined, onDone: () => undefined,
+    }));
+    const html = render("ready");
+    assert.ok(html.includes(extensionAcquisitionEnUS[`extension.update.${kind}`]));
+    assert.ok(html.includes(installedVersion));
+    if (kind === "current" || kind === "older") {
+      assert.deepEqual(choices, []);
+      assert.doesNotMatch(html, /checkbox|Reinstall v|Update to v/);
+    } else {
+      assert.deepEqual(choices.map((choice) => choice.request.disposition), [kind === "newer" ? "upgrade" : "reinstall"]);
+      assert.match(html, /type="checkbox"/);
+      assert.match(html, /<button[^>]*disabled=""[^>]*>(Update to|Reinstall) v1\.2\.3/);
+      assert.match(render("consumed"), kind === "newer" ? /Updated to v1\.2\.3/ : /Reinstalled v1\.2\.3/);
+    }
+  }
+});
+
 test("a confirming ready update replaces review details with compact installation progress", () => {
   const report = preflight({
     conflicts: [{
@@ -674,6 +705,48 @@ test("a confirming ready update replaces review details with compact installatio
   assert.ok(html.includes("extension.acquisition.progress.committing"));
   assert.ok(!html.includes("extension.acquisition.confirm.technicalDetails"));
   assert.ok(!html.includes("actions.cancel"));
+});
+
+test("an update committing never offers Cancel and only downloading claims to be downloading", () => {
+  const report = preflight({
+    conflicts: [{
+      extensionId: "extension_existing",
+      name: "Example",
+      version: "1.0.0",
+      installState: "installed",
+      matchBy: "store-identity",
+      eligible: true,
+    }],
+  });
+  const render = (status: "created" | "downloading" | "verifying" | "analyzing" | "committing") => renderToStaticMarkup(
+    React.createElement(ExtensionAcquisitionSessionPanel, {
+      locale: "en-US",
+      onCancel: () => undefined,
+      onConfirm: () => undefined,
+      onDone: () => undefined,
+      onRetry: () => undefined,
+      operation: "idle",
+      session: { ...readySession(report), purpose: "update", status, report: undefined },
+      t,
+      targetExtensionId: "extension_existing",
+    }),
+  );
+
+  for (const status of ["created", "downloading"] as const) {
+    const html = render(status);
+    assert.ok(html.includes("actions.cancelOperation"), status);
+    assert.ok(html.includes("extension.update.download"), status);
+  }
+  for (const status of ["verifying", "analyzing"] as const) {
+    const html = render(status);
+    assert.ok(html.includes("actions.cancelOperation"), status);
+    assert.ok(!html.includes("extension.update.download"), status);
+    assert.ok(html.includes(`extension.acquisition.progress.${status}`), status);
+  }
+  const committing = render("committing");
+  assert.ok(!committing.includes("actions.cancelOperation"));
+  assert.ok(!committing.includes("extension.update.download"));
+  assert.ok(committing.includes("extension.acquisition.progress.committing"));
 });
 
 test("ready review keeps package, channel, proof, risk and discrepancy facts behind technical details", () => {
@@ -819,5 +892,7 @@ function escapeRegExp(value: string): string {
 function localeTranslator(
   dictionary: Readonly<Record<string, string>>,
 ): ExtensionAcquisitionUiTranslator {
-  return (key) => dictionary[key] ?? key;
+  return (key, params = {}) => Object.entries(params).reduce(
+    (text, [name, value]) => text.replaceAll(`{${name}}`, () => String(value)), dictionary[key] ?? key,
+  );
 }

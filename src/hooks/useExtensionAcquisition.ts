@@ -461,11 +461,7 @@ class ExtensionAcquisitionControllerImpl implements ExtensionAcquisitionControll
       this.dispatch({ type: "session-view-received", sequence, view });
       this.observeArtifactHealth(view);
       if (sessionViewNeedsPolling(view)) void this.pollSession(sequence, view.sessionId, controller, false);
-      // Keep the server-side preflight and confirmation/CAS gate, but avoid
-      // making users click through a verbose review for the ordinary case.
-      // A clean install (no existing candidates) and an update with exactly
-      // one eligible requested target are unambiguous; permission increases,
-      // install conflicts, and ambiguous update candidates remain explicit.
+      // Checking an installed extension never authorizes a package replacement.
       const automaticConfirmation = automaticSessionConfirmation(view, request);
       if (automaticConfirmation) void this.confirm(automaticConfirmation).catch(() => undefined);
       return view;
@@ -987,15 +983,8 @@ function automaticSessionConfirmation(
 ): ExtensionAcquisitionSessionConfirmRequest | undefined {
   if (view.status !== "ready" || !view.report || view.report.permissionApproval) return undefined;
   const conflicts = view.report.conflicts ?? [];
-  if (request.purpose === "install") {
-    return conflicts.length === 0 ? { disposition: "create" } : undefined;
-  }
-  if (!request.targetExtensionId || conflicts.length !== 1) return undefined;
-  const candidate = conflicts.find((item) => (
-    item.extensionId === request.targetExtensionId && item.eligible
-  ));
-  return candidate
-    ? { disposition: "upgrade", targetExtensionId: candidate.extensionId }
+  return request.purpose === "install" && view.purpose === "install" && conflicts.length === 0
+    ? { disposition: "create" }
     : undefined;
 }
 

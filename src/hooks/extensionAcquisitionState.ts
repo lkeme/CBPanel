@@ -640,6 +640,7 @@ function selectionFromCatalogItem(item: ExtensionCatalogItem): ExtensionAcquisit
 function cloneSessionView(view: ExtensionAcquisitionSessionView): ExtensionAcquisitionSessionView {
   return {
     ...view,
+    comparison: view.comparison ? { ...view.comparison } : undefined,
     error: view.error ? { ...view.error } : undefined,
     report: view.report
       ? {

@@ -562,6 +562,40 @@ test("clean ready install is confirmed automatically while permission increases 
   assert.equal(confirmCalls, 1, "an existing target still requires an explicit disposition");
 });
 
+for (const poll of [false, true]) {
+  test(`a ${poll ? "polled" : "ready"} store update waits for explicit confirmation even without permission increases`, async () => {
+    let confirms = 0;
+    const ready: ExtensionAcquisitionSessionView = {
+      ...session("ready", "chrome-web-store"),
+      purpose: "update",
+      comparison: { kind: "newer", installedVersion: "0.9", packageVersion: "1.0.0" },
+      report: preflightReport({ conflicts: [{
+        extensionId: "ext", name: "Example", version: "0.9", installState: "installed", matchBy: "store-identity", eligible: true,
+      }] }),
+    };
+    const controller = createExtensionAcquisitionController({
+      settings: settings({ artifactProviderId: "chrome-web-store" }),
+      client: stubClient({
+        createSession: async () => poll ? { ...ready, status: "downloading", report: undefined } : ready,
+        getSession: async () => ready,
+        confirmSession: async () => {
+          confirms += 1;
+          return { session: { ...ready, status: "consumed" }, extension: extension() };
+        },
+      }),
+      reloadState: async () => undefined,
+      pollDelay: async () => undefined,
+    });
+    await controller.startSession({
+      namespace: "chrome-web-store", storeId: STORE_ID, artifactProviderId: "chrome-web-store", purpose: "update", targetExtensionId: "ext",
+    });
+    await until(() => controller.getState().session.view?.status === "ready");
+    assert.equal(confirms, 0);
+    await controller.confirm({ disposition: "upgrade", targetExtensionId: "ext" });
+    assert.equal(confirms, 1);
+  });
+}
+
 test("a polled ready session is auto-confirmed exactly once", async () => {
   let polls = 0;
   let confirms = 0;

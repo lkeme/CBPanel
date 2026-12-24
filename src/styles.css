@@ -1554,6 +1554,69 @@
   overflow: auto;
 }
 
+.modal-panel.extension-update-dialog {
+  width: min(540px, 100%);
+  overflow-wrap: anywhere;
+}
+
+.extension-update-dialog :is(.acquisition-preflight, .acquisition-session-progress, .module-empty) {
+  padding: 0;
+  min-height: 0;
+  border: 0;
+  background: transparent;
+}
+
+.extension-update-dialog :is(.acquisition-confirmation-actions, .acquisition-success-actions) {
+  justify-content: flex-end;
+}
+
+.extension-update-dialog .acquisition-session-progress > button,
+.extension-version-result > button {
+  justify-self: end;
+}
+
+.extension-update-summary,
+.extension-version-result,
+.extension-update-dialog .acquisition-session-terminal {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.extension-version-result {
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+}
+
+.extension-version-result > svg,
+.extension-update-dialog .acquisition-success > svg {
+  color: var(--primary);
+}
+
+.extension-version-result > button {
+  grid-column: 1 / -1;
+}
+
+.extension-update-dialog .acquisition-technical-details .acquisition-preflight-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.extension-update-summary strong {
+  font-size: 20px;
+  font-variant-numeric: tabular-nums;
+}
+
+.extension-update-dialog .modal-body p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--foreground-muted);
+}
+
+.extension-update-dialog .acquisition-technical-details > summary {
+  color: var(--foreground);
+}
+
 @media (max-width: 1024px) {
   /* Four literal tracks are too narrow once the responsive workspace and its
      padding are accounted for. Keep the requested compact-card treatment but

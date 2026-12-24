@@ -417,6 +417,9 @@ test("update observation refreshes the commit CAS token after its own row write"
   const ready = await waitForStatus(service, created.sessionId, "ready");
   assert.equal(ready.status, "ready");
   assert.ok(observedUpdatedAt);
+  assert.deepEqual(ready.comparison, { kind: "newer", installedVersion: "1.0.0", packageVersion: "2.0.0" });
+  assert.equal((await repository.getExtension(target.id))?.updateState?.availableVersion, "2.0.0");
+  assert.equal(commitTargetUpdatedAt, undefined);
   assert.deepEqual(ready.report?.permissionApproval?.added, ["cookies", "https://promoted.test/*"]);
   const permissionApprovalToken = ready.report?.permissionApproval?.token;
   assert.ok(permissionApprovalToken);
@@ -426,6 +429,43 @@ test("update observation refreshes the commit CAS token after its own row write"
     permissionApprovalToken,
   });
   assert.equal(commitTargetUpdatedAt, observedUpdatedAt);
+
+  const sha = createHash("sha256").update(fixture.bytes).digest("hex");
+  for (const [kind, version, digest] of [
+    ["current", "2.0", sha],
+    ["older", "2.0.1", sha],
+    ["repackaged", "2.0.0", "b".repeat(64)],
+  ] as const) {
+    const installed = await repository.updateExtension(target.id, {
+      version, sha256: digest,
+      provenance: { ...target.provenance!, artifact: { ...target.provenance!.artifact, sha256: digest } },
+    });
+    expectedObservationRevision = installed.updatedAt;
+    commitTargetUpdatedAt = undefined;
+    const check = await service.create({
+      namespace: "chrome-web-store", storeId: fixture.storeId, artifactProviderId: "chrome-web-store",
+      purpose: "update", targetExtensionId: target.id,
+    });
+    const result = await waitForStatus(service, check.sessionId, "ready");
+    assert.deepEqual(result.comparison, { kind, installedVersion: version, packageVersion: "2.0.0" });
+    const observed = await repository.getExtension(target.id);
+    assert.equal(observed?.updateState?.status, "idle");
+    assert.equal(observed?.updateState?.checkedVersion, "2.0.0");
+    assert.equal(Boolean(observed?.updateState?.packageChanged), kind === "repackaged");
+    assert.equal(observed?.version, version);
+    assert.equal(observed?.lastInstalledAt, installed.lastInstalledAt);
+    const request = { targetExtensionId: target.id, permissionApprovalToken: result.report?.permissionApproval?.token };
+    await assert.rejects(service.confirm(check.sessionId, { ...request, disposition: "upgrade" }), { code: "ACQUISITION_CONFLICT_TARGET_INVALID" });
+    assert.equal(commitTargetUpdatedAt, undefined);
+    if (kind === "repackaged") {
+      await assert.rejects(service.confirm(check.sessionId, { disposition: "reinstall", targetExtensionId: target.id }), { code: "ACQUISITION_PERMISSION_INCREASE" });
+      await service.confirm(check.sessionId, { ...request, disposition: "reinstall" });
+      assert.equal(commitTargetUpdatedAt, observedUpdatedAt);
+    } else {
+      await assert.rejects(service.confirm(check.sessionId, { ...request, disposition: "reinstall" }), { code: "ACQUISITION_CONFLICT_TARGET_INVALID" });
+      await service.cancel(check.sessionId);
+    }
+  }
 
   expectedObservationRevision = (await repository.getExtension(target.id))!.updatedAt;
   returnInconsistentRevision = true;

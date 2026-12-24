@@ -3,7 +3,10 @@ import test from "node:test";
 import {
   chromeWebStoreListingUrl,
   classifyExtensionReference,
+  compareExtensionPackage,
+  compareExtensionVersions,
   extensionCapabilityDescriptors,
+  extensionUpdateDisposition,
   isCanonicalChromeExtensionId,
   normalizeCrxsosoCatalogIconUrl,
   normalizeExtensionProvenance,
@@ -11,6 +14,7 @@ import {
   normalizeExtensionUpdateProviderId,
   normalizeExtensionUpdateState,
   selectedExtensionArtifactProvider,
+  type ExtensionUpdateComparison,
 } from "./extensionAcquisition";
 
 const STORE_ID = "dhdgffkkebhmkfjojejmpbldmpobfkfo";
@@ -232,4 +236,40 @@ test("strict acquisition projections reject unknown or inconsistent trust facts"
       return true;
     });
   }
+});
+
+test("compareExtensionVersions orders numeric components, trailing zeros and prerelease suffixes", () => {
+  assert.equal(compareExtensionVersions("1.2.3", "1.2.3"), 0);
+  assert.equal(compareExtensionVersions("1.2.3", "1.2.3.0"), 0);
+  assert.equal(compareExtensionVersions("v1.2.3", "1.2.3"), 0);
+  assert.equal(compareExtensionVersions("1.2.4", "1.2.3"), 1);
+  assert.equal(compareExtensionVersions("1.10.0", "1.9.9"), 1);
+  assert.equal(compareExtensionVersions("1.2.3-beta", "1.2.3"), -1);
+  assert.equal(compareExtensionVersions("1.2.3", "1.2.3-beta"), 1);
+  assert.equal(compareExtensionVersions("1.2.3-beta.2", "1.2.3-beta.10"), 0);
+  assert.equal(compareExtensionVersions("1.2.3-rc", "1.2.3-build"), 0);
+});
+
+test("compareExtensionPackage distinguishes newer, current, repackaged and older packages", () => {
+  const installed = { version: "2.0.0", sha256: "a".repeat(64) };
+  const sha = (value: string) => value.repeat(64);
+  const cases: Array<[string, string, ExtensionUpdateComparison["kind"]]> = [
+    ["2.0.1", sha("a"), "newer"],
+    ["2.0.0", sha("a"), "current"],
+    ["2.0.0", sha("b"), "repackaged"],
+    ["1.9.9", sha("a"), "older"],
+    ["1.9.9", sha("b"), "older"],
+  ];
+  for (const [packageVersion, digest, kind] of cases) {
+    assert.deepEqual(compareExtensionPackage(installed, packageVersion, digest), {
+      kind,
+      installedVersion: "2.0.0",
+      packageVersion,
+    });
+  }
+  assert.equal(extensionUpdateDisposition("newer"), "upgrade");
+  assert.equal(extensionUpdateDisposition("repackaged"), "reinstall");
+  assert.equal(extensionUpdateDisposition("current"), undefined);
+  assert.equal(extensionUpdateDisposition("older"), undefined);
+  assert.equal(extensionUpdateDisposition(undefined), undefined);
 });

@@ -5,6 +5,7 @@ import type { ExtensionImportDialogState } from "../components/registry/Registry
 import type { ConfirmDialogState } from "../components/ui/ConfirmDialog";
 import { api, type ApiError, errorMessage, extensionErrorMessage, isReferenceConflict } from "../lib/apiClient";
 import { shortExtensionId } from "../lib/utils";
+import { compareExtensionVersions } from "../shared/extensionAcquisition";
 import type {
   ExtensionDirectoryImportResult,
   ExtensionDirectoryMode,
@@ -429,7 +430,11 @@ export function useExtensionActions({
     try {
       await runMutation({
         mutate: () => api<ExtensionEntity>(`/api/extensions/${extension.id}/check-update`, { method: "POST" }),
-        onSuccess: () => toast("success", t("toast.extensionUpdateChecked")),
+        onSuccess: (checked) => {
+          if (checked.lastError) toast("error", checked.lastError);
+          else if (checked.installState === "update-available") toast("info", t("extension.update.localAvailable", { name: checked.name }));
+          else toast("success", t("extension.update.localCurrent", { name: checked.name, version: checked.version }));
+        },
         refreshAfterFailure: true,
       });
     } finally {
@@ -482,10 +487,7 @@ export function useExtensionActions({
             },
           });
         },
-        onSuccess: () => {
-          setConfirmDialog(null);
-          toast("success", t("toast.extensionUpdated"));
-        },
+        onSuccess: (updated) => announcePackageChange(extension, updated),
         refreshAfterFailure: true,
       });
     } finally {
@@ -494,10 +496,19 @@ export function useExtensionActions({
     return awaitingApproval;
   }
 
+  function announcePackageChange(previous: ExtensionEntity, next: ExtensionEntity) {
+    setConfirmDialog(null);
+    toast("success", compareExtensionVersions(previous.version, next.version) === 0
+      ? t("extension.update.localReinstalled", { name: next.name, version: next.version })
+      : t("extension.update.localUpdated", { name: next.name, from: previous.version, to: next.version }));
+  }
+
   async function reinstallExtension(extension: ExtensionEntity) {
     setConfirmDialog({
       title: t("extension.reinstall.title", { name: extension.name }),
-      body: t("extension.reinstall.body"),
+      body: extension.provenance?.verification.level === "cws-publisher-verified"
+        ? t("extension.update.storeReinstall", { version: extension.version })
+        : t("extension.reinstall.body"),
       confirmLabel: t("actions.reinstall"),
       tone: "warning",
       busyKey: `extension-reinstall:${extension.id}`,
@@ -510,10 +521,7 @@ export function useExtensionActions({
     try {
       await runMutation({
         mutate: () => api<ExtensionEntity>(`/api/extensions/${extension.id}/reinstall`, { method: "POST" }),
-        onSuccess: () => {
-          setConfirmDialog(null);
-          toast("success", t("toast.extensionReinstalled"));
-        },
+        onSuccess: (reinstalled) => announcePackageChange(extension, reinstalled),
         refreshAfterFailure: true,
       });
     } finally {

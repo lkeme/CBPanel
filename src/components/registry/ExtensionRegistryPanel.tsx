@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ChevronDown, ChevronRight, MoreHorizontal, Plus, Puzzle, Search, Settings2 } from "lucide-react";
+import { ChevronDown, ChevronRight, LoaderCircle, MoreHorizontal, Plus, Puzzle, Search, Settings2 } from "lucide-react";
 
 import type { Locale, TranslationKey } from "../../i18n";
 import { useExtensionIcon } from "../../lib/extensionIcons";
@@ -36,8 +36,8 @@ import type { ExtensionModuleStat } from "./registryStats";
 import { RegistryListShell } from "./RegistryModuleShell";
 import { RegistryModuleShell } from "./RegistryModuleShell";
 import { Segmented } from "../ui/form-controls";
-import { ExtensionAcquisitionDialogLoading } from "./RegistryDialogs";
-import type { ExtensionAcquisitionUiTranslator } from "./extensionAcquisitionUi";
+import { ExtensionAcquisitionDialog, ExtensionAcquisitionDialogLoading } from "./RegistryDialogs";
+import { ExtensionAcquisitionErrorText, type ExtensionAcquisitionUiTranslator } from "./extensionAcquisitionUi";
 import type { BrowserRuntimeIdentity } from "./ExtensionRegistryDetail";
 import { ChromeMark } from "./ChromeMark";
 
@@ -409,6 +409,10 @@ export function ExtensionRegistryPanel({
 }: ExtensionRegistryPanelProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [workspaceView, setWorkspaceView] = useState<"library" | "get">("library");
+  const [checking, setChecking] = useState<ExtensionEntity>();
+  // State updates are asynchronous: a double click in one tick would otherwise let both calls pass
+  // the guard before React re-renders. This ref is the synchronous reentrancy lock.
+  const checkingRef = useRef(false);
   const [libraryQuery, setLibraryQuery] = useState("");
   const [sourceSettingsOpen, setSourceSettingsOpen] = useState(false);
   const [savingCapabilityId, setSavingCapabilityId] = useState<ExtensionArtifactProviderId | undefined>();
@@ -549,24 +553,32 @@ export function ExtensionRegistryPanel({
     await acquisition.startSelectedSession();
   }
 
-  async function checkOrStartUpdate(extension: ExtensionEntity) {
+  async function checkForUpdates(extension: ExtensionEntity) {
     if (usesTrustedExtensionAcquisitionUpdate(extension)) {
+      const { operation, view } = acquisition.state.session;
+      if (checkingRef.current || checking || operation !== "idle" || (view && (view.status === "ready" || sessionViewNeedsPolling(view)))) {
+        toast("info", t("extension.acquisition.errorCode.ACQUISITION_SESSION_ACTIVE"));
+        return;
+      }
       if (!canStartTrustedExtensionAcquisitionUpdate(extension) || !extension.storeIdentity || !extension.updateProviderId) {
         toast("error", t("extension.detail.updateProvider.incomplete"));
         return;
       }
+      checkingRef.current = true;
       const selectedProviderId = selectedExtensionArtifactProvider(acquisition.state.settings);
+      setChecking(extension);
       const updateTarget = await extensionForSelectedUpdateProvider({
         extension,
         selectedProviderId,
         transitionUpdateProvider: acquisition.transitionUpdateProvider,
       });
       if (!updateTarget?.storeIdentity) {
+        checkingRef.current = false;
+        setChecking(undefined);
         toast("error", t("extension.acquisition.error"));
         return;
       }
       setCatalogDetail(undefined);
-      setWorkspaceView("get");
       await acquisition.startSession({
         namespace: "chrome-web-store",
         storeId: updateTarget.storeIdentity.storeId,
@@ -866,7 +878,27 @@ export function ExtensionRegistryPanel({
     );
   }
 
-  return (
+  const updateSession = acquisition.state.session.lastRequest?.purpose === "update"
+    && acquisition.state.session.lastRequest.targetExtensionId === checking?.id
+    ? acquisition.state.session
+    : undefined;
+  const updateView = updateSession?.view;
+  const locked = !updateSession || updateSession.operation === "confirming" || updateSession.operation === "cancelling"
+    || updateView?.status === "committing";
+  async function closeUpdate() {
+    if (locked) return;
+    if (!updateView || updateView.status === "ready" || sessionViewNeedsPolling(updateView)) {
+      await acquisition.cancelSession();
+    }
+    acquisition.reset();
+    checkingRef.current = false;
+    setChecking(undefined);
+    if (updateView && updateView.status !== "consumed") {
+      await reloadState().catch(() => toast("error", t("extension.update.refreshFailed")));
+    }
+  }
+
+  const library = (
     <RegistryListShell
       icon={<Puzzle size={19} />}
       items={rows}
@@ -897,7 +929,7 @@ export function ExtensionRegistryPanel({
           browserRuntimeIdentity={browserRuntimeIdentities.get(row.extension.id) ?? { status: "unavailable" }}
           busy={busy}
           checkExtension={checkExtension}
-          checkExtensionUpdate={checkOrStartUpdate}
+          checkExtensionUpdate={checkForUpdates}
           deleteExtension={deleteExtension}
           expanded={expandedIds.has(row.extension.id)}
           installExtension={installExtension}
@@ -911,11 +943,61 @@ export function ExtensionRegistryPanel({
           toast={toast}
           toggleExpanded={toggleExpanded}
           toggleExtensionStatus={toggleExtensionStatus}
-          updateExtension={updateExtension}
+          updateExtension={usesTrustedExtensionAcquisitionUpdate(row.extension) ? checkForUpdates : updateExtension}
           updateProviderTransition={acquisition.state.updateProvider}
         />
       )}
     />
+  );
+  if (!checking) return library;
+  return (
+    <>
+      {library}
+      <ExtensionAcquisitionDialog
+        closeDisabled={locked}
+        closeLabel={t("actions.close")}
+        description={t("extension.update.source", {
+          name: checking.name,
+          version: updateSession?.confirmation?.extension.version ?? checking.version,
+          provider: t(selectedExtensionArtifactProvider(acquisition.state.settings) === "crxsoso"
+            ? "extension.detail.provider.crxsoso" : "extension.detail.provider.google"),
+        })}
+        onClose={() => void closeUpdate()}
+        panelClassName="extension-update-dialog"
+        title={t("extension.update.dialog")}
+      >
+        {updateSession?.error && (!updateView || sessionViewNeedsPolling(updateView)) ? (
+          <div className="acquisition-session-terminal">
+            <div className="inline-error" role="alert"><ExtensionAcquisitionErrorText error={updateSession.error} t={acquisitionT} /></div>
+            <button type="button" className="command primary" onClick={() => void acquisition.retrySession()}>{t("extension.update.retry")}</button>
+          </div>
+        ) : updateSession && updateView ? (
+          <Suspense fallback={<ExtensionAcquisitionContentLoading t={t} />}>
+            <ExtensionAcquisitionSessionPanel
+              confirmedExtension={updateSession.confirmation?.extension}
+              error={updateSession.error}
+              locale={locale as Locale}
+              onCancel={closeUpdate}
+              onConfirm={async (request) => { await acquisition.confirm(request); }}
+              onDone={() => void closeUpdate()}
+              onRetry={async () => { await acquisition.retrySession(); }}
+              onRetryStateRefresh={async () => { await acquisition.retryStateRefresh(); }}
+              operation={updateSession.operation}
+              refreshError={updateSession.refreshError}
+              refreshingState={updateSession.refreshingState}
+              session={updateView}
+              t={acquisitionT}
+              targetExtensionId={checking.id}
+            />
+          </Suspense>
+        ) : (
+          <div className="acquisition-progress-summary" role="status">
+            <LoaderCircle aria-hidden="true" className="spin" size={20} />
+            {t(updateSession ? "extension.update.checking" : "extension.detail.updateProvider.saving")}
+          </div>
+        )}
+      </ExtensionAcquisitionDialog>
+    </>
   );
 }
 
@@ -955,6 +1037,7 @@ function ExtensionRow({
   const canInstall = canMutatePackage && !isLoadable;
   const canReinstall = canMutatePackage && extension.installState !== "update-available";
   const verifiedStoreUpdate = usesTrustedExtensionAcquisitionUpdate(extension);
+  const pendingMenuCheck = useRef(false);
   const canCheckUpdate = verifiedStoreUpdate || extension.sourceKind.startsWith("local-");
   const remoteUpdate = extension.updateState?.status === "available" && Boolean(extension.updateProviderId);
   const canUpdate = canMutatePackage && (extension.installState === "update-available" || remoteUpdate);
@@ -1055,10 +1138,12 @@ function ExtensionRow({
           <button
             className="command subtle warning"
             disabled={busy === `extension-update:${extension.id}`}
-            onClick={() => void (verifiedStoreUpdate ? checkExtensionUpdate(extension) : updateExtension(extension))}
+            onClick={() => void updateExtension(extension)}
             type="button"
           >
-            {t("actions.update")}
+            {remoteUpdate && extension.updateState?.availableVersion
+              ? t("extension.update.apply", { version: extension.updateState.availableVersion })
+              : t("actions.update")}
           </button>
         )}
         {canInstall && (
@@ -1087,10 +1172,18 @@ function ExtensionRow({
               <MoreHorizontal size={16} aria-hidden="true" />
             </button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent
+            align="end"
+            onCloseAutoFocus={() => {
+              if (!pendingMenuCheck.current) return;
+              pendingMenuCheck.current = false;
+              // Let the menu restore its trigger before the update dialog captures focus.
+              queueMicrotask(() => void checkExtensionUpdate(extension));
+            }}
+          >
             <DropdownMenuItem
               disabled={!canCheckUpdate || busy === `extension-check-update:${extension.id}`}
-              onSelect={() => void checkExtensionUpdate(extension)}
+              onSelect={() => { pendingMenuCheck.current = true; }}
             >
               {t("actions.checkUpdate")}
             </DropdownMenuItem>

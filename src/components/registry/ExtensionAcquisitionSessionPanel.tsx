@@ -12,6 +12,7 @@ import {
 import { useEffect, useId, useState, type ReactNode } from "react";
 
 import type { Locale } from "../../i18n";
+import { compareExtensionVersions, extensionUpdateDisposition } from "../../shared/extensionAcquisition";
 import type { ExtensionEntity, ExtensionPermissionRiskReasonKey } from "../../shared/entities";
 import type {
   ExtensionAcquisitionConflictCandidate,
@@ -52,11 +53,13 @@ export function extensionAcquisitionConfirmationChoices(
 ): ExtensionAcquisitionConfirmationChoice[] {
   const conflicts = session.report?.conflicts ?? [];
   if (session.purpose === "update") {
+    const disposition = extensionUpdateDisposition(session.comparison?.kind);
+    if (!disposition) return [];
     const candidate = conflicts.find((item) => item.extensionId === targetExtensionId && item.eligible);
     return candidate
       ? [{
-        key: `upgrade:${candidate.extensionId}`,
-        request: { disposition: "upgrade", targetExtensionId: candidate.extensionId },
+        key: `${disposition}:${candidate.extensionId}`,
+        request: { disposition, targetExtensionId: candidate.extensionId },
         candidate,
       }]
       : [];
@@ -75,6 +78,7 @@ export function extensionAcquisitionConfirmationChoices(
         request: { disposition: "reuse", targetExtensionId: candidate.extensionId },
         candidate,
       });
+      if (session.report && compareExtensionVersions(session.report.package.version, candidate.version) <= 0) return choices;
     }
     choices.push({
       key: `upgrade:${candidate.extensionId}`,
@@ -131,15 +135,26 @@ export function ExtensionAcquisitionSessionPanel({
   targetExtensionId?: string;
 }) {
   const failure = error ?? session.error;
+  const comparison = session.comparison;
+  const reinstall = comparison?.kind === "repackaged";
   if (session.status === "consumed") {
     return (
       <div aria-live="polite" className="module-empty acquisition-success" role="status">
         <CircleCheck aria-hidden="true" size={24} />
-        <strong>{t("extension.acquisition.success.title")}</strong>
-        <span>{t("extension.acquisition.success.description", {
-          name: confirmedExtension?.name ?? session.storeId,
-          version: confirmedExtension?.version ?? "-",
-        })}</span>
+        {comparison ? (
+          <>
+            <strong>{t(reinstall ? "extension.update.reinstalled" : "extension.update.updated", { version: comparison.packageVersion })}</strong>
+            {!reinstall && <span>{t("extension.update.change", { from: comparison.installedVersion, to: comparison.packageVersion })}</span>}
+          </>
+        ) : (
+          <>
+            <strong>{t("extension.acquisition.success.title")}</strong>
+            <span>{t("extension.acquisition.success.description", {
+              name: confirmedExtension?.name ?? session.storeId,
+              version: confirmedExtension?.version ?? "-",
+            })}</span>
+          </>
+        )}
         {refreshError && (
           <div className="diagnostic-note warning acquisition-refresh-warning" role="alert">
             <CircleAlert aria-hidden="true" size={18} />
@@ -167,7 +182,7 @@ export function ExtensionAcquisitionSessionPanel({
               {t("extension.acquisition.bindNext")}
             </button>
           )}
-          <button className="command primary" onClick={onDone} type="button">{t("extension.acquisition.done")}</button>
+          <button autoFocus={Boolean(comparison)} className="command primary" onClick={onDone} type="button">{t("extension.acquisition.done")}</button>
         </div>
       </div>
     );
@@ -190,7 +205,7 @@ export function ExtensionAcquisitionSessionPanel({
           <ExtensionAcquisitionErrorText error={failure} fallbackKey={statusKey} t={t} />
         </div>
         <button className="command primary" disabled={operation === "starting"} onClick={() => void onRetry()} type="button">
-          {t("extension.acquisition.session.retry")}
+          {t(session.purpose === "update" ? "extension.update.retry" : "extension.acquisition.session.retry")}
         </button>
       </div>
     );
@@ -201,15 +216,30 @@ export function ExtensionAcquisitionSessionPanel({
   if (!session.report) {
     return <div className="inline-error" role="alert"><CircleX aria-hidden="true" size={18} /><ExtensionAcquisitionErrorText error={failure} t={t} /></div>;
   }
-  // Once confirmation starts, the explicit decision (when one was required)
-  // is complete. Replace the review with compact install progress for both
-  // automatic and user-confirmed install/update paths.
+  if (comparison?.kind === "current" || comparison?.kind === "older") {
+    const current = comparison.kind === "current";
+    const Icon = current ? CircleCheck : CircleAlert;
+    return (
+      <section className="extension-version-result" role="status">
+        <Icon aria-hidden="true" size={22} />
+        <div>
+          <strong>{t(current ? "extension.update.current" : "extension.update.older")}</strong>
+          <p>{current
+            ? t("extension.update.currentBody", { version: comparison.installedVersion })
+            : t("extension.update.olderBody", { from: comparison.installedVersion, to: comparison.packageVersion })}</p>
+        </div>
+        <button className="command primary" disabled={operation === "cancelling"} onClick={onDone} type="button">{t("extension.acquisition.done")}</button>
+      </section>
+    );
+  }
   if (operation === "confirming") {
     return (
       <section aria-busy="true" aria-live="polite" className="acquisition-session-progress" role="status">
         <div className="acquisition-progress-summary">
           <LoaderCircle aria-hidden="true" className="spin" size={22} />
-          <strong>{t("extension.acquisition.progress.committing")}</strong>
+          <strong>{comparison
+            ? t(reinstall ? "extension.update.reinstalling" : "extension.update.updating", { version: comparison.packageVersion })
+            : t("extension.acquisition.progress.committing")}</strong>
         </div>
       </section>
     );
@@ -243,6 +273,23 @@ function ExtensionAcquisitionProgress({
 }) {
   const progress = progressValue(session.status);
   const statusKey = SESSION_STATUS_COPY[session.status] ?? "extension.acquisition.progress.created";
+  if (session.purpose === "update") {
+    return (
+      <section aria-busy="true" className="acquisition-session-progress">
+        <div className="acquisition-progress-summary" role="status">
+          <LoaderCircle aria-hidden="true" className="spin" size={20} />
+          <strong>{t(session.status === "created" ? "extension.update.checking" : statusKey)}</strong>
+          {session.downloadedBytes !== undefined && <small>{formatAcquisitionBytes(session.downloadedBytes, locale)}</small>}
+        </div>
+        {(session.status === "created" || session.status === "downloading") && <p>{t("extension.update.download")}</p>}
+        {session.status !== "committing" && (
+          <button className="command subtle" disabled={operation === "cancelling"} onClick={() => void onCancel()} type="button">
+            {t("actions.cancelOperation")}
+          </button>
+        )}
+      </section>
+    );
+  }
   return (
     <section aria-busy="true" aria-label={t("extension.acquisition.preflight.title")} className="acquisition-session-progress">
       <div aria-atomic="true" aria-live="polite" className="acquisition-progress-summary" role="status">
@@ -304,12 +351,22 @@ function ExtensionAcquisitionPreflight({
   }, [choiceSignature, report.permissionApproval?.token, session.sessionId]);
   const selectedChoice = choices.find((choice) => choice.key === selectedKey);
   const request = buildExtensionAcquisitionConfirmationRequest(selectedChoice, report, permissionApproved);
-  const confirming = operation === "confirming";
+  const confirming = operation === "confirming" || operation === "cancelling";
+  const comparison = session.comparison;
+  const reinstall = comparison?.kind === "repackaged";
   const requiresExplicitReview = Boolean(report.permissionApproval || report.conflicts.length > 0);
 
   return (
     <section className="acquisition-preflight">
-      <header className="acquisition-section-header">
+      {comparison ? (
+        <header className="extension-update-summary" role="status">
+          <h3 id={confirmationTitleId}>{t(reinstall ? "extension.update.repackaged" : "extension.update.newer")}</h3>
+          <strong>{reinstall && comparison.installedVersion === comparison.packageVersion
+            ? `v${comparison.packageVersion}`
+            : t("extension.update.change", { from: comparison.installedVersion, to: comparison.packageVersion })}</strong>
+          <p>{t(reinstall ? "extension.update.repackagedBody" : "extension.update.verified")}</p>
+        </header>
+      ) : <header className="acquisition-section-header">
         <div>
           <h3 id={confirmationTitleId}>{t("extension.acquisition.confirm.title")}</h3>
           <p>{t("extension.acquisition.confirm.description")}</p>
@@ -318,9 +375,9 @@ function ExtensionAcquisitionPreflight({
           {requiresExplicitReview ? <CircleAlert aria-hidden="true" size={14} /> : <ShieldCheck aria-hidden="true" size={14} />}
           {requiresExplicitReview ? t("extension.acquisition.confirm.reviewRequired") : t("extension.acquisition.verification.evidenceOnly")}
         </StatusPill>
-      </header>
+      </header>}
       {error && <div className="inline-error" role="alert"><CircleX aria-hidden="true" size={16} /><ExtensionAcquisitionErrorText error={error} t={t} /></div>}
-      {requiresExplicitReview && (
+      {!comparison && requiresExplicitReview && (
         <div className="acquisition-review-summary" role="status">
           <ShieldCheck aria-hidden="true" size={18} />
           <span>{t("extension.acquisition.confirm.reviewSummary")}</span>
@@ -340,7 +397,7 @@ function ExtensionAcquisitionPreflight({
       </details>
 
       <div className="acquisition-confirmation">
-        {choices.length > 0 ? (
+        {!comparison && choices.length > 0 && (
           <fieldset aria-labelledby={confirmationTitleId} className="acquisition-confirmation-choices" disabled={confirming}>
             {choices.map((choice) => (
               <label className={`confirm-choice ${selectedKey === choice.key ? "active" : ""}`} key={choice.key}>
@@ -353,7 +410,8 @@ function ExtensionAcquisitionPreflight({
               </label>
             ))}
           </fieldset>
-        ) : <div className="inline-error" role="alert"><CircleX aria-hidden="true" size={16} /><span>{t("extension.acquisition.conflict.blocked")}</span></div>}
+        )}
+        {choices.length === 0 && <div className="inline-error" role="alert"><CircleX aria-hidden="true" size={16} /><span>{t("extension.acquisition.conflict.blocked")}</span></div>}
         {report.permissionApproval && (
           <label className="acquisition-permission-approval">
             <input checked={permissionApproved} disabled={confirming} onChange={(event) => setPermissionApproved(event.target.checked)} type="checkbox" />
@@ -361,9 +419,13 @@ function ExtensionAcquisitionPreflight({
           </label>
         )}
         <div className="acquisition-confirmation-actions">
-          <button className="command subtle" disabled={confirming} onClick={() => void onCancel()} type="button">{t("actions.cancel")}</button>
+          <button className="command subtle" disabled={confirming} onClick={() => void onCancel()} type="button">
+            {t(comparison ? "extension.update.later" : "actions.cancel")}
+          </button>
           <button className="command primary" disabled={confirming || !request} onClick={() => request && void onConfirm(request)} type="button">
-            {confirming ? t("extension.acquisition.progress.committing") : t(session.purpose === "update" ? "actions.update" : "actions.install")}
+            {comparison
+              ? t(reinstall ? "extension.update.replace" : "extension.update.apply", { version: comparison.packageVersion })
+              : t("actions.install")}
           </button>
         </div>
       </div>

@@ -152,6 +152,8 @@ export interface ExtensionStoreIdentity {
 
 export interface ExtensionProvenanceV1 {
   schemaVersion: 1;
+  /** Installed version immediately before the last explicit package replacement. */
+  previousVersion?: string;
   catalog?: {
     providerId: ExtensionCatalogProviderId;
     observedAt: string;
@@ -187,7 +189,61 @@ export interface ExtensionUpdateState {
   status: "idle" | "available" | "provider-disabled" | "provider-unavailable" | "takedown";
   checkedAt?: string;
   availableVersion?: string;
+  /** Non-upgrade observations keep the provider version without advertising an upgrade. */
+  checkedVersion?: string;
+  packageChanged?: boolean;
   errorCode?: string;
+}
+
+export type ExtensionUpdateComparison = {
+  kind: "newer" | "current" | "repackaged" | "older";
+  installedVersion: string;
+  packageVersion: string;
+};
+
+export function extensionUpdateDisposition(kind: ExtensionUpdateComparison["kind"] | undefined) {
+  if (kind === "newer") return "upgrade";
+  if (kind === "repackaged") return "reinstall";
+  return undefined;
+}
+
+/**
+ * Chrome compares the numeric components, treating missing trailing components as zero. A persisted
+ * historical version may carry a prerelease/build suffix or a leading `v`; those components are
+ * ignored for ordering (the suffix itself only sorts below the bare core), never silently read as 0.
+ */
+export function compareExtensionVersions(left: string, right: string): number {
+  const parse = (value: string): { parts: number[]; prerelease: boolean } => {
+    const normalized = value.trim().replace(/^v/i, "");
+    const prerelease = /[-+]/.test(normalized);
+    const parts = (normalized.split(/[-+]/)[0] ?? "").split(".").map((part) => {
+      const digits = /^\d+/.exec(part.trim())?.[0];
+      return digits ? Number.parseInt(digits, 10) : Number.NaN;
+    });
+    return { parts, prerelease };
+  };
+  const a = parse(left);
+  const b = parse(right);
+  for (let index = 0; index < Math.max(a.parts.length, b.parts.length); index += 1) {
+    const av = Number.isFinite(a.parts[index]) ? a.parts[index] : 0;
+    const bv = Number.isFinite(b.parts[index]) ? b.parts[index] : 0;
+    const difference = av - bv;
+    if (difference) return difference;
+  }
+  if (a.prerelease === b.prerelease) return 0;
+  return a.prerelease ? -1 : 1;
+}
+
+export function compareExtensionPackage(
+  installed: Pick<ExtensionEntity, "version" | "sha256" | "provenance">,
+  packageVersion: string,
+  sha256: string,
+): ExtensionUpdateComparison {
+  const order = compareExtensionVersions(packageVersion, installed.version);
+  const previousHash = installed.provenance?.artifact.sha256 ?? installed.sha256;
+  const kind = order > 0 ? "newer" : order < 0 ? "older"
+    : previousHash && previousHash.toLowerCase() !== sha256.toLowerCase() ? "repackaged" : "current";
+  return { kind, installedVersion: installed.version, packageVersion };
 }
 
 export type ExtensionAuthorityFields = Pick<
@@ -405,6 +461,7 @@ export interface ExtensionAcquisitionSessionError {
 
 export interface ExtensionAcquisitionSessionView {
   sessionId: string;
+  comparison?: ExtensionUpdateComparison;
   purpose: ExtensionAcquisitionPurpose;
   namespace: ExtensionStoreNamespace;
   storeId: string;
@@ -428,7 +485,7 @@ export interface ExtensionAcquisitionSessionCreateRequest {
 }
 
 export interface ExtensionAcquisitionSessionConfirmRequest {
-  disposition: "create" | "upgrade" | "reuse";
+  disposition: "create" | "upgrade" | "reinstall" | "reuse";
   targetExtensionId?: string;
   environmentIds?: string[];
   permissionApprovalToken?: string;
@@ -552,6 +609,7 @@ export function normalizeExtensionProvenance(input: unknown): ExtensionProvenanc
 
   const normalized: ExtensionProvenanceV1 = {
     schemaVersion: 1,
+    ...(record.previousVersion ? { previousVersion: optionalString(record.previousVersion, "Previous version") } : {}),
     catalog,
     artifact: {
       providerId,
@@ -606,6 +664,10 @@ export function normalizeExtensionUpdateState(input: unknown): ExtensionUpdateSt
     status,
     checkedAt: optionalIsoTimestamp(record.checkedAt, "Extension update check time"),
     availableVersion,
+    ...(status === "idle" && record.checkedVersion ? {
+      checkedVersion: optionalString(record.checkedVersion, "Checked extension version"),
+      ...(record.packageChanged === true ? { packageChanged: true } : {}),
+    } : {}),
     errorCode: optionalString(record.errorCode, "Extension update error code"),
   };
 }
