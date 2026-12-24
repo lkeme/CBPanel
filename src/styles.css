@@ -9687,6 +9687,85 @@ body.is-column-dragging .column-config-row:not(.dragging) {
   flex: 1 1 240px;
 }
 
+.proxy-sort-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  color: var(--foreground-muted);
+}
+
+.proxy-sort-control > svg {
+  position: absolute;
+  left: 10px;
+  pointer-events: none;
+}
+
+.proxy-sort-control select {
+  min-height: 34px;
+  padding: 0 6px 0 30px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.proxy-sort-column {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  background: transparent;
+  border: 0;
+}
+
+.proxy-sort-column:hover,
+.proxy-table-row.head [aria-sort] {
+  color: var(--primary);
+}
+
+.proxy-table-row.head .cell.align-center {
+  padding-inline: 4px;
+}
+
+.proxy-sort-column:focus-visible,
+.proxy-sort-control select:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.proxy-source-heading {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 5px 10px;
+  color: var(--foreground-muted);
+  background: var(--surface-muted);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+}
+
+.proxy-source-heading > svg {
+  flex: none;
+  margin-right: 10px;
+}
+
+.proxy-source-heading strong,
+.proxy-source-heading span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.proxy-source-heading strong {
+  color: var(--foreground);
+  font-size: 13px;
+}
+
 /* Batch actions sit on the same line as the search box; the selection count only appears once
    there is something to act on. */
 .proxy-table-toolbar-actions {

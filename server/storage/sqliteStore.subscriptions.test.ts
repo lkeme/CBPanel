@@ -131,6 +131,10 @@ test("a full backup carries subscriptions, and a backup without them leaves ever
   try {
     const subscription = await source.repository.createProxySubscription({ name: "Provider", url: "https://sub.example.com/a?token=t" });
     const member = await source.repository.createProxy({ scheme: "xray", shareLink: VLESS_A, subscriptionId: subscription.id });
+    await source.repository.saveProxySubscriptionRefresh(subscription.id, {
+      checkedAt: "2026-09-08T00:00:00.000Z", ok: true, added: 1, kept: 0, removed: 0, detached: 0, skipped: 0, failed: 0, total: 1,
+      memberOrder: [member.id],
+    });
     const backup = await source.repository.exportFullBackupData();
     assert.equal(backup.proxySubscriptions?.length, 1);
     assert.equal(backup.proxySubscriptions?.[0].url, "https://sub.example.com/a?token=t");
@@ -139,6 +143,7 @@ test("a full backup carries subscriptions, and a backup without them leaves ever
     const restoredSubscriptions = await target.repository.listProxySubscriptions({ includeSecrets: true });
     assert.equal(restoredSubscriptions[0]?.id, subscription.id);
     assert.equal(restoredSubscriptions[0]?.url, "https://sub.example.com/a?token=t");
+    assert.deepEqual(restoredSubscriptions[0]?.lastRefresh?.memberOrder, [member.id]);
     assert.equal((await target.repository.listProxies()).find((proxy) => proxy.id === member.id)?.subscriptionId, subscription.id);
 
     const { proxySubscriptions: _dropped, ...legacy } = backup;

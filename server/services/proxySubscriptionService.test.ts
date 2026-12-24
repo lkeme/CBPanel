@@ -104,6 +104,38 @@ test("remembering a subscription imports its nodes as members, and a refresh mak
   }
 });
 
+test("a subscription keeps feed order across reorders, new nodes, duplicates, checks and failed refreshes", async () => {
+  const bodies: Record<string, string | Error> = { [URL_A]: [TROJAN_B, VLESS_A, SOCKS_C].join("\n") };
+  const harness = await makeHarness(bodies);
+  try {
+    const { repository, service } = harness;
+    const imported = await service.importSubscription(URL_A, { remember: { name: "Source" } });
+    const id = imported.subscription!.id;
+    const [b, a, c] = imported.imported;
+    assert.deepEqual(imported.subscription?.lastRefresh?.memberOrder, [b.id, a.id, c.id]);
+
+    bodies[URL_A] = [SOCKS_C, VMESS_D, VLESS_A_RENAMED, TROJAN_B, SOCKS_C].join("\n");
+    const refreshed = await service.refresh(id);
+    const d = (await repository.listProxies()).find((proxy) => proxy.name === "Node D")!;
+    const order = [c.id, d.id, a.id, b.id];
+    assert.deepEqual(refreshed.subscription.lastRefresh?.memberOrder, order);
+    assert.equal(refreshed.result.added, 1);
+    assert.equal(refreshed.result.kept, 3);
+    await repository.saveProxyCheckResult(a.id, { ok: true, checkedAt: new Date().toISOString(), latencyMs: 25 });
+    assert.deepEqual((await repository.getProxySubscription(id))?.lastRefresh?.memberOrder, order);
+
+    bodies[URL_A] = new Error("network offline");
+    await assert.rejects(service.refresh(id), /network offline/);
+    assert.deepEqual((await repository.getProxySubscription(id))?.lastRefresh?.memberOrder, order);
+    bodies[URL_A] = [TROJAN_B, SOCKS_C, "not a node"].join("\n");
+    assert.deepEqual((await service.refresh(id)).result.memberOrder, [b.id, c.id, d.id, a.id]);
+    bodies[URL_A] = [SOCKS_C, TROJAN_B].join("\n");
+    assert.deepEqual((await service.refresh(id)).result.memberOrder, [c.id, b.id]);
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test("a member in use leaves the subscription as a standalone proxy instead of being replaced", async () => {
   const bodies: Record<string, string> = { [URL_A]: [VLESS_A, TROJAN_B, SOCKS_C].join("\n") };
   const harness = await makeHarness(bodies);
@@ -176,6 +208,7 @@ test("standalone proxies are never touched by a refresh, and a plain import of t
     const adopted = (await repository.listProxies()).find((proxy) => proxy.id === plain.imported[0].id);
     assert.equal(adopted?.subscriptionId, subscriptionId);
     assert.equal(adopted?.notes, "");
+    assert.deepEqual(remembered.subscription?.lastRefresh?.memberOrder, [adopted?.id]);
 
     bodies[URL_A] = VMESS_D;
     const refreshed = await service.refresh(subscriptionId);

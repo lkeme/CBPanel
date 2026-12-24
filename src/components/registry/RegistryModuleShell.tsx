@@ -60,6 +60,7 @@ export function RegistryModuleEmpty({
  * Search state lives here so switching views unmounts it and the query resets on its own.
  */
 export type RegistryListPagination = {
+  resetKey?: string;
   pageSize: number;
   /** Sizes offered by the per-page control; omit to keep the page size fixed. */
   pageSizeOptions?: readonly number[];
@@ -133,7 +134,7 @@ export function RegistryListShell<T>({
   listToolbar?: (context: RegistryListToolbarContext<T>) => ReactNode;
   /** Pages the filtered list; the page resets whenever the query, page size or item count changes. */
   pagination?: RegistryListPagination;
-  renderItem: (item: T) => ReactNode;
+  renderItem: (item: T, index: number, page: T[]) => ReactNode;
   searchPlaceholder: string;
   summaryText: (shown: number, total: number, filtered: boolean) => string;
   query?: string;
@@ -152,7 +153,7 @@ export function RegistryListShell<T>({
 
   useEffect(() => {
     setPage(1);
-  }, [query, items.length, pageSize]);
+  }, [query, items.length, pageSize, pagination?.resetKey]);
 
   const hasItems = items.length > 0;
   const hasVisibleItems = visibleItems.length > 0;

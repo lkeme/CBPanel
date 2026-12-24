@@ -926,7 +926,10 @@ export class SqlitePanelRepository implements PanelRepository {
     await this.initialize();
     const existing = this.getProxySubscriptionOrThrow(id, { includeSecrets: true });
     // Like a proxy probe: an observation, not an edit, so updatedAt stays.
-    this.insertProxySubscription({ ...existing, lastRefresh: result });
+    const lastRefresh = !result.ok && existing.lastRefresh?.memberOrder
+      ? { ...result, memberOrder: existing.lastRefresh.memberOrder }
+      : result;
+    this.insertProxySubscription({ ...existing, lastRefresh });
     return this.getProxySubscriptionOrThrow(id, { includeSecrets: false });
   }
 

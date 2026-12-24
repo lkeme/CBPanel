@@ -65,6 +65,7 @@ type ParsedNode = { link: string; key: string; input: Partial<ProxyEntity> };
 /** Everything one pass over a body did, before it is shaped into an import or a refresh result. */
 type ApplyOutcome = {
   imported: ProxyEntity[];
+  memberOrder: string[];
   failures: Array<{ link: string; error: string }>;
   kept: number;
   removed: number;
@@ -130,7 +131,7 @@ export class ProxySubscriptionService {
     if (!subscription) {
       subscription = await this.repository.createProxySubscription({ ...options.remember, url: address });
     }
-    const outcome = await this.applyParsedBody(parsed, { sourceUrl: address, subscriptionId: subscription.id });
+    const outcome = await this.applyParsedBody(parsed, { sourceUrl: address, subscription });
     await this.repository.saveProxySubscriptionRefresh(subscription.id, refreshResultFrom(outcome, this.now()));
     const result = importResultFrom(outcome, address);
     result.subscription = await this.repository.getProxySubscription(subscription.id) ?? subscription;
@@ -143,7 +144,7 @@ export class ProxySubscriptionService {
     const body = await this.fetchBody(address);
     const parsed = this.parseBody(body, { sourceUrl: address });
     const subscription = await this.repository.createProxySubscription({ ...input, url: address });
-    const outcome = await this.applyParsedBody(parsed, { sourceUrl: address, subscriptionId: subscription.id });
+    const outcome = await this.applyParsedBody(parsed, { sourceUrl: address, subscription });
     const result = refreshResultFrom(outcome, this.now());
     await this.repository.saveProxySubscriptionRefresh(subscription.id, result);
     return { subscription: await this.repository.getProxySubscription(subscription.id) ?? subscription, result };
@@ -242,7 +243,7 @@ export class ProxySubscriptionService {
     let outcome: ApplyOutcome;
     try {
       const parsed = this.parseBody(body, { sourceUrl: subscription.url });
-      outcome = await this.applyParsedBody(parsed, { sourceUrl: subscription.url, subscriptionId: subscription.id });
+      outcome = await this.applyParsedBody(parsed, { sourceUrl: subscription.url, subscription });
     } catch (error) {
       if (options.saveOutcome !== false) {
         await this.repository.saveProxySubscriptionRefresh(subscription.id, {
@@ -319,13 +320,13 @@ export class ProxySubscriptionService {
    * standalone proxy. With one, the pass is a reconciliation of that subscription's members against
    * the body — except that a body with unusable lines removes nothing: it cannot prove a node is gone.
    */
-  private async applyParsedBody(parsed: ParsedBody, options: { sourceUrl?: string; subscriptionId?: string }): Promise<ApplyOutcome> {
+  private async applyParsedBody(parsed: ParsedBody, options: { sourceUrl?: string; subscription?: ProxySubscriptionEntity }): Promise<ApplyOutcome> {
     const { nodes, failures, total } = parsed;
 
-    const subscriptionId = options.subscriptionId ?? "";
+    const subscriptionId = options.subscription?.id ?? "";
     const all = await this.repository.listProxies({ includeSecrets: true });
     const usage = subscriptionId ? await this.repository.listProxyUsage() : new Map<string, unknown>();
-    const outcome: ApplyOutcome = { imported: [], failures, kept: 0, removed: 0, detached: 0, skipped: 0, adopted: 0, total, removalSkipped: false };
+    const outcome: ApplyOutcome = { imported: [], memberOrder: [], failures, kept: 0, removed: 0, detached: 0, skipped: 0, adopted: 0, total, removalSkipped: false };
 
     // Members in use leave the subscription first, so nothing below can delete or replace them.
     const members = subscriptionId ? all.filter((proxy) => proxy.subscriptionId === subscriptionId) : [];
@@ -355,6 +356,7 @@ export class ProxySubscriptionService {
       const member = memberByKey.get(node.key);
       if (member) {
         outcome.kept += 1;
+        outcome.memberOrder.push(member.id);
         await this.renameKeptMember(member, node);
         continue;
       }
@@ -368,6 +370,7 @@ export class ProxySubscriptionService {
           && sourceNotes.includes(other.notes);
         if (adoptable) {
           await this.repository.updateProxy(other.id, { subscriptionId, notes: "" });
+          outcome.memberOrder.push(other.id);
           outcome.adopted += 1;
         } else {
           outcome.skipped += 1;
@@ -380,6 +383,7 @@ export class ProxySubscriptionService {
           ...(subscriptionId ? { subscriptionId, notes: "" } : {}),
         });
         outcome.imported.push(created);
+        if (subscriptionId) outcome.memberOrder.push(created.id);
       } catch (error) {
         failures.push({ link: describeUnusableLine(node.link), error: (error as Error).message });
       }
@@ -390,6 +394,11 @@ export class ProxySubscriptionService {
     if (failures.length > 0 && subscriptionId) {
       // Only worth saying when a member could have been removed; a first import has none.
       outcome.removalSkipped = activeMembers.length > 0;
+      // Keep unlisted members after the parsed nodes, in their previous relative order.
+      for (const id of outcome.memberOrder) activeMemberIds.delete(id);
+      for (const id of options.subscription?.lastRefresh?.memberOrder ?? []) {
+        if (activeMemberIds.delete(id)) outcome.memberOrder.push(id);
+      }
       return outcome;
     }
     for (const member of activeMembers) {
@@ -425,6 +434,7 @@ function refreshResultFrom(outcome: ApplyOutcome, now: Date): ProxySubscriptionR
   return {
     checkedAt: now.toISOString(),
     ok: true,
+    memberOrder: outcome.memberOrder,
     added: outcome.imported.length + outcome.adopted,
     kept: outcome.kept,
     removed: outcome.removed,

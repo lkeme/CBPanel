@@ -182,6 +182,8 @@ export interface ProxyImportResult {
 export interface ProxySubscriptionRefreshResult {
   checkedAt: string;
   ok: boolean;
+  /** Library IDs in feed order from the last usable refresh. Membership still comes from subscriptionId. */
+  memberOrder?: string[];
   /** Nodes newly created for the subscription. */
   added: number;
   /** Members whose node is still listed; a changed remark renames them in place. */

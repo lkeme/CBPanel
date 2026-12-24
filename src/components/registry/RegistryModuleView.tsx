@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useRef, useState, type CSSProperties } from "react";
+import { Fragment, Suspense, lazy, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   Activity,
   Archive,
@@ -36,7 +36,8 @@ import { LoadingSkeleton } from "../ui/LoadingSkeleton";
 import { renderEntityStatus } from "./entityDisplay";
 import { ExtensionRegistryPanel } from "./ExtensionRegistryPanel";
 import { ProxySubscriptionPanel } from "./ProxySubscriptionPanel";
-import { ProxyTableHeader, ProxyTableRow } from "./ProxyTable";
+import { ProxySortControl, ProxySourceHeader, ProxyTableHeader, ProxyTableRow } from "./ProxyTable";
+import { sortProxyRows, type ProxySort } from "./proxyTableSort";
 import { RegistryEntityRow, formatRelativeTime } from "./RegistryEntityRow";
 import type { ModeFilter, ModuleStats, ProxyFilter, StatusFilter, WorkbenchView } from "./registryStats";
 import { RegistryListShell } from "./RegistryModuleShell";
@@ -178,17 +179,21 @@ export function RegistryModuleView({
   // Controlled so a subscription row can narrow the list to its own nodes.
   const [proxyQuery, setProxyQuery] = useState("");
   /** A subscription the list is narrowed to, so two subscriptions with the same name never mix. */
-  const [proxyScope, setProxyScope] = useState<{ id: string; name: string } | null>(null);
+  const [proxyScope, setProxyScope] = useState<string | null>(null);
   const [proxyPageSize, setProxyPageSize] = useState<number>(PROXY_PAGE_SIZE_DEFAULT);
+  const [proxySort, setProxySort] = useState<ProxySort>("source");
+  const proxiesById = useMemo(() => new Map(state?.proxies?.map((proxy) => [proxy.id, proxy])), [state?.proxies]);
+  const orderedProxies = useMemo(() => view === "proxies"
+    ? sortProxyRows(stats.proxies, proxiesById, state?.proxySubscriptions ?? [], proxySort, locale)
+    : [], [view, stats.proxies, proxiesById, state?.proxySubscriptions, proxySort, locale]);
 
   // A selection only ever names proxies that still exist; a batch delete or another tab's edit prunes it.
   useEffect(() => {
-    const ids = new Set((state?.proxies ?? []).map((proxy) => proxy.id));
     setSelectedProxyIds((current) => {
-      const next = new Set([...current].filter((id) => ids.has(id)));
+      const next = new Set([...current].filter((id) => proxiesById.has(id)));
       return next.size === current.size ? current : next;
     });
-  }, [state?.proxies]);
+  }, [proxiesById]);
 
   useEffect(() => {
     if (view !== "extensions") {
@@ -472,14 +477,13 @@ export function RegistryModuleView({
 
   if (view === "proxies") {
     const proxies = state?.proxies ?? [];
-    const proxiesById = new Map(proxies.map((proxy) => [proxy.id, proxy]));
     const subscriptions = state?.proxySubscriptions ?? [];
     const subscriptionsById = new Map(subscriptions.map((subscription) => [subscription.id, subscription]));
     const subscriptionNameOf = (proxy?: ProxyEntity) => (proxy?.subscriptionId ? subscriptionsById.get(proxy.subscriptionId)?.name : undefined);
     // A scope survives an edit but not a delete: a removed subscription stops narrowing the list.
-    const activeScope = proxyScope && subscriptionsById.has(proxyScope.id) ? proxyScope : null;
+    const activeScope = proxyScope ? subscriptionsById.get(proxyScope) : undefined;
     const scopedProxies = activeScope ? proxies.filter((proxy) => proxy.subscriptionId === activeScope.id) : proxies;
-    const scopedStats = activeScope ? stats.proxies.filter((stat) => proxiesById.get(stat.id ?? "")?.subscriptionId === activeScope.id) : stats.proxies;
+    const scopedStats = activeScope ? orderedProxies.filter((stat) => proxiesById.get(stat.id ?? "")?.subscriptionId === activeScope.id) : orderedProxies;
     const inUseProxyIds = new Set(
       (state?.environments ?? []).filter((environment) => !environment.deletedAt && environment.proxyId).map((environment) => environment.proxyId as string),
     );
@@ -490,6 +494,7 @@ export function RegistryModuleView({
     const failing = enabledProxies.filter((proxy) => proxy.lastCheck && !proxy.lastCheck.ok).length;
     const unchecked = enabledProxies.length - healthy - failing;
     const subscribed = scopedProxies.filter((proxy) => proxy.subscriptionId).length;
+    const grouped = proxySort === "source" && !activeScope && subscribed > 0;
     const subscriptionPanel = (
       <ProxySubscriptionPanel
         busy={busy}
@@ -503,7 +508,7 @@ export function RegistryModuleView({
         refreshSubscription={refreshProxySubscription}
         requestDelete={requestProxySubscriptionDelete}
         showMembers={(subscription) => {
-          setProxyScope({ id: subscription.id, name: subscription.name });
+          setProxyScope(subscription.id);
           setProxyQuery("");
         }}
         subscriptions={subscriptions}
@@ -566,6 +571,8 @@ export function RegistryModuleView({
           return (
             <ProxyTableHeader
               allPageSelected={allPageSelected}
+              sort={proxySort}
+              onSort={setProxySort}
               t={t}
               togglePageSelected={() =>
                 setSelectedProxyIds((current) => {
@@ -584,6 +591,7 @@ export function RegistryModuleView({
         query={proxyQuery}
         beforeListWhenEmpty
         pagination={{
+          resetKey: `${activeScope?.id ?? ""}:${proxySort}`,
           pageSize: proxyPageSize,
           pageSizeOptions: PROXY_PAGE_SIZE_OPTIONS,
           pageSizeLabel: t("table.pageSize"),
@@ -609,6 +617,7 @@ export function RegistryModuleView({
                   <input onChange={(event) => setQuery(event.target.value)} placeholder={t("module.proxySearchPlaceholder")} value={query} />
                 </label>
               )}
+              {scopedStats.length > 0 && <ProxySortControl sort={proxySort} onSort={setProxySort} t={t} />}
               {proxyBatch ? (
                 <ProxyCheckProgress batch={proxyBatch} t={t} />
               ) : scopedStats.length > 0 && (
@@ -642,16 +651,17 @@ export function RegistryModuleView({
         filterEmptyTitle={t("module.filterEmptyTitle")}
         filterEmptyBody={t("module.filterEmptyBody")}
         filterResetLabel={t("actions.clearSearch")}
-        renderItem={(stat) => {
+        renderItem={(stat, index, page) => {
           const proxy = proxiesById.get(stat.id ?? "");
-          return (
+          const subscription = subscriptionsById.get(proxy?.subscriptionId ?? "");
+          const previous = index > 0 ? proxiesById.get(page[index - 1].id ?? "") : undefined;
+          const row = (
             <ProxyTableRow
               busy={proxyBatch ? "proxy-batch" : busy}
               canReplace={proxies.some((item) => item.id !== stat.id)}
               checkManagedProxy={checkManagedProxy}
               duplicateProxy={duplicateProxy}
               editProxy={editProxy}
-              key={stat.id ?? stat.name}
               preProxyName={proxy?.preProxyId ? proxiesById.get(proxy.preProxyId)?.name : undefined}
               proxy={proxy}
               requestProxyDelete={requestProxyDelete}
@@ -659,12 +669,20 @@ export function RegistryModuleView({
               selected={Boolean(proxy && selectedProxyIds.has(proxy.id))}
               showProfiles={showProfiles}
               stat={stat}
-              subscription={proxy?.subscriptionId ? subscriptionsById.get(proxy.subscriptionId) : undefined}
+              subscription={grouped || activeScope ? undefined : subscription}
               t={t}
               locale={locale}
               toggleSelected={toggleProxySelected}
               updateProxy={updateProxy}
             />
+          );
+          return (
+            <Fragment key={stat.id ?? stat.name}>
+              {grouped && (index === 0 || (previous?.subscriptionId ?? "") !== (proxy?.subscriptionId ?? "")) && (
+                <ProxySourceHeader subscription={subscription} t={t} />
+              )}
+              {row}
+            </Fragment>
           );
         }}
       />

@@ -103,19 +103,17 @@ export function buildModuleStats(
         )
       : legacyStats.tags,
     proxies: state.proxies?.length
-      ? sortStats(
-          state.proxies.map((proxy) => {
-            const related = environments.filter((environment) => !environment.deletedAt && environment.proxyId === proxy.id);
-            return {
-              id: proxy.id,
-              name: proxy.name || proxyDisplayNameFromParts(proxy.host, proxy.port),
-              count: related.length,
-              running: related.reduce((count, environment) => count + runningByEnvironmentId(environment.id), 0),
-              description: networkCheckPlainText(proxy.lastCheck, locale),
-              status: proxy.status,
-            };
-          }),
-        )
+      ? state.proxies.map((proxy) => {
+          const related = environments.filter((environment) => !environment.deletedAt && environment.proxyId === proxy.id);
+          return {
+            id: proxy.id,
+            name: proxy.name || proxyDisplayNameFromParts(proxy.host, proxy.port),
+            count: related.length,
+            running: related.reduce((count, environment) => count + runningByEnvironmentId(environment.id), 0),
+            description: networkCheckPlainText(proxy.lastCheck, locale),
+            status: proxy.status,
+          };
+        })
       : legacyStats.proxies,
     extensions: state.extensions?.length
       ? state.extensions

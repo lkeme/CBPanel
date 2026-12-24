@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Activity, Layers, MoreHorizontal, Pencil, Power, Rss } from "lucide-react";
+import { Activity, ArrowDown, ArrowUp, ArrowUpDown, Layers, MoreHorizontal, Pencil, Power, Rss } from "lucide-react";
 
 import type { Locale, TranslationKey } from "../../i18n";
 import type { ProxyEntity, ProxySubscriptionEntity } from "../../shared/entities";
@@ -9,31 +9,78 @@ import { Checkbox } from "../ui/checkbox";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../ui/dropdown-menu";
 import { StatusPill } from "../ui/StatusPill";
 import type { ModuleStat, ProxyFilter } from "./registryStats";
+import { nextProxySort, PROXY_SORTS, proxyProtocolLabel, type ProxySort, type ProxySortColumn } from "./proxyTableSort";
 
 type Translate = (key: TranslationKey, params?: Record<string, string | number>) => string;
 
-/**
- * The proxy library as a table: one row per node, sortable by eye because every kind of value keeps
- * its own column. The same inline actions the card layout had stay on each row.
- */
+type SortProps = { sort: ProxySort; onSort: (sort: ProxySort) => void; t: Translate };
+
+export function ProxySortControl({ sort, onSort, t }: SortProps) {
+  return (
+    <label className="proxy-sort-control">
+      <ArrowUpDown size={14} aria-hidden="true" />
+      <select
+        aria-label={t("proxy.sort.label")}
+        onChange={(event) => onSort(event.target.value as ProxySort)}
+        title={sort === "source" ? t("proxy.sort.sourceHint") : t("proxy.sort.label")}
+        value={sort}
+      >
+        {PROXY_SORTS.map((option) => <option key={option} value={option}>{t(`proxy.sort.${option}`)}</option>)}
+      </select>
+    </label>
+  );
+}
+
+export function ProxySourceHeader({ subscription, t }: { subscription?: ProxySubscriptionEntity; t: Translate }) {
+  const Icon = subscription ? Rss : Layers;
+  return (
+    <div role="row">
+      <div className="proxy-source-heading" role="rowheader" aria-colspan={6}>
+        <Icon size={14} aria-hidden="true" />
+        <strong title={subscription?.name}>{subscription?.name ?? t("proxy.sort.standalone")}</strong>
+        {subscription && <span>{subscription.urlHost}</span>}
+        {subscription && !subscription.lastRefresh?.memberOrder && <span>{t("proxy.sort.pending")}</span>}
+      </div>
+    </div>
+  );
+}
+
 export function ProxyTableHeader({
   allPageSelected,
+  sort,
+  onSort,
   t,
   togglePageSelected,
-}: {
+}: SortProps & {
   allPageSelected: boolean;
-  t: Translate;
   togglePageSelected: () => void;
 }) {
+  function column(field: ProxySortColumn, title: string) {
+    const active = sort.startsWith(`${field}-`);
+    const ascending = sort.endsWith("-asc");
+    const Icon = !active ? ArrowUpDown : ascending ? ArrowUp : ArrowDown;
+    const next = nextProxySort(sort, field);
+    return (
+      <div
+        className={field === "references" ? "cell align-center" : "cell"}
+        role="columnheader"
+        aria-sort={active ? ascending ? "ascending" : "descending" : undefined}
+      >
+        <button className="proxy-sort-column" onClick={() => onSort(next)} title={t(`proxy.sort.${next}`)} type="button">
+          {title}<Icon size={12} aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
   return (
     <div className="proxy-table-row head" role="row">
       <div className="cell align-center" role="columnheader">
         <Checkbox aria-label={t("proxy.batch.selectPage")} checked={allPageSelected} onCheckedChange={togglePageSelected} />
       </div>
-      <div className="cell" role="columnheader">{t("proxy.table.name")}</div>
-      <div className="cell" role="columnheader">{t("proxy.table.protocol")}</div>
-      <div className="cell" role="columnheader">{t("proxy.table.health")}</div>
-      <div className="cell align-center" role="columnheader">{t("proxy.table.references")}</div>
+      {column("name", t("proxy.table.name"))}
+      {column("protocol", t("proxy.table.protocol"))}
+      {column("latency", t("proxy.sort.checkLatency"))}
+      {column("references", t("proxy.table.references"))}
       <div className="cell proxy-table-actions" role="columnheader">{t("proxy.table.actions")}</div>
     </div>
   );
@@ -87,9 +134,7 @@ export function ProxyTableRow({
       : endpoint;
   const hasReferences = stat.count > 0;
   const protocol = proxy?.xrayNode?.protocol ?? (proxy?.scheme === "socks5" ? "socks" : "http");
-  const badge = proxy?.xrayNode
-    ? proxy.xrayNode.protocol === "hysteria" ? "HY2" : proxy.xrayNode.protocol.toUpperCase()
-    : proxy?.scheme.toUpperCase() ?? "-";
+  const badge = proxyProtocolLabel(proxy);
   const disabled = proxy?.status === "disabled";
   const transport = proxy?.xrayNode ? describeXrayTransport(proxy.xrayNode) : protocol;
   const protocolTitle = proxy ? `${badge} · ${transport} · ${address}` : badge;
