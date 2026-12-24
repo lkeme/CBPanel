@@ -635,6 +635,7 @@ function proxySubscriptionInputFrom(body: unknown): Partial<ProxySubscriptionEnt
   if (typeof record.notes === "string") input.notes = record.notes;
   if (typeof record.autoRefresh === "boolean") input.autoRefresh = record.autoRefresh;
   if (typeof record.refreshIntervalHours === "number") input.refreshIntervalHours = record.refreshIntervalHours;
+  if (typeof record.excludeKeywords === "string") input.excludeKeywords = record.excludeKeywords;
   if (record.status === "enabled" || record.status === "disabled") input.status = record.status;
   return input;
 }
@@ -1383,6 +1384,7 @@ async function createApp(): Promise<express.Express> {
             name: typeof request.body?.name === "string" ? request.body.name : undefined,
             autoRefresh: request.body?.autoRefresh === true,
             refreshIntervalHours: typeof request.body?.refreshIntervalHours === "number" ? request.body.refreshIntervalHours : undefined,
+            excludeKeywords: typeof request.body?.excludeKeywords === "string" ? request.body.excludeKeywords : undefined,
           }
         : undefined;
       response.status(201).json(await proxySubscriptionService.importSubscription(url, { remember }));

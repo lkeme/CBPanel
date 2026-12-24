@@ -159,15 +159,16 @@ export interface ProxyImportResult {
   failedTotal: number;
   /** Links already present in the library. */
   skipped: number;
+  /** Parsed entries excluded by the subscription's name filter. */
+  filtered: number;
   /** Members a refresh kept in place (only present when the import reconciled a subscription). */
   kept?: number;
   /** Members removed because the source no longer lists them (only present for a remembered import). */
   removed?: number;
-  /** Members that left the subscription because something uses them (only present for a remembered import). */
+  /** Removed nodes whose environment bindings were unbound. */
   detached?: number;
   /**
-   * True when at least one line could not be parsed, so members were left untouched this round:
-   * a body that failed to parse cannot prove a node is gone.
+   * No member was removed because the feed was incomplete.
    */
   removalSkipped?: boolean;
   /** Standalone proxies from an earlier import of the same address that a remembered subscription took over. */
@@ -188,19 +189,20 @@ export interface ProxySubscriptionRefreshResult {
   added: number;
   /** Members whose node is still listed; a changed remark renames them in place. */
   kept: number;
-  /** Members no longer listed and not in use, so they were deleted. */
+  /** Members no longer listed after filtering, including replaced connections. */
   removed: number;
-  /** Members bound to an environment or chained by another proxy; they left the subscription as standalone proxies. */
+  /** Removed nodes whose environment bindings were unbound. */
   detached: number;
   /** Listed nodes that already exist as standalone (or another subscription's) proxies and were left alone. */
   skipped: number;
+  /** Parsed entries excluded by the name filter. Absent on older refresh records. */
+  filtered?: number;
   /** Lines of the body that were not parsable node links. */
   failed: number;
   /** Node links the body contained. */
   total: number;
   /**
-   * True when some lines could not be parsed, so no member was removed this round. The subscription
-   * still reports success: a partial body is not proof that the missing nodes are gone.
+   * No member was removed because the feed was incomplete.
    */
   removalSkipped?: boolean;
   error?: string;
@@ -220,6 +222,7 @@ export interface ProxySubscriptionEntity {
   status: EntityStatus;
   autoRefresh: boolean;
   refreshIntervalHours: number;
+  excludeKeywords: string;
   lastRefresh?: ProxySubscriptionRefreshResult;
   notes: string;
   createdAt: string;

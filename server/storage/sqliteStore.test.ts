@@ -588,8 +588,10 @@ test("proxy replacement refreshes profile facade and removes proxy when unbound"
   const unboundEnvironment = await repository.getEnvironment(profile.id);
   const unboundProfile = await repository.getProfile(profile.id);
   assert.equal(unboundEnvironment?.proxyId, undefined);
-  assert.equal(unboundProfile?.proxy.enabled, true);
-  assert.equal(unboundProfile?.proxy.host, "new.example.test");
+  assert.equal(unboundEnvironment?.runtimeProfile.proxy.enabled, false);
+  assert.equal(unboundEnvironment?.runtimeProfile.proxy.host, "");
+  assert.equal(unboundProfile?.proxy.enabled, false);
+  assert.equal(unboundProfile?.proxy.host, "");
 
   repository.close();
 });

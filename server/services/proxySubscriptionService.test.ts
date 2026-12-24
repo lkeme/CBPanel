@@ -104,6 +104,107 @@ test("remembering a subscription imports its nodes as members, and a refresh mak
   }
 });
 
+test("each subscription filters decoded names before deduplication using literal keywords", async () => {
+  const notice = VLESS_A.replace("Node%20A", encodeURIComponent("剩余流量：20 GB"));
+  const expires = TROJAN_B.replace("Node%20B", encodeURIComponent("2027-01-01 到期"));
+  const invite = SOCKS_C.replace("Plain%20C", encodeURIComponent("欢迎加入 TG"));
+  const second = "https://other.example.com/feed";
+  const feed = [notice, expires, VLESS_A, invite, VMESS_D].join("\n");
+  const harness = await makeHarness({ [URL_A]: Buffer.from(feed).toString("base64"), [second]: expires });
+  try {
+    const { service, repository } = harness;
+    const first = await service.createSubscription({
+      url: URL_A, excludeKeywords: "剩余流量|到期, 欢迎加入 ,.*|NODE D|node d||",
+    });
+    assert.equal(first.result.total, 5);
+    assert.equal(first.result.filtered, 4);
+    assert.equal(first.result.failed, 0);
+    assert.equal(first.result.skipped, 0);
+    assert.equal(first.result.added, 1);
+    assert.deepEqual((await repository.listProxies()).map((node) => node.name), ["Node A"]);
+
+    const other = await service.createSubscription({ url: second });
+    assert.equal(other.result.filtered, 0);
+    assert.equal(other.result.added, 1);
+    assert.equal((await service.refresh(first.subscription.id)).result.filtered, 4);
+    assert.equal((await repository.listProxies()).length, 2);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("only ASCII pipes and commas separate exclusion keywords", async () => {
+  const harness = await makeHarness({ [URL_A]: [VLESS_A, TROJAN_B, SOCKS_C, VMESS_D].join("\n") });
+  try {
+    const { service } = harness;
+    const { result } = await service.createSubscription({
+      url: URL_A, excludeKeywords: "Node A，Node B|Node B\nPlain C,Node D｜Node A",
+    });
+    assert.equal(result.filtered, 0);
+    assert.equal(result.added, 4);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("excluding existing members unbinds environments and chain fronts on the next refresh", async () => {
+  const harness = await makeHarness({ [URL_A]: [VLESS_A, TROJAN_B, VMESS_D, SOCKS_C].join("\n") });
+  try {
+    const { service, repository } = harness;
+    const { subscription } = await service.createSubscription({ url: URL_A });
+    const proxies = await repository.listProxies();
+    const a = proxies.find((node) => node.name === "Node A")!;
+    const b = proxies.find((node) => node.name === "Node B")!;
+    const c = proxies.find((node) => node.name === "Plain C")!;
+    const environment = await repository.createEnvironment(defaultProfile({ name: "Bound env" }));
+    await repository.updateEnvironment(environment.id, { proxyId: a.id });
+    await repository.updateProxy(c.id, { preProxyId: b.id });
+    await repository.updateProxySubscription(subscription.id, { excludeKeywords: "node" });
+    assert.equal((await repository.listProxies()).length, 4);
+    const { result } = await service.refresh(subscription.id);
+    assert.equal(result.filtered, 3);
+    assert.equal(result.detached, 1);
+    assert.equal(result.removed, 3);
+    assert.deepEqual(result.memberOrder, [c.id]);
+    const after = await repository.listProxies();
+    assert.deepEqual(after.map((node) => node.id), [c.id]);
+    assert.equal(after[0].preProxyId, "");
+    assert.equal((await repository.getEnvironment(environment.id))?.proxyId, undefined);
+    assert.equal((await repository.getEnvironment(environment.id))?.runtimeProfile.proxy.enabled, false);
+    assert.equal((await repository.getProfile(environment.id))?.proxy.enabled, false);
+  } finally {
+    await harness.dispose();
+  }
+});
+
+test("a fully filtered subscription synchronizes to an empty list and can be repopulated", async () => {
+  const harness = await makeHarness({ [URL_A]: [TROJAN_B, VLESS_A].join("\n") });
+  try {
+    const { repository, service, bodies } = harness;
+    const { subscription } = await service.createSubscription({ url: URL_A, excludeKeywords: "到期" });
+    const environment = await repository.createEnvironment(defaultProfile({ name: "Bound env" }));
+    const [member] = await repository.listProxies();
+    await repository.updateEnvironment(environment.id, { proxyId: member.id });
+    bodies[URL_A] = SOCKS_C.replace("Plain%20C", encodeURIComponent("套餐到期"));
+    const { result } = await service.refresh(subscription.id);
+    assert.equal(result.filtered, 1);
+    assert.equal(result.removalSkipped, undefined);
+    assert.equal(result.removed, 2);
+    assert.equal(result.detached, 1);
+    assert.deepEqual(result.memberOrder, []);
+    assert.deepEqual(await repository.listProxies(), []);
+    assert.equal((await repository.getEnvironment(environment.id))?.proxyId, undefined);
+
+    await repository.updateProxySubscription(subscription.id, { excludeKeywords: "" });
+    const cleared = await service.refresh(subscription.id);
+    assert.equal(cleared.result.filtered, 0);
+    assert.equal(cleared.result.added, 1);
+    assert.equal(cleared.result.removed, 0);
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test("a subscription keeps feed order across reorders, new nodes, duplicates, checks and failed refreshes", async () => {
   const bodies: Record<string, string | Error> = { [URL_A]: [TROJAN_B, VLESS_A, SOCKS_C].join("\n") };
   const harness = await makeHarness(bodies);
@@ -136,49 +237,48 @@ test("a subscription keeps feed order across reorders, new nodes, duplicates, ch
   }
 });
 
-test("a member in use leaves the subscription as a standalone proxy instead of being replaced", async () => {
-  const bodies: Record<string, string> = { [URL_A]: [VLESS_A, TROJAN_B, SOCKS_C].join("\n") };
+test("refresh keeps unchanged bindings and unbinds replaced or missing connections", async () => {
+  const bodies = { [URL_A]: [VLESS_A, TROJAN_B, SOCKS_C].join("\n") };
   const harness = await makeHarness(bodies);
   try {
     const { repository, service } = harness;
-    const created = await service.createSubscription({ name: "Provider A", url: URL_A });
-    const subscriptionId = created.subscription.id;
-    const members = (await repository.listProxies()).filter((proxy) => proxy.subscriptionId === subscriptionId);
-    const nodeA = members.find((proxy) => proxy.name === "Node A")!;
-    const nodeB = members.find((proxy) => proxy.name === "Node B")!;
-    const plainC = members.find((proxy) => proxy.name === "Plain C")!;
-
+    const { subscription } = await service.createSubscription({ url: URL_A });
+    const members = await repository.listProxies();
+    const nodeA = members.find((node) => node.name === "Node A")!;
+    const nodeB = members.find((node) => node.name === "Node B")!;
+    const plainC = members.find((node) => node.name === "Plain C")!;
     const environment = await repository.createEnvironment(defaultProfile({ name: "Bound env" }));
     await repository.updateEnvironment(environment.id, { proxyId: nodeA.id });
-    // B is the front of a chain the user built by hand.
     await repository.updateProxy(plainC.id, { preProxyId: nodeB.id });
 
-    // The provider drops every node the user relies on.
-    bodies[URL_A] = VMESS_D;
-    const refreshed = await service.refresh(subscriptionId);
-    assert.equal(refreshed.result.detached, 2);
-    assert.equal(refreshed.result.removed, 1, "only the unused member (C, which is itself in the chain as the tail, not the front) goes");
-    assert.equal(refreshed.result.added, 1);
-
-    const proxies = await repository.listProxies();
-    const aAfter = proxies.find((proxy) => proxy.id === nodeA.id);
-    const bAfter = proxies.find((proxy) => proxy.id === nodeB.id);
-    assert.ok(aAfter, "the bound node survives");
-    assert.equal(aAfter?.subscriptionId, "");
-    assert.ok(bAfter, "the chained front survives");
-    assert.equal(bAfter?.subscriptionId, "");
-    assert.equal(proxies.some((proxy) => proxy.id === plainC.id), false);
+    // Reordering and changing a display name leave the connection intact.
+    bodies[URL_A] = [SOCKS_C, VLESS_A_RENAMED, TROJAN_B].join("\n");
+    const unchanged = await service.refresh(subscription.id);
+    assert.equal(unchanged.result.kept, 3);
+    assert.equal(unchanged.result.detached, 0);
+    assert.deepEqual(unchanged.result.memberOrder, [plainC.id, nodeA.id, nodeB.id]);
     assert.equal((await repository.getEnvironment(environment.id))?.proxyId, nodeA.id);
+    const kept = await repository.listProxies();
+    assert.equal(kept.find((node) => node.id === plainC.id)?.preProxyId, nodeB.id);
+    assert.equal(kept.find((node) => node.id === nodeA.id)?.name, "Node A v2");
+    assert.ok(kept.every((node) => node.subscriptionId === subscription.id));
 
-    // Now standalone, A is left alone when the provider lists it again: no duplicate, no re-adoption.
-    bodies[URL_A] = [VLESS_A, VMESS_D].join("\n");
-    const next = await service.refresh(subscriptionId);
-    assert.equal(next.result.skipped, 1);
-    assert.equal(next.result.added, 0);
-    assert.equal(next.result.kept, 1);
-    const finalProxies = await repository.listProxies();
-    assert.equal(finalProxies.filter((proxy) => proxy.host === "a.example.com").length, 1);
-    assert.equal(finalProxies.find((proxy) => proxy.id === nodeA.id)?.subscriptionId, "");
+    // A changed endpoint keeps its display name, B vanishes and C still exists.
+    bodies[URL_A] = [VLESS_A_RENAMED.replace("a.example.com", "replacement.example.com"), SOCKS_C].join("\n");
+    const changed = await service.refresh(subscription.id);
+    assert.equal(changed.result.detached, 1);
+    assert.equal(changed.result.removed, 2);
+    assert.equal(changed.result.added, 1);
+    assert.equal(changed.result.kept, 1);
+    const after = await repository.listProxies();
+    assert.equal(after.length, 2);
+    assert.ok(after.every((node) => node.subscriptionId === subscription.id));
+    assert.ok(!after.some((node) => node.id === nodeA.id || node.id === nodeB.id));
+    assert.ok(after.some((node) => node.host === "replacement.example.com"));
+    assert.equal(after.find((node) => node.id === plainC.id)?.preProxyId, "");
+    assert.equal((await repository.getEnvironment(environment.id))?.proxyId, undefined);
+    assert.equal((await repository.getProfile(environment.id))?.proxy.enabled, false);
+    assert.equal((await repository.getProfile(environment.id))?.proxy.shareLink, "");
   } finally {
     await harness.dispose();
   }

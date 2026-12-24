@@ -95,6 +95,31 @@ test("a remembered import creates the subscription, refreshes replace its member
   assert.equal(((await panel.request("GET", "/api/proxies")).body as ProxyEntity[]).length, 0);
 });
 
+test("editing exclusions affects the next refresh, including when the filter matches every node", async () => {
+  body = [VLESS_A, TROJAN_B].join("\n");
+  const response = await panel.request("POST", "/api/proxy-subscriptions", {
+    url: providerUrl, excludeKeywords: "Node B",
+  });
+  assert.equal(response.status, 201);
+  const { subscription, result } = response.body as { subscription: ProxySubscriptionEntity; result: ProxySubscriptionRefreshResult };
+  const route = `/api/proxy-subscriptions/${subscription.id}`;
+  try {
+    assert.equal(result.filtered, 1);
+    assert.equal(result.added, 1);
+    const edited = await panel.request("PUT", route, { excludeKeywords: "Node A|Node B" });
+    assert.equal(edited.status, 200);
+    assert.equal(((await panel.request("GET", "/api/proxies")).body as ProxyEntity[]).length, 1);
+    const refresh = await panel.request("POST", `${route}/refresh`);
+    const { result: next } = refresh.body as { result: ProxySubscriptionRefreshResult };
+    assert.equal(next.filtered, 2);
+    assert.equal(next.removed, 1);
+    assert.deepEqual(next.memberOrder, []);
+    assert.deepEqual((await panel.request("GET", "/api/proxies")).body, []);
+  } finally {
+    await panel.request("DELETE", `${route}?proxies=delete`);
+  }
+});
+
 test("an address that cannot be read is not remembered, and a plain import stays standalone", async () => {
   providerStatus = 500;
   const created = await panel.request("POST", "/api/proxy-subscriptions", { url: providerUrl });

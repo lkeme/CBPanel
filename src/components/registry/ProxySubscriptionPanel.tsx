@@ -135,6 +135,7 @@ export function ProxySubscriptionPanel({
                       <small className="subscription-outcome">
                         {t("subscription.refreshSummary", { added: last.added, removed: last.removed, kept: last.kept })}
                         {last.detached > 0 && ` · ${t("subscription.refreshDetached", { count: last.detached })}`}
+                        {last.filtered ? ` · ${t("subscription.filtered", { count: last.filtered })}` : null}
                       </small>
                     )}
                     {partial && (

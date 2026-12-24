@@ -1404,6 +1404,7 @@ export function ProxySubscriptionDialog({
   const [url, setUrl] = useState(subscription?.url ?? "");
   const [autoRefresh, setAutoRefresh] = useState(subscription?.autoRefresh ?? true);
   const [refreshIntervalHours, setRefreshIntervalHours] = useState(subscription?.refreshIntervalHours ?? DEFAULT_PROXY_SUBSCRIPTION_INTERVAL_HOURS);
+  const [excludeKeywords, setExcludeKeywords] = useState(subscription?.excludeKeywords ?? "");
   const [notes, setNotes] = useState(subscription?.notes ?? "");
   const busyKey = mode === "create" ? "subscription-create" : subscription ? `subscription-update:${subscription.id}` : "subscription-update";
   const isBusy = busy === busyKey;
@@ -1419,6 +1420,7 @@ export function ProxySubscriptionDialog({
       name: name.trim(),
       autoRefresh,
       refreshIntervalHours,
+      excludeKeywords: excludeKeywords.trim(),
       notes: notes.trim(),
       ...(url.trim() ? { url: url.trim() } : {}),
     };
@@ -1481,6 +1483,15 @@ export function ProxySubscriptionDialog({
             onChange={setAutoRefresh}
           />
         </div>
+        <Field label={t("subscription.excludeKeywords")} wide help={t("subscription.excludeKeywordsHelp")}>
+          <input
+            disabled={isBusy}
+            onChange={(event) => setExcludeKeywords(event.target.value)}
+            placeholder={t("subscription.excludeKeywordsPlaceholder")}
+            spellCheck={false}
+            value={excludeKeywords}
+          />
+        </Field>
         <Field label={t("subscription.notes")} wide>
           <input disabled={isBusy} onChange={(event) => setNotes(event.target.value)} value={notes} />
         </Field>

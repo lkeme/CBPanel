@@ -448,16 +448,24 @@ export function useProxyActions({
     }
   }
 
+  function reportSubscriptionResult({ subscription, result }: SubscriptionRefreshOutcome, created = false) {
+    const { added, removed, kept, detached, filtered = 0 } = result;
+    const key = created ? "toast.subscriptionCreated"
+      : detached > 0 ? "toast.subscriptionRefreshedDetached" : "toast.subscriptionRefreshed";
+    const summary = t(key, { name: subscription.name, added, removed, kept, detached });
+    toast("success", filtered > 0 ? `${summary} · ${t("subscription.filtered", { count: filtered })}` : summary);
+  }
+
   async function saveProxySubscription(mode: "create" | "edit", input: Partial<ProxySubscriptionEntity>, subscription?: ProxySubscriptionEntity) {
     const busyKey = mode === "create" ? "subscription-create" : subscription ? `subscription-update:${subscription.id}` : "subscription-update";
     setBusy(busyKey);
     try {
       if (mode === "create") {
         const outcome = await api<SubscriptionRefreshOutcome>("/api/proxy-subscriptions", { method: "POST", body: JSON.stringify(input) });
-        toast("success", t("toast.subscriptionCreated", { name: outcome.subscription.name, added: outcome.result.added }));
+        reportSubscriptionResult(outcome, true);
       } else if (subscription) {
-        await api<ProxySubscriptionEntity>(`/api/proxy-subscriptions/${subscription.id}`, { method: "PUT", body: JSON.stringify(input) });
-        toast("success", t("toast.subscriptionSaved"));
+        const saved = await api<ProxySubscriptionEntity>(`/api/proxy-subscriptions/${subscription.id}`, { method: "PUT", body: JSON.stringify(input) });
+        toast("success", t(saved.excludeKeywords !== subscription.excludeKeywords ? "subscription.exclusionsSaved" : "toast.subscriptionSaved"));
       }
       setProxySubscriptionEditor?.(null);
       await loadState();
@@ -486,9 +494,7 @@ export function useProxyActions({
     try {
       const outcome = await api<SubscriptionRefreshOutcome>(`/api/proxy-subscriptions/${subscription.id}/refresh`, { method: "POST" });
       await loadState();
-      const { added, removed, kept, detached } = outcome.result;
-      const params = { name: outcome.subscription.name, added, removed, kept, detached };
-      toast("success", t(detached > 0 ? "toast.subscriptionRefreshedDetached" : "toast.subscriptionRefreshed", params));
+      reportSubscriptionResult(outcome);
     } catch (error) {
       await loadState();
       toast("error", errorMessage(error));

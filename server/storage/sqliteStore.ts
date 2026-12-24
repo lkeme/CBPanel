@@ -142,6 +142,7 @@ type ProxySubscriptionRow = {
   status: EntityStatus;
   auto_refresh: number;
   refresh_interval_hours: number;
+  exclude_keywords: string;
   last_refresh_json: string | null;
   notes: string;
   created_at: string;
@@ -816,7 +817,8 @@ export class SqlitePanelRepository implements PanelRepository {
     if (targetId) this.getProxyOrThrow(targetId, { includeSecrets: false });
     const affected = rowsToIds(this.database(), "browser_environments", "proxy_id", id);
     for (const environmentId of affected) {
-      this.setEnvironmentProxyReference(environmentId, targetId ?? null);
+      if (targetId) this.setEnvironmentProxyReference(environmentId, targetId);
+      else this.clearEnvironmentProxyReference(environmentId);
     }
     return affected.map((environmentId) => this.getEnvironmentOrThrow(environmentId));
   }
@@ -834,8 +836,8 @@ export class SqlitePanelRepository implements PanelRepository {
 
   /**
    * Which proxies are in use: named by an environment (live or in the trash, the same rows that
-   * block a delete) or chained as another proxy's front. A subscription refresh must not delete or
-   * replace those, and a subscription delete keeps them.
+   * block a delete) or chained as another proxy's front. A refresh unbinds stale nodes, while
+   * deleting the subscription itself keeps these proxies as standalone entries.
    */
   async listProxyUsage(): Promise<Map<string, { environmentIds: string[]; chainedProxyIds: string[] }>> {
     await this.initialize();
@@ -1370,6 +1372,7 @@ export class SqlitePanelRepository implements PanelRepository {
         status TEXT NOT NULL CHECK (status IN ('enabled', 'disabled')),
         auto_refresh INTEGER NOT NULL CHECK (auto_refresh IN (0, 1)),
         refresh_interval_hours INTEGER NOT NULL,
+        exclude_keywords TEXT NOT NULL DEFAULT '',
         last_refresh_json TEXT,
         notes TEXT NOT NULL,
         created_at TEXT NOT NULL,
@@ -1456,6 +1459,10 @@ export class SqlitePanelRepository implements PanelRepository {
         updated_at TEXT NOT NULL
       );
     `);
+    const hasExclusions = this.database()
+      .prepare("SELECT 1 FROM pragma_table_info('proxy_subscriptions') WHERE name = 'exclude_keywords'")
+      .get();
+    if (!hasExclusions) this.database().exec("ALTER TABLE proxy_subscriptions ADD COLUMN exclude_keywords TEXT NOT NULL DEFAULT ''");
   }
 
   private readProfiles(): BrowserProfile[] {
@@ -2018,14 +2025,15 @@ export class SqlitePanelRepository implements PanelRepository {
     this.database()
       .prepare(`
         INSERT INTO proxy_subscriptions (
-          id, name, url, status, auto_refresh, refresh_interval_hours, last_refresh_json, notes, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          id, name, url, status, auto_refresh, refresh_interval_hours, exclude_keywords, last_refresh_json, notes, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           url = excluded.url,
           status = excluded.status,
           auto_refresh = excluded.auto_refresh,
           refresh_interval_hours = excluded.refresh_interval_hours,
+          exclude_keywords = excluded.exclude_keywords,
           last_refresh_json = excluded.last_refresh_json,
           notes = excluded.notes,
           updated_at = excluded.updated_at
@@ -2302,6 +2310,21 @@ export class SqlitePanelRepository implements PanelRepository {
     this.database()
       .prepare("UPDATE browser_environments SET proxy_id = ?, runtime_profile_json = ?, updated_at = ? WHERE id = ?")
       .run(proxy?.id ?? null, JSON.stringify(runtimeProfile), timestamp, environmentId);
+    this.upsertProfileRow(this.profileFromEnvironment(this.getEnvironmentOrThrow(environmentId)));
+  }
+
+  /** An unbound environment stops routing through the library proxy regardless of the launch path. */
+  private clearEnvironmentProxyReference(environmentId: string): void {
+    const timestamp = nowIso();
+    const environment = this.getEnvironmentOrThrow(environmentId);
+    const runtimeProfile = normalizeProfile({
+      ...environment.runtimeProfile,
+      proxy: { ...defaultProfile().proxy },
+      updatedAt: timestamp,
+    });
+    this.database()
+      .prepare("UPDATE browser_environments SET proxy_id = NULL, runtime_profile_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(runtimeProfile), timestamp, environmentId);
     this.upsertProfileRow(this.profileFromEnvironment(this.getEnvironmentOrThrow(environmentId)));
   }
 
@@ -2668,6 +2691,7 @@ function proxySubscriptionRowValues(subscription: ProxySubscriptionEntity): Arra
     subscription.status,
     subscription.autoRefresh ? 1 : 0,
     subscription.refreshIntervalHours,
+    subscription.excludeKeywords,
     subscription.lastRefresh ? JSON.stringify(subscription.lastRefresh) : null,
     subscription.notes,
     subscription.createdAt,
@@ -2684,6 +2708,7 @@ function proxySubscriptionFromRow(row: ProxySubscriptionRow, options: { includeS
     status: row.status,
     autoRefresh: row.auto_refresh === 1,
     refreshIntervalHours: normalizeRefreshIntervalHours(row.refresh_interval_hours),
+    excludeKeywords: row.exclude_keywords,
     lastRefresh: row.last_refresh_json ? parseJson<ProxySubscriptionRefreshResult>(row.last_refresh_json) : undefined,
     notes: row.notes,
     createdAt: row.created_at,
@@ -2716,6 +2741,7 @@ function normalizeProxySubscriptionEntity(input: Partial<ProxySubscriptionEntity
     status: input.status === "disabled" ? "disabled" : "enabled",
     autoRefresh: input.autoRefresh === true,
     refreshIntervalHours: normalizeRefreshIntervalHours(input.refreshIntervalHours),
+    excludeKeywords: typeof input.excludeKeywords === "string" ? input.excludeKeywords.trim() : "",
     lastRefresh: input.lastRefresh,
     notes: typeof input.notes === "string" ? input.notes.trim() : "",
     createdAt: typeof input.createdAt === "string" && input.createdAt ? input.createdAt : now,

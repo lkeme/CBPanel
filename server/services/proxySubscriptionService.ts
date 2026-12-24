@@ -1,4 +1,5 @@
 import type {
+  BrowserEnvironment,
   ProxyEntity,
   ProxyImportResult,
   ProxySubscriptionEntity,
@@ -20,8 +21,8 @@ import {
  * address and makes the members match what it lists now: nodes that appeared are created, nodes
  * that vanished are deleted, nodes still listed are kept (renamed if only their remark changed).
  * Two rules protect the user's own work:
- *   - a member an environment launches through, or another proxy chains through, is never deleted
- *     or replaced by a refresh — it leaves the subscription and lives on as a standalone proxy;
+ *   - matching connection identities keep their IDs and bindings. A removed or replaced identity
+ *     loses its references before deletion, even if a new node has the same display name;
  *   - a standalone proxy is never touched: a node that already exists outside the subscription is
  *     skipped rather than duplicated or adopted (the one exception is an entry the plain import of
  *     the same address created earlier, which a newly remembered subscription takes over).
@@ -31,6 +32,7 @@ export interface ProxySubscriptionRepository {
   listProxies(options?: { includeSecrets?: boolean }): Promise<ProxyEntity[]>;
   createProxy(input: Partial<ProxyEntity>): Promise<ProxyEntity>;
   updateProxy(id: string, patch: Partial<ProxyEntity>): Promise<ProxyEntity>;
+  replaceProxyReferences(id: string): Promise<BrowserEnvironment[]>;
   deleteProxy(id: string): Promise<void>;
   listProxyUsage(): Promise<Map<string, { environmentIds: string[]; chainedProxyIds: string[] }>>;
   listProxySubscriptions(options?: { includeSecrets?: boolean }): Promise<ProxySubscriptionEntity[]>;
@@ -45,6 +47,7 @@ export interface ProxySubscriptionRememberInput {
   name?: string;
   autoRefresh?: boolean;
   refreshIntervalHours?: number;
+  excludeKeywords?: string;
   notes?: string;
 }
 
@@ -71,9 +74,10 @@ type ApplyOutcome = {
   removed: number;
   detached: number;
   skipped: number;
+  filtered: number;
   adopted: number;
   total: number;
-  /** Parse failures mean the body cannot prove a member is gone, so nothing was removed. */
+  /** Incomplete feeds cannot establish which members have gone away. */
   removalSkipped: boolean;
 };
 
@@ -83,6 +87,11 @@ type ParsedBody = {
   failures: ApplyOutcome["failures"];
   total: number;
 };
+
+function exclusionKeywords(value = ""): string[] {
+  const keywords = value.toLowerCase().split(/[,|]/);
+  return [...new Set(keywords.map((keyword) => keyword.trim()).filter(Boolean))];
+}
 
 export class ProxySubscriptionService {
   private readonly repository: ProxySubscriptionRepository;
@@ -321,26 +330,27 @@ export class ProxySubscriptionService {
    * the body — except that a body with unusable lines removes nothing: it cannot prove a node is gone.
    */
   private async applyParsedBody(parsed: ParsedBody, options: { sourceUrl?: string; subscription?: ProxySubscriptionEntity }): Promise<ApplyOutcome> {
-    const { nodes, failures, total } = parsed;
-
+    const { failures, total } = parsed;
+    const keywords = exclusionKeywords(options.subscription?.excludeKeywords);
+    // Filter before deduplication: a notice and a real node can share an endpoint.
+    const nodes = keywords.length === 0 ? parsed.nodes : parsed.nodes.filter(({ input }) => {
+      const name = (input.name ?? "").toLowerCase();
+      return !keywords.some((keyword) => name.includes(keyword));
+    });
+    const filtered = parsed.nodes.length - nodes.length;
+    const outcome: ApplyOutcome = {
+      imported: [], memberOrder: [], failures, kept: 0, removed: 0, detached: 0, skipped: 0,
+      filtered, adopted: 0, total, removalSkipped: false,
+    };
     const subscriptionId = options.subscription?.id ?? "";
     const all = await this.repository.listProxies({ includeSecrets: true });
-    const usage = subscriptionId ? await this.repository.listProxyUsage() : new Map<string, unknown>();
-    const outcome: ApplyOutcome = { imported: [], memberOrder: [], failures, kept: 0, removed: 0, detached: 0, skipped: 0, adopted: 0, total, removalSkipped: false };
+    const usage = subscriptionId
+      ? await this.repository.listProxyUsage()
+      : new Map<string, { environmentIds: string[]; chainedProxyIds: string[] }>();
 
-    // Members in use leave the subscription first, so nothing below can delete or replace them.
     const members = subscriptionId ? all.filter((proxy) => proxy.subscriptionId === subscriptionId) : [];
-    const activeMembers: ProxyEntity[] = [];
-    for (const member of members) {
-      if (usage.has(member.id)) {
-        await this.repository.updateProxy(member.id, { subscriptionId: "" });
-        outcome.detached += 1;
-      } else {
-        activeMembers.push(member);
-      }
-    }
-    const activeMemberIds = new Set(activeMembers.map((member) => member.id));
-    const memberByKey = new Map(activeMembers.map((member) => [proxyNodeIdentity(member), member]));
+    const activeMemberIds = new Set(members.map((member) => member.id));
+    const memberByKey = new Map(members.map((member) => [proxyNodeIdentity(member), member]));
     const othersByKey = new Map<string, ProxyEntity>();
     for (const proxy of all) {
       if (activeMemberIds.has(proxy.id)) continue;
@@ -389,11 +399,11 @@ export class ProxySubscriptionService {
       }
     }
 
-    // Members the address no longer lists — and that nothing uses — go with it. A body that had
-    // unusable lines proves nothing about the missing ones, so removal waits for a clean pass.
+    // A partial feed cannot prove a member is gone. A clean feed whose nodes all matched
+    // the user's exclusions is a valid empty result and follows the normal removal path.
     if (failures.length > 0 && subscriptionId) {
       // Only worth saying when a member could have been removed; a first import has none.
-      outcome.removalSkipped = activeMembers.length > 0;
+      outcome.removalSkipped = members.length > 0;
       // Keep unlisted members after the parsed nodes, in their previous relative order.
       for (const id of outcome.memberOrder) activeMemberIds.delete(id);
       for (const id of options.subscription?.lastRefresh?.memberOrder ?? []) {
@@ -401,8 +411,16 @@ export class ProxySubscriptionService {
       }
       return outcome;
     }
-    for (const member of activeMembers) {
+    for (const member of members) {
       if (seen.has(proxyNodeIdentity(member))) continue;
+      const references = usage.get(member.id);
+      // Only environment bindings count as an unbound reference: chain fronts are unwound inside
+      // deleteProxy's clearPreProxyReferences and never held an environment binding.
+      if (references && references.environmentIds.length > 0) {
+        await this.repository.replaceProxyReferences(member.id);
+        outcome.detached += 1;
+      }
+      // Deletion also clears front-proxy references to this node.
       await this.repository.deleteProxy(member.id);
       outcome.removed += 1;
     }
@@ -427,7 +445,7 @@ export function isRefreshDue(subscription: Pick<ProxySubscriptionEntity, "lastRe
 }
 
 function emptyRefreshResult(now: Date): ProxySubscriptionRefreshResult {
-  return { checkedAt: now.toISOString(), ok: true, added: 0, kept: 0, removed: 0, detached: 0, skipped: 0, failed: 0, total: 0 };
+  return { checkedAt: now.toISOString(), ok: true, added: 0, kept: 0, removed: 0, detached: 0, skipped: 0, filtered: 0, failed: 0, total: 0 };
 }
 
 function refreshResultFrom(outcome: ApplyOutcome, now: Date): ProxySubscriptionRefreshResult {
@@ -440,6 +458,7 @@ function refreshResultFrom(outcome: ApplyOutcome, now: Date): ProxySubscriptionR
     removed: outcome.removed,
     detached: outcome.detached,
     skipped: outcome.skipped,
+    filtered: outcome.filtered,
     failed: outcome.failures.length,
     total: outcome.total,
     ...(outcome.removalSkipped ? { removalSkipped: true } : {}),
@@ -452,6 +471,7 @@ function importResultFrom(outcome: ApplyOutcome, sourceUrl: string | undefined):
     failed: outcome.failures.slice(0, PROXY_IMPORT_FAILURE_LIMIT),
     failedTotal: outcome.failures.length,
     skipped: outcome.skipped,
+    filtered: outcome.filtered,
     kept: outcome.kept,
     removed: outcome.removed,
     detached: outcome.detached,

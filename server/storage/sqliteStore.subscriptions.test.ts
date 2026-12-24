@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { defaultProfile } from "../../src/shared/profile";
 import { SqlitePanelRepository } from "./sqliteStore";
@@ -18,6 +19,31 @@ async function makeRepository(): Promise<{ repository: SqlitePanelRepository; di
   return { repository, directory };
 }
 
+test("opening an existing subscription table adds blank exclusions once without losing members", async () => {
+  const { repository, directory } = await makeRepository();
+  try {
+    const subscription = await repository.createProxySubscription({ url: "https://sub.example.com/feed" });
+    const proxy = await repository.createProxy({ scheme: "xray", shareLink: VLESS_A, subscriptionId: subscription.id });
+    repository.close();
+    const db = new DatabaseSync(path.join(directory, "cbpanel.sqlite"));
+    try {
+      db.exec("ALTER TABLE proxy_subscriptions DROP COLUMN exclude_keywords");
+    } finally {
+      db.close();
+    }
+    await repository.initialize();
+    assert.equal((await repository.getProxySubscription(subscription.id))?.excludeKeywords, "");
+    assert.equal((await repository.listProxies())[0].id, proxy.id);
+    await repository.updateProxySubscription(subscription.id, { excludeKeywords: "到期|剩余" });
+    repository.close();
+    await repository.initialize();
+    assert.equal((await repository.getProxySubscription(subscription.id))?.excludeKeywords, "到期|剩余");
+  } finally {
+    repository.close();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("subscriptions are stored with their address kept secret and validated", async () => {
   const { repository, directory } = await makeRepository();
   try {
@@ -28,6 +54,7 @@ test("subscriptions are stored with their address kept secret and validated", as
     assert.equal(created.status, "enabled");
     assert.equal(created.autoRefresh, true);
     assert.equal(created.refreshIntervalHours, 6);
+    assert.equal(created.excludeKeywords, "");
 
     const listed = await repository.listProxySubscriptions();
     assert.equal(listed[0].url, "");
@@ -43,14 +70,16 @@ test("subscriptions are stored with their address kept secret and validated", as
     });
 
     // A blank address in a patch means "unchanged", the way a masked password does.
-    const updated = await repository.updateProxySubscription(created.id, { name: "Renamed", url: "", refreshIntervalHours: 0 });
+    const updated = await repository.updateProxySubscription(created.id, { name: "Renamed", url: "", refreshIntervalHours: 0, excludeKeywords: " 流量|公告 " });
     assert.equal(updated.name, "Renamed");
     assert.equal(updated.url, "https://sub.example.com/link?token=secret");
     assert.equal(updated.refreshIntervalHours, 1, "intervals are clamped to at least an hour");
 
     const refreshed = await repository.saveProxySubscriptionRefresh(created.id, {
-      checkedAt: "2026-09-08T00:00:00.000Z", ok: true, added: 2, kept: 0, removed: 0, detached: 0, skipped: 0, failed: 0, total: 2,
+      checkedAt: "2026-09-08T00:00:00.000Z", ok: true, added: 2, kept: 0, removed: 0, detached: 0, skipped: 0, filtered: 1, failed: 0, total: 3,
     });
+    assert.equal(refreshed.excludeKeywords, "流量|公告");
+    assert.equal(refreshed.lastRefresh?.filtered, 1);
     assert.equal(refreshed.lastRefresh?.added, 2);
     assert.equal(refreshed.updatedAt, updated.updatedAt, "a refresh is an observation, not an edit");
   } finally {
@@ -129,10 +158,10 @@ test("a full backup carries subscriptions, and a backup without them leaves ever
   const source = await makeRepository();
   const target = await makeRepository();
   try {
-    const subscription = await source.repository.createProxySubscription({ name: "Provider", url: "https://sub.example.com/a?token=t" });
+    const subscription = await source.repository.createProxySubscription({ name: "Provider", url: "https://sub.example.com/a?token=t", excludeKeywords: "到期,欢迎加入" });
     const member = await source.repository.createProxy({ scheme: "xray", shareLink: VLESS_A, subscriptionId: subscription.id });
     await source.repository.saveProxySubscriptionRefresh(subscription.id, {
-      checkedAt: "2026-09-08T00:00:00.000Z", ok: true, added: 1, kept: 0, removed: 0, detached: 0, skipped: 0, failed: 0, total: 1,
+      checkedAt: "2026-09-08T00:00:00.000Z", ok: true, added: 1, kept: 0, removed: 0, detached: 0, skipped: 0, filtered: 0, failed: 0, total: 1,
       memberOrder: [member.id],
     });
     const backup = await source.repository.exportFullBackupData();
@@ -143,6 +172,7 @@ test("a full backup carries subscriptions, and a backup without them leaves ever
     const restoredSubscriptions = await target.repository.listProxySubscriptions({ includeSecrets: true });
     assert.equal(restoredSubscriptions[0]?.id, subscription.id);
     assert.equal(restoredSubscriptions[0]?.url, "https://sub.example.com/a?token=t");
+    assert.equal(restoredSubscriptions[0]?.excludeKeywords, "到期,欢迎加入");
     assert.deepEqual(restoredSubscriptions[0]?.lastRefresh?.memberOrder, [member.id]);
     assert.equal((await target.repository.listProxies()).find((proxy) => proxy.id === member.id)?.subscriptionId, subscription.id);
 
@@ -163,7 +193,7 @@ test("changing a subscription's address clears the outcome of the old one", asyn
   try {
     const created = await repository.createProxySubscription({ url: "https://old.example.com/sub" });
     await repository.saveProxySubscriptionRefresh(created.id, {
-      checkedAt: "2026-09-08T00:00:00.000Z", ok: true, added: 3, kept: 0, removed: 0, detached: 0, skipped: 0, failed: 0, total: 3,
+      checkedAt: "2026-09-08T00:00:00.000Z", ok: true, added: 3, kept: 0, removed: 0, detached: 0, skipped: 0, filtered: 0, failed: 0, total: 3,
     });
     const renamed = await repository.updateProxySubscription(created.id, { name: "Renamed" });
     assert.equal(renamed.lastRefresh?.added, 3, "a rename keeps the last read");
