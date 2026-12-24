@@ -617,6 +617,37 @@ test("confirmation requests can only name server-issued eligible candidates and 
   });
 });
 
+test("the permission checkbox overrides the full-width text input dimensions", () => {
+  const styles = readFileSync(new URL("../../styles.css", import.meta.url), "utf8");
+  assert.match(styles, /\.acquisition-permission-approval > input\s*\{[^}]*width:\s*18px;[^}]*height:\s*18px;[^}]*padding:\s*0;/);
+});
+
+test("confirmation uses one heading to label the choices and shows its description once", () => {
+  for (const permissionApproval of [undefined, { token: "server-token", added: ["chrome://favicon/"] }]) {
+    const html = renderToStaticMarkup(React.createElement(ExtensionAcquisitionSessionPanel, {
+      locale: "zh-CN",
+      onCancel: () => undefined,
+      onConfirm: () => undefined,
+      onDone: () => undefined,
+      onRetry: () => undefined,
+      operation: "idle",
+      session: readySession(preflight({ permissionApproval })),
+      t,
+    }));
+
+    assert.equal(html.match(/extension\.acquisition\.confirm\.title/g)?.length, 1);
+    assert.equal(html.match(/extension\.acquisition\.confirm\.description/g)?.length, 1);
+    const headingId = attribute(html.match(/<h3[^>]*>/)?.[0] ?? "", "id");
+    assert.ok(headingId);
+    assert.equal(attribute(html.match(/<fieldset[^>]*>/)?.[0] ?? "", "aria-labelledby"), headingId);
+    if (permissionApproval) {
+      assert.match(html, /<label class="acquisition-permission-approval"><input[^>]*type="checkbox"/);
+      assert.ok(html.includes("chrome://favicon/"));
+      assert.match(html, /<button[^>]*disabled=""[^>]*>actions\.install<\/button>/);
+    }
+  }
+});
+
 test("a confirming ready update replaces review details with compact installation progress", () => {
   const report = preflight({
     conflicts: [{

@@ -311,7 +311,7 @@ function ExtensionAcquisitionPreflight({
     <section className="acquisition-preflight">
       <header className="acquisition-section-header">
         <div>
-          <h3>{t("extension.acquisition.confirm.title")}</h3>
+          <h3 id={confirmationTitleId}>{t("extension.acquisition.confirm.title")}</h3>
           <p>{t("extension.acquisition.confirm.description")}</p>
         </div>
         <StatusPill tone={requiresExplicitReview ? "warning" : "running"}>
@@ -339,12 +339,9 @@ function ExtensionAcquisitionPreflight({
         <ConflictFacts report={report} t={t} />
       </details>
 
-      <section aria-labelledby={confirmationTitleId} className="acquisition-confirmation">
-        <h4 id={confirmationTitleId}>{t("extension.acquisition.confirm.title")}</h4>
-        {!requiresExplicitReview && <p>{t("extension.acquisition.confirm.description")}</p>}
+      <div className="acquisition-confirmation">
         {choices.length > 0 ? (
-          <fieldset className="acquisition-confirmation-choices" disabled={confirming}>
-            <legend>{t("extension.acquisition.confirm.title")}</legend>
+          <fieldset aria-labelledby={confirmationTitleId} className="acquisition-confirmation-choices" disabled={confirming}>
             {choices.map((choice) => (
               <label className={`confirm-choice ${selectedKey === choice.key ? "active" : ""}`} key={choice.key}>
                 <input checked={selectedKey === choice.key} name={`acquisition-confirm-${session.sessionId}`} onChange={() => setSelectedKey(choice.key)} type="radio" />
@@ -369,7 +366,7 @@ function ExtensionAcquisitionPreflight({
             {confirming ? t("extension.acquisition.progress.committing") : t(session.purpose === "update" ? "actions.update" : "actions.install")}
           </button>
         </div>
-      </section>
+      </div>
     </section>
   );
 }

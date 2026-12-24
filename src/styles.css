@@ -125,8 +125,7 @@
 
 .acquisition-search-form > label,
 .acquisition-section-header h3,
-.acquisition-preflight h3,
-.acquisition-confirmation h3 {
+.acquisition-preflight h3 {
   margin: 0;
   color: var(--foreground);
   font-size: 14px;
@@ -1421,10 +1420,12 @@
 }
 
 .acquisition-conflicts li > span,
+.acquisition-confirmation-choices .confirm-choice-text,
 .acquisition-permission-approval > span {
   display: grid;
   gap: 4px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .acquisition-confirmation {
@@ -1432,6 +1433,16 @@
   gap: 12px;
   padding-top: 14px;
   border-top: 1px solid var(--border);
+}
+
+.acquisition-confirmation-choices .confirm-choice-mark,
+.acquisition-permission-approval > input {
+  align-self: start;
+  margin: calc(0.5lh - 9px) 0 0;
+}
+
+.acquisition-confirmation-choices small {
+  font-size: 12px;
 }
 
 .acquisition-review-summary {
@@ -1444,6 +1455,10 @@
   border: 1px solid color-mix(in srgb, var(--warning, #d97706) 45%, var(--border));
   border-radius: var(--radius-control);
   font-weight: 600;
+}
+
+.acquisition-review-summary > svg {
+  flex: none;
 }
 
 .acquisition-technical-details {
@@ -1469,14 +1484,23 @@
 }
 
 .acquisition-permission-approval {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
   gap: 10px;
-  align-items: flex-start;
   padding: 12px;
+  cursor: pointer;
   color: var(--warning-foreground, var(--foreground));
   background: var(--warning-soft, var(--surface-muted));
   border: 1px solid color-mix(in srgb, var(--warning, #d97706) 45%, var(--border));
   border-radius: var(--radius-control);
+}
+
+.acquisition-permission-approval > input {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  accent-color: var(--primary);
+  cursor: inherit;
 }
 
 .acquisition-results-state,
