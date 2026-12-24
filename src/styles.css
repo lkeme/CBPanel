@@ -1306,7 +1306,8 @@
 /* The determinate session bar borrows the operation pill bar's look: a slim
    rounded track with the primary→accent gradient fill, matching the rest of
    the app instead of the browser-default progress chrome. */
-.acquisition-session-progress progress {
+.acquisition-session-progress progress,
+.proxy-check-counts progress {
   width: 100%;
   height: 8px;
   overflow: hidden;
@@ -1316,18 +1317,21 @@
   appearance: none;
 }
 
-.acquisition-session-progress progress::-webkit-progress-bar {
+.acquisition-session-progress progress::-webkit-progress-bar,
+.proxy-check-counts progress::-webkit-progress-bar {
   background: color-mix(in srgb, var(--border) 58%, transparent);
   border-radius: 999px;
 }
 
-.acquisition-session-progress progress::-webkit-progress-value {
+.acquisition-session-progress progress::-webkit-progress-value,
+.proxy-check-counts progress::-webkit-progress-value {
   background: linear-gradient(90deg, var(--primary), var(--accent));
   border-radius: 999px;
   transition: width 240ms var(--motion-ease);
 }
 
-.acquisition-session-progress progress::-moz-progress-bar {
+.acquisition-session-progress progress::-moz-progress-bar,
+.proxy-check-counts progress::-moz-progress-bar {
   background: linear-gradient(90deg, var(--primary), var(--accent));
   border-radius: 999px;
 }
@@ -9704,6 +9708,32 @@ body.is-column-dragging .column-config-row:not(.dragging) {
   min-height: 30px;
   padding: 0 9px;
   font-size: 12px;
+}
+
+.proxy-check-progress {
+  gap: 8px 16px;
+  min-width: 0;
+}
+
+.proxy-check-counts {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  color: var(--foreground-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.proxy-check-counts > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.proxy-check-counts progress {
+  flex: 1;
+  width: 80px;
+  min-width: 0;
 }
 
 .registry-list-surface > .registry-pagination {

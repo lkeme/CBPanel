@@ -40,6 +40,7 @@ export type XrayStartRequest = {
   /** The session (profile id) or check that owns the process; one process per owner. */
   ownerId: string;
   proxy: ProxySettings;
+  signal?: AbortSignal;
   /** The front proxy, already resolved by the caller from the library. */
   preProxy?: ProxySettings;
   /** Session-log hook for lifecycle events (started, restarted, gave up). */
@@ -302,6 +303,7 @@ export class XrayService {
   }
 
   async start(request: XrayStartRequest): Promise<XrayInstanceHandle> {
+    request.signal?.throwIfAborted();
     if (this.instances.has(request.ownerId)) await this.stop(request.ownerId);
     const binary = await this.resolveBinary();
     if (binary.source === "missing") {
@@ -355,6 +357,7 @@ export class XrayService {
     try {
       let lastFailure = "";
       for (let attempt = 1; attempt <= MAX_BIND_ATTEMPTS; attempt += 1) {
+        request.signal?.throwIfAborted();
         instance.port = await allocateLocalProxyPort();
         instance.config = buildXrayConfig({
           localPort: instance.port,
@@ -365,12 +368,13 @@ export class XrayService {
           logLevel: settings.xray.logLevel,
         });
         await fs.writeFile(configPath, `${JSON.stringify(instance.config, null, 2)}\n`);
+        request.signal?.throwIfAborted();
         instance.logTail = "";
         const child = this.spawnEngine(binary.binaryPath, binary.binaryDir, instance);
         const ready = await waitForLocalPortReady(instance.port, PORT_READY_TIMEOUT_MS, {
-          stillAlive: () => child.exitCode === null && child.signalCode === null,
+          stillAlive: () => !request.signal?.aborted && child.exitCode === null && child.signalCode === null,
         });
-        if (ready && child.exitCode === null) {
+        if (ready && child.exitCode === null && !request.signal?.aborted) {
           this.attachExitRecovery(instance, child);
           request.onEvent?.(
             "info",
@@ -383,6 +387,7 @@ export class XrayService {
           ? `xray exited before the inbound was ready (code ${child.exitCode})`
           : `local SOCKS port ${instance.port} not ready within ${PORT_READY_TIMEOUT_MS}ms`;
         await killProcess(child);
+        request.signal?.throwIfAborted();
         if (attempt < MAX_BIND_ATTEMPTS && isXrayLocalBindFailure(instance.logTail, instance.port)) {
           this.log("warn", `Xray local port ${instance.port} could not be bound; retrying on another port.`);
           await sleep(150);
@@ -396,7 +401,7 @@ export class XrayService {
       });
     } catch (error) {
       this.instances.delete(request.ownerId);
-      this.lastError = (error as Error).message;
+      if (!request.signal?.aborted) this.lastError = (error as Error).message;
       throw error;
     }
   }
@@ -428,8 +433,10 @@ export class XrayService {
     const ownerId = `check:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const handle = await this.start({ ...request, ownerId });
     try {
+      request.signal?.throwIfAborted();
       return await work(handle.localProxyUrl);
     } catch (error) {
+      request.signal?.throwIfAborted();
       const hint = engineLogHint(this.instances.get(ownerId)?.logTail ?? "");
       if (hint && error instanceof Error && !error.message.includes(hint)) {
         error.message = `${error.message} Xray：${hint}`;

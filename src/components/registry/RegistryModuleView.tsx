@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 
 import type { Locale, TranslationKey } from "../../i18n";
+import type { ProxyBatchProgress } from "../../hooks/useProxyActions";
 import type { BinaryInfo } from "../../shared/browserCore";
 import type {
   ExtensionEntity,
@@ -72,6 +73,7 @@ type RegistryModuleViewProps = {
   view: WorkbenchView;
   openBrowserCoreSettings: () => void;
   batchCheckProxies: (ids: string[]) => Promise<void>;
+  proxyBatch: ProxyBatchProgress | null;
   checkManagedProxy: (proxy: ProxyEntity) => Promise<void>;
   clearTrashEnvironments: () => Promise<void>;
   deleteExtension: (extension: ExtensionEntity) => Promise<void>;
@@ -128,6 +130,7 @@ export function RegistryModuleView({
   view,
   openBrowserCoreSettings,
   batchCheckProxies,
+  proxyBatch,
   checkManagedProxy,
   clearTrashEnvironments,
   deleteExtension,
@@ -591,7 +594,7 @@ export function RegistryModuleView({
           range: (start, end, total) => t("table.paginationRange", { start, end, total }),
         }}
         listToolbar={({ query, setQuery }) =>
-          activeScope || scopedStats.length > 0 ? (
+          activeScope || scopedStats.length > 0 || proxyBatch ? (
             <div className="proxy-table-toolbar">
               {activeScope && (
                 <button className="command subtle proxy-scope-chip" onClick={() => setProxyScope(null)} title={t("proxy.scope.clear")} type="button">
@@ -601,28 +604,30 @@ export function RegistryModuleView({
                 </button>
               )}
               {scopedStats.length > 0 && (
-                <>
-                  <label className="search-box registry-search" aria-label={t("module.proxySearchPlaceholder")}>
-                    <Search size={16} aria-hidden="true" />
-                    <input onChange={(event) => setQuery(event.target.value)} placeholder={t("module.proxySearchPlaceholder")} value={query} />
-                  </label>
-                  <div className="proxy-table-toolbar-actions">
-                    {selectedIds.length > 0 && <strong>{t("proxy.batch.selected", { count: selectedIds.length })}</strong>}
-                    <button className="command subtle" disabled={batchBusy || selectedIds.length === 0} onClick={() => void batchCheckProxies(selectedIds)} type="button">
-                      <Activity size={15} aria-hidden="true" />
-                      {t("proxy.batch.check")}
+                <label className="search-box registry-search" aria-label={t("module.proxySearchPlaceholder")}>
+                  <Search size={16} aria-hidden="true" />
+                  <input onChange={(event) => setQuery(event.target.value)} placeholder={t("module.proxySearchPlaceholder")} value={query} />
+                </label>
+              )}
+              {proxyBatch ? (
+                <ProxyCheckProgress batch={proxyBatch} t={t} />
+              ) : scopedStats.length > 0 && (
+                <div className="proxy-table-toolbar-actions">
+                  {selectedIds.length > 0 && <strong>{t("proxy.batch.selected", { count: selectedIds.length })}</strong>}
+                  <button className="command subtle" disabled={batchBusy || selectedIds.length === 0} onClick={() => void batchCheckProxies(selectedIds)} type="button">
+                    <Activity size={15} aria-hidden="true" />
+                    {t("proxy.batch.check")}
+                  </button>
+                  <button className="command danger subtle" disabled={batchBusy || selectedIds.length === 0} onClick={() => requestBatchProxyDelete(selectedIds)} type="button">
+                    <Trash2 size={15} aria-hidden="true" />
+                    {t("batch.delete")}
+                  </button>
+                  {selectedIds.length > 0 && (
+                    <button className="command subtle" disabled={batchBusy} onClick={() => setSelectedProxyIds(new Set())} type="button">
+                      {t("proxy.batch.clear")}
                     </button>
-                    <button className="command danger subtle" disabled={batchBusy || selectedIds.length === 0} onClick={() => requestBatchProxyDelete(selectedIds)} type="button">
-                      <Trash2 size={15} aria-hidden="true" />
-                      {t("batch.delete")}
-                    </button>
-                    {selectedIds.length > 0 && (
-                      <button className="command subtle" disabled={batchBusy} onClick={() => setSelectedProxyIds(new Set())} type="button">
-                        {t("proxy.batch.clear")}
-                      </button>
-                    )}
-                  </div>
-                </>
+                  )}
+                </div>
               )}
             </div>
           ) : null
@@ -641,7 +646,7 @@ export function RegistryModuleView({
           const proxy = proxiesById.get(stat.id ?? "");
           return (
             <ProxyTableRow
-              busy={busy}
+              busy={proxyBatch ? "proxy-batch" : busy}
               canReplace={proxies.some((item) => item.id !== stat.id)}
               checkManagedProxy={checkManagedProxy}
               duplicateProxy={duplicateProxy}
@@ -827,6 +832,35 @@ export function RegistryModuleView({
         );
       }}
     />
+  );
+}
+
+function ProxyCheckProgress({ batch, t }: { batch: ProxyBatchProgress; t: RegistryModuleViewProps["t"] }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const { total, started, ok, failed } = batch;
+  const completed = ok + failed;
+  const elapsed = Math.max(0, Math.floor((now - batch.startedAt) / 1000));
+  const clock = [Math.floor(elapsed / 60), elapsed % 60].map((value) => String(value).padStart(2, "0")).join(":");
+  return (
+    <div className="proxy-table-toolbar-actions proxy-check-progress">
+      <div className="proxy-check-counts">
+        <div>
+          <strong>{t("proxy.batch.progress", { completed, total })}</strong>
+          <progress aria-label={t("proxy.batch.check")} max={total} value={completed} />
+          <span>{Math.floor(completed * 100 / total)}%</span>
+          <span>{clock}</span>
+        </div>
+        <span role="status">{t("proxy.batch.counts", { ok, failed, active: started - completed, queued: total - started })}</span>
+      </div>
+      <button className="command subtle" onClick={batch.cancel} type="button">
+        <X size={15} aria-hidden="true" />
+        {t("proxy.batch.cancel")}
+      </button>
+    </div>
   );
 }
 

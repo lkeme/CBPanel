@@ -1,8 +1,5 @@
-import { request as httpRequest } from "node:http";
-import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
-import { SocksProxyAgent } from "socks-proxy-agent";
-import { ProxyAgent, fetch as undiciFetch } from "undici";
+import { buildConnector, ProxyAgent, Socks5ProxyAgent, fetch as undiciFetch } from "undici";
 import type { NetworkCheckResult, NetworkGeoResult, NetworkTraceResult } from "../../src/shared/entities";
 import { buildProxyUrl, defaultProfile, type ProxySettings } from "../../src/shared/profile";
 import {
@@ -17,7 +14,15 @@ import { readLaunchGeoFromDb, type LaunchGeoDbLookup } from "./launchGeoipServic
 export type ProxyCheckOptions = {
   source?: NetworkCheckResult["source"];
   traceSettings?: NetworkTraceSettings;
+  signal?: AbortSignal;
 };
+
+// One wall-clock deadline for the whole probe, including format retries and optional geo.
+// Socket inactivity timeouts alone don't cover time waiting for a SOCKS tunnel or TLS.
+function probeDeadline(timeoutSeconds: number, caller?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(Math.ceil(timeoutSeconds * 1000));
+  return caller ? AbortSignal.any([caller, timeout]) : timeout;
+}
 
 // A provider that answers with something other than its trace format is retried once before the
 // check is called off: the JSONP endpoints in particular are rate-limited and answer a bare error
@@ -66,16 +71,19 @@ export class ProxyService {
       proxyUrl: string,
       providerUrl: string,
       request: ProxyTraceRequest,
+      signal: AbortSignal,
     ) => Promise<string | Partial<ProxyTraceResponse>>;
-    geoLookup?: (ip: string, timeoutSeconds: number) => Promise<NetworkGeoResult | undefined>;
+    geoLookup?: (ip: string, signal: AbortSignal) => Promise<NetworkGeoResult | undefined>;
     readLaunchGeo?: (dbPath: string | undefined, ip: string) => Promise<LaunchGeoDbLookup>;
   } = {}) {}
 
   async check(proxy: unknown, options: ProxyCheckOptions = {}): Promise<NetworkCheckResult> {
     const proxyUrl = proxyUrlFrom(proxy);
     const traceSettings = options.traceSettings ?? DEFAULT_APP_SETTINGS.networkTrace;
-    const exit = await this.resolveExit(proxyUrl, traceSettings);
-    const enrichedGeo = await this.lookupGeo(exit.ip, traceSettings.timeoutSeconds, exit.values.needsGeo === true);
+    const deadline = probeDeadline(traceSettings.timeoutSeconds, options.signal);
+    const exit = await this.resolveExit(proxyUrl, traceSettings, deadline);
+    const enrichedGeo = await this.lookupGeo(exit.ip, deadline, exit.values.needsGeo === true);
+    options.signal?.throwIfAborted();
     const geo = mergeGeo(exit.values.geo, enrichedGeo);
 
     return {
@@ -99,7 +107,7 @@ export class ProxyService {
   async resolveLaunchGeo(proxy: unknown, options: LaunchGeoOptions = {}): Promise<NetworkCheckResult> {
     const proxyUrl = proxyUrlFrom(proxy);
     const traceSettings = options.traceSettings ?? DEFAULT_APP_SETTINGS.networkTrace;
-    const exit = await this.resolveExit(proxyUrl, traceSettings);
+    const exit = await this.resolveExit(proxyUrl, traceSettings, probeDeadline(traceSettings.timeoutSeconds));
     const lookup = await this.readLaunchGeo(options.geoipDbPath, exit.ip);
 
     return {
@@ -130,14 +138,15 @@ export class ProxyService {
   private async resolveExit(
     proxyUrl: string,
     traceSettings: NetworkTraceSettings,
+    deadline: AbortSignal,
   ): Promise<{ ip: string; provider: NetworkTraceProvider; values: ParsedNetworkTrace; startedAt: number }> {
     const provider = resolveNetworkTraceProvider(traceSettings);
+    const startedAt = Date.now();
     let lastFormatError: Error | undefined;
     for (let attempt = 0; attempt <= TRACE_FORMAT_RETRIES; attempt += 1) {
       // A fresh request each time: JSONP providers bind the callback name to the request.
       const traceRequest = buildTraceRequest(provider);
-      const startedAt = Date.now();
-      const traceResponse = await this.readTrace(proxyUrl, traceRequest, traceSettings.timeoutSeconds);
+      const traceResponse = await this.readTrace(proxyUrl, traceRequest, deadline);
       try {
         const values = parseNetworkTraceResponse(provider, traceResponse, traceRequest.callbackName);
         if (!values.ip) throw traceFormatError("响应中没有 ip 字段");
@@ -159,128 +168,60 @@ export class ProxyService {
   private async readTrace(
     proxyUrl: string,
     request: ProxyTraceRequest,
-    timeoutSeconds: number,
+    signal: AbortSignal,
   ): Promise<ProxyTraceResponse> {
     try {
+      signal.throwIfAborted();
       if (this.options.checkTrace) {
-        return normalizeTraceResponse(await this.options.checkTrace(proxyUrl, request.url, request), request.url);
+        const response = await this.options.checkTrace(proxyUrl, request.url, request, signal);
+        signal.throwIfAborted();
+        return normalizeTraceResponse(response, request.url);
       }
-      return /^socks5:\/\//i.test(proxyUrl)
-        ? await this.checkSocks(proxyUrl, request, timeoutSeconds)
-        : await this.checkHttp(proxyUrl, request, timeoutSeconds);
-    } catch (error) {
-      throw normalizeProxyCheckError(error);
-    }
-  }
-
-  private async checkHttp(
-    proxyUrl: string,
-    request: ProxyTraceRequest,
-    timeoutSeconds: number,
-  ): Promise<ProxyTraceResponse> {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutSeconds * 1000);
-    const agent = new ProxyAgent(proxyUrl);
-    try {
-      const result = await undiciFetch(request.url, {
-        dispatcher: agent,
-        method: request.method,
-        signal: controller.signal,
-      });
-      if (!result.ok) throw new Error(`出口检测失败：HTTP ${result.status}`);
-      return {
-        url: result.url || request.url,
-        status: result.status,
-        text: await result.text(),
-        headers: headersToRecord(result.headers),
-      };
-    } finally {
-      clearTimeout(timeout);
-      await agent.close();
-    }
-  }
-
-  private async checkSocks(
-    proxyUrl: string,
-    request: ProxyTraceRequest,
-    timeoutSeconds: number,
-  ): Promise<ProxyTraceResponse> {
-    // `socks5h`, not `socks5`: Chromium hands the hostname to a SOCKS5 proxy and lets the far end resolve
-    // it, so the check must do the same or it measures a different path — and with the Xray engine on the
-    // loopback, a locally resolved name (a fake-IP resolver, a split-horizon DNS) would be sent to the
-    // node as an address the node cannot reach.
-    const agent = new SocksProxyAgent(proxyUrl.replace(/^socks5:\/\//i, "socks5h://"));
-    const requestWithProtocol = new URL(request.url).protocol === "http:" ? httpRequest : httpsRequest;
-    try {
-      return await new Promise<ProxyTraceResponse>((resolve, reject) => {
-        let settled = false;
-        const finish = (error?: Error, value?: ProxyTraceResponse) => {
-          if (settled) return;
-          settled = true;
-          if (error) {
-            reject(error);
-            return;
-          }
-          resolve(value ?? { url: request.url, text: "", headers: {} });
-        };
-        const outgoing = requestWithProtocol(
-          request.url,
-          {
-            agent,
-            method: request.method,
-            timeout: timeoutSeconds * 1000,
-          },
-          (result) => {
-            let raw = "";
-            result.setEncoding("utf8");
-            result.on("data", (chunk) => {
-              raw += chunk;
-            });
-            result.on("end", () => {
-              if (result.statusCode && (result.statusCode < 200 || result.statusCode >= 300)) {
-                finish(new Error(`出口检测失败：HTTP ${result.statusCode}`));
-                return;
-              }
-              finish(undefined, {
-                url: request.url,
-                status: result.statusCode,
-                text: raw,
-                headers: nodeHeadersToRecord(result.headers),
-              });
-            });
-            result.on("error", finish);
-          },
-        );
-        outgoing.on("timeout", () => {
-          outgoing.destroy(new Error("出口检测超时"));
+      const socks = /^socks5:\/\//i.test(proxyUrl);
+      // Keep DNS on the proxy. Bind the deadline to the socket as well as fetch so
+      // cancellation interrupts SOCKS negotiation even before a tunnel exists.
+      const agent = socks
+        ? new Socks5ProxyAgent(proxyUrl, {
+          connect: buildConnector({ signal, timeout: 0 }),
+          requestTls: { signal, timeout: 0 },
+          connectTimeout: 0,
+        })
+        : new ProxyAgent(proxyUrl);
+      try {
+        const result = await undiciFetch(request.url, {
+          dispatcher: agent,
+          method: request.method,
+          redirect: socks ? "manual" : "follow",
+          signal,
         });
-        outgoing.on("error", finish);
-        outgoing.end();
-      });
-    } finally {
-      destroySocksAgent(agent);
+        if (!result.ok) throw new Error(`出口检测失败：HTTP ${result.status}`);
+        return {
+          url: result.url || request.url,
+          status: result.status,
+          text: await result.text(),
+          headers: headersToRecord(result.headers),
+        };
+      } finally {
+        void agent.destroy().catch(() => undefined);
+      }
+    } catch (error) {
+      const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+      throw normalizeProxyCheckError(signal.aborted ? signal.reason : cause);
     }
   }
 
   private async lookupGeo(
     ip: string,
-    timeoutSeconds: number,
+    signal: AbortSignal,
     enabled: boolean,
   ): Promise<NetworkGeoResult | undefined> {
-    if (!enabled) return undefined;
+    if (!enabled || signal.aborted) return undefined;
     try {
-      return this.options.geoLookup
-        ? await this.options.geoLookup(ip, timeoutSeconds)
-        : await fetchIpSbGeo(ip, timeoutSeconds);
+      return await (this.options.geoLookup ?? fetchIpSbGeo)(ip, signal);
     } catch {
       return undefined;
     }
   }
-}
-
-function destroySocksAgent(agent: SocksProxyAgent): void {
-  const maybeDestroyable = agent as { destroy?: () => void };
-  maybeDestroyable.destroy?.();
 }
 
 /** A proxy patch as the panel sends it, resolved against the default profile so partial input still yields a complete URL. */
@@ -325,10 +266,10 @@ function errorStatus(error: unknown): number {
 
 function proxyCheckErrorMessage(message: string): string {
   const lower = message.toLowerCase();
-  if (lower.includes("socks5 authentication failed") || lower.includes("authentication failed") || lower.includes("http 407") || lower.includes("proxy authentication required")) {
+  if (lower.includes("authentication failed") || lower.includes("no acceptable authentication method") || lower.includes("http 407") || lower.includes("proxy authentication required")) {
     return "代理拒绝了账号密码（认证失败）。请检查用户名和密码。";
   }
-  if (lower.includes("socket closed") || lower.includes("socket hang up") || lower.includes("econnreset") || lower.includes("epipe")) {
+  if (lower.includes("socket closed") || lower.includes("other side closed") || lower.includes("socket hang up") || lower.includes("econnreset") || lower.includes("epipe")) {
     return "代理连接已关闭，出口检测失败。代理可能已失效、拒绝了该目标或正在限流，请稍后重试。";
   }
   if (lower.includes("timeout") || lower.includes("timed out") || message.includes("超时")) {
@@ -543,15 +484,6 @@ function headersToRecord(headers: { forEach: (callback: (value: string, key: str
   return values;
 }
 
-function nodeHeadersToRecord(headers: Record<string, string | string[] | number | undefined>): Record<string, string> {
-  const values: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers)) {
-    if (value === undefined) continue;
-    values[key.toLowerCase()] = Array.isArray(value) ? value.join(", ") : String(value);
-  }
-  return values;
-}
-
 function normalizeHeaderRecord(headers: Record<string, string>): Record<string, string> {
   const values: Record<string, string> = {};
   for (const [key, value] of Object.entries(headers)) {
@@ -678,30 +610,24 @@ function mergeGeo(
   return compactGeo({ ...(base ?? {}), ...(enrichment ?? {}) });
 }
 
-async function fetchIpSbGeo(ip: string, timeoutSeconds: number): Promise<NetworkGeoResult | undefined> {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutSeconds * 1000);
-  try {
-    const result = await undiciFetch(`https://api.ip.sb/geoip/${encodeURIComponent(ip)}`, {
-      headers: {
-        "accept": "application/json",
-        "user-agent": "CBPanel Network Trace",
-      },
-      signal: controller.signal,
-    });
-    if (!result.ok) return undefined;
-    const payload = await result.json() as unknown;
-    if (!payload || typeof payload !== "object") return undefined;
-    const record = payload as Record<string, unknown>;
-    return compactGeo({
-      countryCode: stringField(record.country_code),
-      countryName: stringField(record.country),
-      cityName: stringField(record.city),
-      timezone: stringField(record.timezone),
-    });
-  } finally {
-    clearTimeout(timeout);
-  }
+async function fetchIpSbGeo(ip: string, signal: AbortSignal): Promise<NetworkGeoResult | undefined> {
+  const result = await undiciFetch(`https://api.ip.sb/geoip/${encodeURIComponent(ip)}`, {
+    headers: {
+      "accept": "application/json",
+      "user-agent": "CBPanel Network Trace",
+    },
+    signal,
+  });
+  if (!result.ok) return undefined;
+  const payload = await result.json() as unknown;
+  if (!payload || typeof payload !== "object") return undefined;
+  const record = payload as Record<string, unknown>;
+  return compactGeo({
+    countryCode: stringField(record.country_code),
+    countryName: stringField(record.country),
+    cityName: stringField(record.city),
+    timezone: stringField(record.timezone),
+  });
 }
 
 function stringField(value: unknown): string | undefined {

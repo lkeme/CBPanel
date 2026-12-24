@@ -56,6 +56,7 @@ import { GithubMirrorProbeService } from "./services/githubMirrorProbeService";
 import { GeoipDatabaseService } from "./services/geoipDatabaseService";
 import { assertPackagedHumanizeBrowser, assertPackagedHumanizeSource, installPackagedInspectorShim } from "./services/packagedRuntime";
 import { ProxyService } from "./services/proxyService";
+import { ProxyCheckPool } from "./services/proxyCheckPool";
 import { ProxySubscriptionService } from "./services/proxySubscriptionService";
 import { ProviderHttpClient } from "./services/providerHttpClient";
 import {
@@ -232,6 +233,7 @@ const sessionService = new SessionService({
   } satisfies SessionXrayBridge,
 });
 const proxyService = new ProxyService();
+const proxyCheckPool = new ProxyCheckPool();
 const proxySubscriptionService = new ProxySubscriptionService({ repository });
 const environmentDataService = new EnvironmentDataService({
   browserDataDir: BROWSER_DATA_DIR,
@@ -448,11 +450,12 @@ async function proxyGoesThroughEngine(proxy: ProxySettings): Promise<boolean> {
 async function withProxyThroughEngine<T>(
   proxy: ProxySettings,
   run: (effectiveProxy: Partial<ProxySettings>) => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
   if (!await proxyGoesThroughEngine(proxy)) return run(proxy);
   const preProxy = await resolveXrayPreProxy(proxy);
   return xrayService.withTemporaryProxy(
-    { proxy, preProxy },
+    { proxy, preProxy, signal },
     (localProxyUrl) => run({ enabled: true, raw: localProxyUrl, bypass: proxy.bypass }),
   );
 }
@@ -623,7 +626,6 @@ function networkCheckFailure(error: unknown): NetworkCheckResult {
 }
 
 const PROXY_BATCH_LIMIT = 500;
-const PROXY_BATCH_CHECK_CONCURRENCY = 3;
 
 function proxySubscriptionInputFrom(body: unknown): Partial<ProxySubscriptionEntity> {
   const record = typeof body === "object" && body ? (body as Record<string, unknown>) : {};
@@ -645,53 +647,23 @@ function readProxyIdList(value: unknown): string[] {
   return ids;
 }
 
-async function checkProxyById(id: string, traceSettings: AppSettings["networkTrace"]): Promise<ProxyBatchCheckResult> {
+async function checkProxyById(id: string, traceSettings: AppSettings["networkTrace"], signal: AbortSignal): Promise<ProxyBatchCheckResult> {
   const checkedAt = new Date().toISOString();
-  let proxy: ProxyEntity;
   try {
-    proxy = await findProxyWithSecrets(id);
+    const proxy = await findProxyWithSecrets(id);
+    const result = await withProxyThroughEngine(proxySettingsFrom(proxy), (effectiveProxy) => proxyService.check(effectiveProxy, {
+      traceSettings,
+      source: "proxy-check",
+      signal,
+    }), signal).catch((error): NetworkCheckResult => ({ checkedAt, ok: false, source: "proxy-check", error: (error as Error).message }));
+    // An interrupted probe says nothing about this node. Preserve its previous result.
+    signal.throwIfAborted();
+    await repository.saveProxyCheckResult(id, result);
+    return { id, result };
   } catch (error) {
+    signal.throwIfAborted();
     return { id, result: { checkedAt, ok: false, source: "proxy-check", error: (error as Error).message } };
   }
-  const result = await withProxyThroughEngine(proxySettingsFrom(proxy), (effectiveProxy) => proxyService.check(effectiveProxy, {
-    traceSettings,
-    source: "proxy-check",
-  })).catch((error): NetworkCheckResult => ({ checkedAt, ok: false, source: "proxy-check", error: (error as Error).message }));
-  await repository.saveProxyCheckResult(id, result);
-  return { id, result };
-}
-
-/**
- * Runs one proxy at a time and hands each result to `onResult` the moment it lands, so a client that
- * reads a stream sees rows update while the batch is still running instead of after the slowest node.
- * Rejections are contained per item: one dead proxy must not end the batch for the rest.
- */
-async function forEachProxyResult<Result>(
-  ids: string[],
-  concurrency: number,
-  work: (id: string) => Promise<Result>,
-  onResult: (result: Result) => void,
-): Promise<void> {
-  await mapWithConcurrency(ids, concurrency, async (id) => {
-    const result = await work(id);
-    onResult(result);
-    return result;
-  });
-}
-
-async function mapWithConcurrency<T, R>(items: T[], concurrency: number, work: (item: T) => Promise<R>): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, items.length)) }, async () => {
-    for (;;) {
-      const index = cursor;
-      cursor += 1;
-      if (index >= items.length) return;
-      results[index] = await work(items[index]);
-    }
-  });
-  await Promise.all(workers);
-  return results;
 }
 
 /**
@@ -701,42 +673,6 @@ async function mapWithConcurrency<T, R>(items: T[], concurrency: number, work: (
 function wantsNdjson(request: express.Request): boolean {
   const accept = request.header("accept") ?? "";
   return accept.split(",").some((entry) => entry.split(";")[0]!.trim().toLowerCase() === "application/x-ndjson");
-}
-
-/**
- * Streams one JSON object per line as each proxy answers, then `{"done":true}`. A failed item still
- * carries a result envelope — the batch's contract is "one row per id" — so the client never has to
- * distinguish a transport failure from a proxy that answered badly.
- */
-function streamProxyBatch<Result>(
-  response: express.Response,
-  ids: string[],
-  concurrency: number,
-  work: (id: string) => Promise<Result>,
-): void {
-  response.status(200);
-  response.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
-  response.setHeader("Cache-Control", "no-store");
-  // No length is known up front, so the transfer must be chunked; this also keeps proxies from
-  // buffering the whole body before handing it to the client.
-  response.setHeader("X-Accel-Buffering", "no");
-  response.flushHeaders();
-  let clientGone = false;
-  response.on("close", () => {
-    if (!response.writableEnded) clientGone = true;
-  });
-  void forEachProxyResult(ids, concurrency, work, (result) => {
-    if (clientGone || response.writableEnded) return;
-    response.write(`${JSON.stringify(result)}\n`);
-  }).then(
-    () => {
-      if (!clientGone && !response.writableEnded) response.end(`${JSON.stringify({ done: true })}\n`);
-    },
-    (error: unknown) => {
-      if (clientGone || response.writableEnded) return;
-      response.end(`${JSON.stringify({ done: true, error: (error as Error).message })}\n`);
-    },
-  );
 }
 
 function requireDesktopToken(request: express.Request, response: express.Response, next: express.NextFunction): void {
@@ -1527,17 +1463,37 @@ async function createApp(): Promise<express.Express> {
   // whole array arrives together, after the slowest node — which is what made a batch look like it
   // returned "all results at the end" no matter how the work was scheduled.
   app.post("/api/proxies/batch/check", async (request, response) => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    response.once("close", () => {
+      if (!response.writableEnded) controller.abort();
+    });
     try {
       const ids = readProxyIdList(request.body?.ids);
       const settings = await repository.getSettings();
-      if (wantsNdjson(request)) {
-        streamProxyBatch(response, ids, PROXY_BATCH_CHECK_CONCURRENCY, (id) => checkProxyById(id, settings.networkTrace));
-        return;
+      if (signal.aborted) return;
+      const stream = wantsNdjson(request);
+      if (stream) {
+        response.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+        response.setHeader("Cache-Control", "no-store");
+        response.setHeader("X-Accel-Buffering", "no");
+        response.flushHeaders();
       }
-      const results = await mapWithConcurrency(ids, PROXY_BATCH_CHECK_CONCURRENCY, (id) => checkProxyById(id, settings.networkTrace));
-      response.json({ results });
+      // Start counts are opt-in: existing stream consumers expect only result rows and done.
+      let started = 0;
+      const results = await proxyCheckPool.run(ids, signal, async (id) => {
+        if (stream && request.body.progress === true) response.write(`${JSON.stringify({ started: ++started })}\n`);
+        const row = await checkProxyById(id, settings.networkTrace, signal);
+        if (stream && !signal.aborted) response.write(`${JSON.stringify(row)}\n`);
+        return row;
+      });
+      if (signal.aborted) return;
+      if (stream) response.end(`${JSON.stringify({ done: true })}\n`);
+      else response.json({ results });
     } catch (error) {
-      sendError(response, error);
+      if (signal.aborted) return;
+      if (response.headersSent) response.end(`${JSON.stringify({ done: true, error: (error as Error).message })}\n`);
+      else sendError(response, error);
     }
   });
 

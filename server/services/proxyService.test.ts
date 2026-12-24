@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:net";
 import test from "node:test";
 import { DEFAULT_APP_SETTINGS } from "../../src/shared/settings";
 import {
@@ -9,6 +10,91 @@ import {
   parseTencentIp2CityJsonp,
   ProxyService,
 } from "./proxyService";
+
+test("the SOCKS probe deadline covers a stalled TLS handshake", async () => {
+  let receivedTls = false;
+  const server = createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.once("data", () => {
+      socket.write(Buffer.from([5, 0]));
+      socket.once("data", () => {
+        socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 80]));
+        socket.once("data", () => { receivedTls = true; });
+      });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const started = Date.now();
+    await assert.rejects(new ProxyService().check({
+      enabled: true, raw: `socks5://127.0.0.1:${address.port}`,
+    }, {
+      traceSettings: { ...DEFAULT_APP_SETTINGS.networkTrace, providerId: "cloudflare-www", timeoutSeconds: 1 },
+    }), /超时/);
+    const elapsed = Date.now() - started;
+    assert.ok(receivedTls);
+    assert.ok(elapsed >= 900 && elapsed < 1800, `expected one timeout, observed ${elapsed}ms`);
+  } finally {
+    server.close();
+  }
+});
+
+test("SOCKS checks authenticate and leave hostname resolution to the proxy", async () => {
+  let credentials: Buffer | undefined;
+  let destination: Buffer | undefined;
+  const server = createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.once("data", () => {
+      socket.write(Buffer.from([5, 2]));
+      socket.once("data", (auth) => {
+        credentials = Buffer.from(auth);
+        socket.write(Buffer.from([1, 0]));
+        socket.once("data", (request) => {
+          destination = Buffer.from(request);
+          socket.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 80]));
+          socket.once("data", () => socket.end("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nip=203.0.113.42\n"));
+        });
+      });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const result = await new ProxyService().check({
+      enabled: true, raw: `socks5://user:p%40ss@127.0.0.1:${address.port}`,
+    }, {
+      traceSettings: { ...DEFAULT_APP_SETTINGS.networkTrace, providerId: "custom", customProviderUrl: "http://probe.invalid/trace" },
+    });
+    assert.equal(result.ip, "203.0.113.42");
+    assert.deepEqual(credentials, Buffer.from("\x01\x04user\x04p@ss"));
+    assert.deepEqual(destination, Buffer.from("\x05\x01\x00\x03\x0dprobe.invalid\x00\x50"));
+  } finally {
+    server.close();
+  }
+});
+
+test("format retries and optional geo lookup share the original network deadline", async () => {
+  const signals: AbortSignal[] = [];
+  const service = new ProxyService({
+    checkTrace: async (_proxy, _url, _request, signal) => {
+      signals.push(signal);
+      return signals.length === 1 ? "invalid" : { headers: { "cdn-user-ip": "203.0.113.42" } };
+    },
+    geoLookup: async (_ip, signal) => {
+      signals.push(signal);
+      return undefined;
+    },
+  });
+  const result = await service.check({ enabled: true, raw: "http://proxy.test:8080" }, {
+    traceSettings: { ...DEFAULT_APP_SETTINGS.networkTrace, providerId: "netease-nosdn" },
+  });
+  assert.equal(result.ip, "203.0.113.42");
+  assert.equal(signals.length, 3);
+  assert.ok(signals.every((signal) => signal instanceof AbortSignal && signal === signals[0]));
+});
 
 test("ProxyService returns a unified network check result from Cloudflare trace", async () => {
   let checkedProxyUrl = "";
@@ -305,4 +391,6 @@ test("normalizeProxyCheckError hides low-level socket failures", () => {
   assert.equal((error as { status?: number }).status, 502);
   assert.equal((error as { code?: string }).code, "PROXY_CHECK_FAILED");
   assert.match(error.message, /代理连接已关闭/);
+  assert.match(normalizeProxyCheckError(new Error("other side closed")).message, /代理连接已关闭/);
+  assert.match(normalizeProxyCheckError(new Error("No acceptable authentication method")).message, /代理拒绝了账号密码/);
 });

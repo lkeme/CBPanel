@@ -272,6 +272,26 @@ test("a crashed engine is restarted on the same port while the session runs", as
   }
 });
 
+test("cancelling a temporary check during startup reaps its process without reporting an engine failure", async () => {
+  const harness = await createHarness();
+  const controller = new AbortController();
+  try {
+    harness.engine.plans.push({ failBind: true });
+    const check = harness.service.withTemporaryProxy({ proxy: xrayProxy(), signal: controller.signal }, async () => {
+      assert.fail("a cancelled check should not start the probe");
+    });
+    await waitFor(() => harness.engine.spawnCount > 0);
+    controller.abort();
+    await assert.rejects(check, { name: "AbortError" });
+    assert.equal(harness.engine.spawnCount, 1);
+    const status = await harness.service.readStatus();
+    assert.deepEqual(status.instances, []);
+    assert.equal(status.lastError, undefined);
+  } finally {
+    await harness.dispose();
+  }
+});
+
 test("withTemporaryProxy always stops the check instance", async () => {
   const harness = await createHarness();
   try {

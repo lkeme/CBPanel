@@ -1,4 +1,4 @@
-import type { Dispatch, SetStateAction } from "react";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 
 import type { TranslationKey } from "../i18n";
 import type { ConfirmDialogState } from "../components/ui/ConfirmDialog";
@@ -12,8 +12,93 @@ import type {
 } from "../shared/entities";
 import type { PanelState } from "../shared/profile";
 
-/** One JSON-Lines row of a batch route: a per-proxy result, then a `{done:true}` terminator. */
-type ProxyBatchLine = { id?: string; result?: { ok?: boolean }; done?: boolean; error?: string };
+type ProxyBatchLine =
+  | { started: number }
+  | { id: string; result: { ok: boolean } }
+  | { done: true; error?: string };
+
+export type ProxyBatchProgress = {
+  total: number;
+  started: number;
+  ok: number;
+  failed: number;
+  startedAt: number;
+  cancel: () => void;
+};
+
+/**
+ * Drives one streamed batch check and returns the final summary. Extracted from the hook so its
+ * cancellation, partial-stream and interrupt contracts can be tested without React state.
+ */
+export async function runProxyBatchCheck(options: {
+  ids: string[];
+  signal: AbortSignal;
+  onProgress: (progress: ProxyBatchProgress) => void;
+  refresh: (signal?: AbortSignal) => Promise<unknown>;
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string;
+  cancel?: () => void;
+  now?: () => number;
+}): Promise<{ outcome: "completed"; ok: number; failed: number } | { outcome: "cancelled"; completed: number; total: number } | { outcome: "error"; error: unknown }> {
+  const { ids, signal, onProgress, refresh, t } = options;
+  const now = options.now ?? Date.now;
+  const progress: ProxyBatchProgress = {
+    total: ids.length,
+    started: 0,
+    ok: 0,
+    failed: 0,
+    startedAt: now(),
+    cancel: options.cancel ?? (() => undefined),
+  };
+  onProgress({ ...progress });
+  // Coalesced, not one refresh per line: a hundred results would otherwise fire a hundred full state
+  // reads, and each read is far more expensive than the row it would repaint. One refresh in flight at
+  // a time, with at most one more queued, keeps rows landing continuously without the storm.
+  let refreshing = false;
+  let refreshQueued = false;
+  const refreshSoon = async () => {
+    if (refreshing) {
+      refreshQueued = true;
+      return;
+    }
+    refreshing = true;
+    try {
+      do {
+        refreshQueued = false;
+        await refresh(signal);
+      } while (refreshQueued && !signal.aborted);
+    } catch {
+      // A failed reconciliation refresh must not hide the batch result; the final refresh reports it.
+    } finally {
+      refreshing = false;
+    }
+  };
+  try {
+    let done = false;
+    await apiNdjson<ProxyBatchLine>("/api/proxies/batch/check", { ids, progress: true }, (line) => {
+      if ("done" in line) {
+        if (line.error) throw new Error(line.error);
+        done = true;
+        return;
+      }
+      if ("started" in line) {
+        progress.started = line.started;
+      } else {
+        if (line.result.ok) progress.ok++;
+        else progress.failed++;
+        void refreshSoon();
+      }
+      onProgress({ ...progress });
+    }, signal);
+    const { ok, failed } = progress;
+    if (!done || ok + failed !== progress.total) throw new Error(t("proxy.batch.interrupted"));
+    return { outcome: "completed", ok, failed };
+  } catch (error) {
+    if (signal.aborted) {
+      return { outcome: "cancelled", completed: progress.ok + progress.failed, total: progress.total };
+    }
+    return { outcome: "error", error };
+  }
+}
 
 type ProxyEditorState =
   | { mode: "create" }
@@ -46,7 +131,7 @@ export function useProxyActions({
   t,
   toast,
 }: {
-  loadState: () => Promise<unknown>;
+  loadState: (signal?: AbortSignal) => Promise<unknown>;
   setBusy: Dispatch<SetStateAction<string>>;
   setConfirmDialog: Dispatch<SetStateAction<ConfirmDialogState>>;
   setProxyEditor: Dispatch<SetStateAction<ProxyEditorState>>;
@@ -56,6 +141,10 @@ export function useProxyActions({
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   toast: (kind: "success" | "error" | "info", text: string) => void;
 }) {
+  const batchController = useRef<AbortController | null>(null);
+  const [proxyBatch, setProxyBatch] = useState<ProxyBatchProgress | null>(null);
+  useEffect(() => () => batchController.current?.abort(), []);
+
   async function updateProxy(proxy: ProxyEntity, patch: Partial<ProxyEntity>) {
     setBusy(`proxy-update:${proxy.id}`);
     try {
@@ -240,49 +329,45 @@ export function useProxyActions({
   }
 
   async function batchCheckProxies(ids: string[]) {
-    if (ids.length === 0) return;
-    setBusy("proxy-batch");
-    let ok = 0;
-    let failed = 0;
-    // Coalesced, not one refresh per line: a hundred results would otherwise fire a hundred full state
-    // reads, and each read is far more expensive than the row it would repaint. One refresh in flight at
-    // a time, with at most one more queued, keeps rows landing continuously without the storm.
-    let refreshing = false;
-    let refreshQueued = false;
-    const refreshSoon = async () => {
-      if (refreshing) {
-        refreshQueued = true;
-        return;
-      }
-      refreshing = true;
-      try {
-        do {
-          refreshQueued = false;
-          await loadState();
-        } while (refreshQueued);
-      } catch {
-        // A failed reconciliation refresh must not hide the batch result; the final refresh reports it.
-      } finally {
-        refreshing = false;
-      }
+    if (ids.length === 0 || batchController.current) return;
+    const controller = new AbortController();
+    batchController.current = controller;
+    const progress: ProxyBatchProgress = {
+      total: ids.length,
+      started: 0,
+      ok: 0,
+      failed: 0,
+      startedAt: Date.now(),
+      cancel: () => controller.abort(),
     };
+    setProxyBatch({ ...progress });
+    setBusy("proxy-batch");
     try {
-      // One streaming request, not a series of slices: every result is written the moment that proxy
-      // answers, so the rows fill in progressively instead of after the slowest node of a slice. The
-      // server still bounds its own concurrency.
-      await apiNdjson<ProxyBatchLine>("/api/proxies/batch/check", { ids }, (line) => {
-        if (!line.id) return;
-        if (line.result?.ok) ok += 1;
-        else failed += 1;
-        void refreshSoon();
+      const result = await runProxyBatchCheck({
+        ids,
+        signal: controller.signal,
+        cancel: () => controller.abort(),
+        onProgress: (next) => {
+          Object.assign(progress, next);
+          setProxyBatch({ ...next });
+        },
+        refresh: (signal) => loadState(signal),
+        t,
       });
-      toast(failed === 0 ? "success" : "info", t("toast.proxyBatchChecked", { ok, failed }));
-    } catch (error) {
-      await loadState();
-      toast("error", errorMessage(error));
+      if (result.outcome === "completed") {
+        toast(result.failed === 0 ? "success" : "info", t("toast.proxyBatchChecked", { ok: result.ok, failed: result.failed }));
+      } else if (result.outcome === "cancelled") {
+        toast("info", t("proxy.batch.cancelled", { completed: result.completed, total: result.total }));
+      } else {
+        toast("error", errorMessage(result.error));
+      }
     } finally {
-      await loadState();
-      setBusy("");
+      // An older streamed snapshot must not land after the final refresh.
+      controller.abort();
+      batchController.current = null;
+      setProxyBatch(null);
+      setBusy((current) => current === "proxy-batch" ? "" : current);
+      await loadState().catch((error) => toast("error", errorMessage(error)));
     }
   }
 
@@ -471,6 +556,7 @@ export function useProxyActions({
 
   return {
     batchCheckProxies,
+    proxyBatch,
     checkManagedProxy,
     deleteProxyNow,
     duplicateProxy,

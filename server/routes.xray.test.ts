@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:net";
 import test, { after, before } from "node:test";
 import type { ProxyEntity, XrayEngineStatus } from "../src/shared/entities";
 import { startPanelHarness, type PanelHarness } from "./testing/httpHarness";
@@ -157,6 +158,46 @@ test("batch check streams one JSON line per proxy when the client asks for ndjso
     assert.deepEqual(lines.at(-1), { done: true });
   } finally {
     for (const id of ids) await panel.request("DELETE", `/api/proxies/${id}`);
+  }
+});
+
+test("disconnecting a progress stream closes an unanswered SOCKS handshake without saving a failure", { timeout: 5000 }, async () => {
+  let connected!: () => void;
+  let closed!: () => void;
+  const handshake = new Promise<void>((resolve) => { connected = resolve; });
+  const disconnected = new Promise<void>((resolve) => { closed = resolve; });
+  const server = createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.once("data", connected);
+    socket.once("close", closed);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const controller = new AbortController();
+  let id: string | undefined;
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const created = await panel.request("POST", "/api/proxies", {
+      name: "Cancelled check", scheme: "socks5", host: "127.0.0.1", port: String(address.port),
+    });
+    id = (created.body as ProxyEntity).id;
+    const response = await fetch(new URL("/api/proxies/batch/check", panel.baseUrl), {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/x-ndjson" },
+      body: JSON.stringify({ ids: [id], progress: true }),
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+    });
+    const line = await response.body!.getReader().read();
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(line.value)), { started: 1 });
+    await handshake;
+    controller.abort();
+    await disconnected;
+    const proxy = await panel.request("GET", `/api/proxies/${id}`);
+    assert.equal((proxy.body as ProxyEntity).lastCheck, undefined);
+  } finally {
+    controller.abort();
+    server.close();
+    if (id) await panel.request("DELETE", `/api/proxies/${id}`);
   }
 });
 

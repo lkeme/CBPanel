@@ -1391,6 +1391,7 @@ function App() {
   });
   const {
     batchCheckProxies,
+    proxyBatch,
     checkManagedProxy,
     deleteProxyNow,
     duplicateProxy,
@@ -1891,6 +1892,7 @@ function App() {
                       view={workbenchView}
                       openBrowserCoreSettings={() => openSettings("browserCore")}
                       batchCheckProxies={batchCheckProxies}
+                      proxyBatch={proxyBatch}
                       requestBatchProxyDelete={requestBatchProxyDelete}
                       checkManagedProxy={checkManagedProxy}
                       clearTrashEnvironments={clearTrashEnvironments}
