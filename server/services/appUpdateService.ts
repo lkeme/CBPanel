@@ -9,6 +9,7 @@ import {
   compareAppVersions,
   mirroredAppUpdateManifestUrl,
   parseAppUpdateManifest,
+  resolveAppUpdateCheck,
   selectAppUpdateArtifact,
 } from "../../src/shared/appUpdate";
 import type { AppSettings, AppSettingsPatch } from "../../src/shared/settings";
@@ -59,7 +60,7 @@ export class AppUpdateService {
     const settings = await this.options.readSettings();
     return {
       currentVersion: this.options.currentVersion,
-      check: settings.appUpdate.lastUpdateCheck,
+      check: resolveAppUpdateCheck(settings.appUpdate.lastUpdateCheck, this.options.currentVersion),
     };
   }
 
@@ -72,10 +73,8 @@ export class AppUpdateService {
   }
 
   private async runCheck(): Promise<AppUpdateCheck> {
-    const settings = await this.options.readSettings();
-    const previous = settings.appUpdate.lastUpdateCheck;
+    const { currentVersion, check: previous } = await this.read();
     const attemptedAt = this.now().toISOString();
-    const currentVersion = this.options.currentVersion;
 
     let check: AppUpdateCheck;
     try {
@@ -94,12 +93,12 @@ export class AppUpdateService {
       };
     } catch (error) {
       const failure = classifyFailure(error);
-      // A failed attempt keeps the last verdict: one flaky network moment must not erase the
-      // "update available" the user was already told about.
+      // Keep the last known release, with availability already recomputed for this build.
       check = {
-        ...(previous ? { ...previous } : { currentVersion, updateAvailable: false }),
+        ...previous,
         attemptedAt,
         currentVersion,
+        updateAvailable: previous?.updateAvailable ?? false,
         error: failure.message,
         errorCode: failure.code,
       };

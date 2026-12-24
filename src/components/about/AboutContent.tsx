@@ -164,7 +164,7 @@ export function AboutContent({
             <span>{t(appUpdate.checking ? "about.update.checking" : "about.update.check")}</span>
           </button>
           {appUpdate.check?.updateAvailable && appUpdate.check.latestVersion && appUpdate.check.download && (
-            <button className="about-action" onClick={appUpdate.onDownload} type="button">
+            <button className="about-action" disabled={appUpdate.checking} onClick={appUpdate.onDownload} type="button">
               <Download size={16} aria-hidden="true" />
               <span>{t("about.update.download")}</span>
             </button>

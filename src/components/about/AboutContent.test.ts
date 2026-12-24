@@ -201,6 +201,28 @@ test("an available update adds the download action and names the version", () =>
   assert.ok(html.includes("1.0.11"));
 });
 
+test("a refresh blocks downloading the cached installer until the latest release is known", () => {
+  const html = renderPanel({
+    appUpdate: {
+      checking: true,
+      check: {
+        attemptedAt: "2026-11-19T12:00:00.000Z",
+        currentVersion: "1.0.10",
+        latestVersion: "1.0.11",
+        updateAvailable: true,
+        download: {
+          kind: "windows-portable",
+          fileName: "CBPanel-win-portable.zip",
+          url: "https://github.com/lkeme/CBPanel/releases/download/v1.0.11/CBPanel-win-portable.zip",
+        },
+      },
+    },
+  });
+  assert.ok(html.includes(t("about.update.checking")));
+  assert.equal(enabledButtonLabels(html).includes(t("about.update.download")), false);
+  assert.ok(enabledButtonLabels(html).includes(t("about.update.releasePage")));
+});
+
 test("an update with no artifact for this platform keeps the release page and drops the download", () => {
   const html = renderPanel({
     appUpdate: {

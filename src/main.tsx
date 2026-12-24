@@ -81,7 +81,6 @@ import {
   normalizeSettings,
 } from "./shared/settings";
 import { formatAppTitle, resolveAppVersions } from "./shared/appVersion";
-import { shouldRunStartupAppUpdateCheck } from "./shared/appUpdate";
 import { openAboutLink, openAppUpdateAsset, openDataDirectory, openSidecarEndpoint } from "./lib/aboutExternalNavigation";
 import { api, errorMessage, initializeDesktopBridge, type RuntimeError } from "./lib/apiClient";
 import { applyBrowserCoreChange, refreshBrowserCoreState } from "./lib/browserCoreChange";
@@ -315,7 +314,8 @@ function App() {
     shouldWait: (nextState) => nextState === "edit" || nextState === "settings" || nextState === "columns",
     ensureReady: ensureDrawerReady,
   });
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const aboutOpen = drawerMode === "settings" && settingsTab === "about";
   const [query, setQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [proxyFilter, setProxyFilter] = useState<ProxyFilter>("all");
@@ -406,7 +406,6 @@ function App() {
   const privateConfigurationRefreshSeqRef = useRef(0);
   const startupBrowserCoreCheckDone = useRef(false);
   const startupXrayCheckDone = useRef(false);
-  const startupAppUpdateCheckDone = useRef(false);
   const workbenchNavigationSourceRef = useRef<"initial" | "hash" | "state">("initial");
   const previousWorkbenchViewRef = useRef(workbenchView);
 
@@ -515,13 +514,6 @@ function App() {
     void checkXrayUpdate({ silent: true });
   }, [settings, state, xrayStatus]);
 
-  useEffect(() => {
-    if (startupAppUpdateCheckDone.current || !state) return;
-    if (!shouldRunStartupAppUpdateCheck(normalizeSettings(settings).appUpdate.lastUpdateCheck)) return;
-    startupAppUpdateCheckDone.current = true;
-    void checkAppUpdate({ silent: true });
-  }, [settings, state]);
-
   // The editor and the settings drawer both show the engine's state; re-read it when they open so an
   // install done elsewhere (another window, the desktop shell) is reflected without a reload.
   useEffect(() => {
@@ -540,17 +532,8 @@ function App() {
   // The About tab has no refresh control, so opening it reads the diagnostics again: a page that
   // reports the data directory and OS build must not answer from the app-start snapshot.
   useEffect(() => {
-    if (drawerMode !== "settings" || settingsInitialTab !== "about") return;
-    void loadDiagnostics();
-  }, [drawerMode, settingsInitialTab]);
-
-  // Opening the tab is the second chance to notice a release; the TTL keeps it from being a second
-  // request on a machine that already checked this morning.
-  useEffect(() => {
-    if (drawerMode !== "settings" || settingsInitialTab !== "about") return;
-    if (!shouldRunStartupAppUpdateCheck(normalizeSettings(settings).appUpdate.lastUpdateCheck)) return;
-    void checkAppUpdate({ silent: true });
-  }, [drawerMode, settingsInitialTab]);
+    if (aboutOpen) void loadDiagnostics();
+  }, [aboutOpen]);
 
   useEffect(() => {
     if (runtime?.shell !== "desktop") return;
@@ -1333,9 +1316,12 @@ function App() {
     t,
     toast,
   });
-  const { checkAppUpdate } = useAppUpdateActions({
+  const { appUpdateCheck, checking: checkingAppUpdate, checkAppUpdate } = useAppUpdateActions({
+    autoCheckEnabled: Boolean(state) && isOnline,
+    aboutOpen,
+    currentVersion: runtimeVersions.app,
+    lastCheck: normalizedSettings.appUpdate.lastUpdateCheck,
     setState,
-    setBusy,
     t,
     toast,
   });
@@ -1608,7 +1594,7 @@ function App() {
   }
 
   function openSettings(tab: SettingsTab = "general") {
-    setSettingsInitialTab(tab);
+    setSettingsTab(tab);
     setDrawerMode("settings");
   }
 
@@ -1730,9 +1716,7 @@ function App() {
           createProfile={createProfile}
           moduleStats={moduleStats}
           openAbout={() => openSettings("about")}
-          openSettings={() => openSettings(
-            normalizedSettings.appUpdate.lastUpdateCheck?.updateAvailable ? "about" : "general",
-          )}
+          openSettings={() => openSettings(appUpdateCheck?.updateAvailable ? "about" : "general")}
           renderMark={(className) => <AboutMark className={className} />}
           setWorkbenchView={(view) => {
             setWorkbenchView(view);
@@ -1745,8 +1729,8 @@ function App() {
           toggleSidebarMode={toggleSidebarMode}
           totalProfiles={totalProfiles}
           trashCount={state?.trash?.length ?? 0}
-          updateAvailable={Boolean(normalizedSettings.appUpdate.lastUpdateCheck?.updateAvailable)}
-          updateVersion={normalizedSettings.appUpdate.lastUpdateCheck?.latestVersion}
+          updateAvailable={Boolean(appUpdateCheck?.updateAvailable)}
+          updateVersion={appUpdateCheck?.latestVersion}
           versions={runtimeIsCustomDesktop ? undefined : runtimeVersions}
           workbenchView={workbenchView}
         />
@@ -2028,7 +2012,8 @@ function App() {
           exportAppBackup={exportAppBackup}
           importBrowserCoreZip={(filePath, options) => setBrowserCoreImport({ filePath, ...options })}
           installBinary={installBinary}
-          initialTab={settingsInitialTab}
+          activeTab={settingsTab}
+          onTabChange={setSettingsTab}
           openRuntimeCheck={() => {
             setDrawerMode(null);
             setWorkbenchView("runtimeCheck");
@@ -2053,14 +2038,14 @@ function App() {
           xrayStatus={xrayStatus}
           about={{
             appUpdate: {
-              check: normalizedSettings.appUpdate.lastUpdateCheck,
-              checking: busy === "app-update-check",
+              check: appUpdateCheck,
+              checking: checkingAppUpdate,
               currentVersion: runtimeVersions.app ?? "-",
               onCheck: () => void checkAppUpdate(),
               onDownload: () => {
-                const download = normalizedSettings.appUpdate.lastUpdateCheck?.download;
-                const version = normalizedSettings.appUpdate.lastUpdateCheck?.latestVersion;
-                if (download && version) void openAppUpdateAsset(version, download.fileName);
+                if (appUpdateCheck?.updateAvailable && appUpdateCheck.download && appUpdateCheck.latestVersion) {
+                  void openAppUpdateAsset(appUpdateCheck.latestVersion, appUpdateCheck.download.fileName);
+                }
               },
               onOpenReleasePage: () => void openAboutLink("releases"),
               portable: Boolean(state?.storage?.portable ?? runtime?.portable),

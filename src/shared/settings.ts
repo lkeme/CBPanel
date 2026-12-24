@@ -54,7 +54,7 @@ export interface AppSettings {
 
 /** CBPanel's own version checks. Separate from `binary`, which is the CloakBrowser core. */
 export interface AppUpdateSettings {
-  /** Always on; the 24h TTL in `shouldRunStartupAppUpdateCheck` bounds the request rate. */
+  /** Cached release details. Resolve availability against the running build before display. */
   lastUpdateCheck?: AppUpdateCheck;
 }
 

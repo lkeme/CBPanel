@@ -112,7 +112,47 @@ test("an equal or older manifest reports no update", async () => {
   assert.equal((await harness.service.check()).updateAvailable, false);
 });
 
-test("a failed attempt keeps the previous verdict and records the error", async () => {
+test("checking again replaces a pending release and its installer with the newer release", async () => {
+  const harness = createHarness({
+    responses: [jsonResponse(manifestBody("1.0.11")), jsonResponse(manifestBody("1.0.12"))],
+  });
+  assert.equal((await harness.service.check()).updateAvailable, true);
+  const next = await harness.service.check();
+
+  assert.equal(harness.requests.length, 2);
+  assert.equal(next.latestVersion, "1.0.12");
+  assert.equal(next.download?.fileName, "CBPanel_1.0.12_x64-setup.exe");
+  assert.equal(harness.settings().appUpdate.lastUpdateCheck?.latestVersion, "1.0.12");
+});
+
+test("a manual upgrade clears the cached update on read and a failed check cannot restore it", async () => {
+  const harness = createHarness({
+    settings: mergeSettings(DEFAULT_APP_SETTINGS, {
+      appUpdate: {
+        lastUpdateCheck: {
+          attemptedAt: NOW,
+          checkedAt: NOW,
+          currentVersion: "1.0.9",
+          latestVersion: "1.0.10",
+          updateAvailable: true,
+        },
+      },
+    }),
+    responses: [new Error("offline")],
+  });
+
+  const { check } = await harness.service.read();
+  assert.deepEqual(harness.requests, []);
+  assert.equal(check?.currentVersion, "1.0.10");
+  assert.equal(check?.updateAvailable, false);
+
+  const failed = await harness.service.check();
+  assert.equal(failed.error, "offline");
+  assert.equal(failed.updateAvailable, false);
+  assert.equal(harness.settings().appUpdate.lastUpdateCheck?.updateAvailable, false);
+});
+
+test("a failed attempt keeps a still newer release and records the error", async () => {
   const harness = createHarness({
     responses: [jsonResponse(manifestBody("1.0.11")), jsonResponse("gone", 404)],
   });

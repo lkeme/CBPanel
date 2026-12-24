@@ -2,25 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  APP_UPDATE_STARTUP_CHECK_TTL_MS,
   type AppUpdateCheck,
   appUpdateAssetUrl,
   compareAppVersions,
   parseAppUpdateManifest,
+  resolveAppUpdateCheck,
   selectAppUpdateArtifact,
-  shouldRunStartupAppUpdateCheck,
 } from "./appUpdate";
-
-const BASE_TIME = Date.parse("2026-11-19T12:00:00.000Z");
-
-function check(attemptedAt: string, checkedAt?: string): AppUpdateCheck {
-  return {
-    attemptedAt,
-    checkedAt,
-    currentVersion: "1.0.10",
-    updateAvailable: false,
-  };
-}
 
 test("compareAppVersions orders numeric segments and treats a prerelease as older", () => {
   assert.equal(compareAppVersions("1.0.10", "1.0.9"), 1);
@@ -30,25 +18,22 @@ test("compareAppVersions orders numeric segments and treats a prerelease as olde
   assert.equal(compareAppVersions("1.0.11", "1.0.11-rc.1"), 1);
 });
 
-test("shouldRunStartupAppUpdateCheck measures the TTL from the last attempt", () => {
-  assert.equal(shouldRunStartupAppUpdateCheck(undefined, BASE_TIME), true);
-  assert.equal(
-    shouldRunStartupAppUpdateCheck(check(new Date(BASE_TIME - APP_UPDATE_STARTUP_CHECK_TTL_MS + 1).toISOString()), BASE_TIME),
-    false,
-  );
-  assert.equal(
-    shouldRunStartupAppUpdateCheck(check(new Date(BASE_TIME - APP_UPDATE_STARTUP_CHECK_TTL_MS).toISOString()), BASE_TIME),
-    true,
-  );
-  assert.equal(shouldRunStartupAppUpdateCheck({ ...check(""), attemptedAt: "invalid-date" }, BASE_TIME), true);
-  // A failed attempt still counts: the TTL must not let an offline machine retry on every launch.
-  assert.equal(
-    shouldRunStartupAppUpdateCheck(
-      { ...check(new Date(BASE_TIME - 1000).toISOString()), error: "offline", errorCode: "APP_UPDATE_FETCH_FAILED" },
-      BASE_TIME,
-    ),
-    false,
-  );
+test("a cached update is compared with the running version even before the next network check", () => {
+  const cached: AppUpdateCheck = {
+    attemptedAt: "2026-11-19T12:00:00.000Z",
+    currentVersion: "0.1",
+    latestVersion: "0.2",
+    updateAvailable: true,
+  };
+  assert.equal(resolveAppUpdateCheck(undefined, "0.1"), undefined);
+  assert.equal(resolveAppUpdateCheck(cached, undefined), undefined);
+  assert.equal(resolveAppUpdateCheck(cached, "0.1")?.updateAvailable, true);
+  assert.equal(resolveAppUpdateCheck(cached, "v0.2.0")?.updateAvailable, false);
+  assert.equal(resolveAppUpdateCheck(cached, "0.3")?.updateAvailable, false);
+  assert.equal(resolveAppUpdateCheck({ ...cached, latestVersion: "0.3" }, "0.2")?.updateAvailable, true);
+  assert.equal(resolveAppUpdateCheck({ ...cached, latestVersion: undefined }, "0.1")?.updateAvailable, false);
+  assert.equal(resolveAppUpdateCheck({ ...cached, updateAvailable: false }, "0.1")?.updateAvailable, true);
+  assert.equal(cached.currentVersion, "0.1");
 });
 
 test("parseAppUpdateManifest keeps well-formed artifacts and drops the rest", () => {

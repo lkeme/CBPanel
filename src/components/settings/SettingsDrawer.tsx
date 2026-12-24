@@ -35,7 +35,8 @@ export function SettingsDrawer({
   clearBinaryCache,
   importBrowserCoreZip,
   exportAppBackup,
-  initialTab,
+  activeTab,
+  onTabChange,
   installBinary,
   installXray,
   restoreAppBackup,
@@ -70,7 +71,8 @@ export function SettingsDrawer({
     filePath: string,
     options?: { targetTier?: BrowserCoreTierMode; targetChannel?: "official" | "private" },
   ) => void;
-  initialTab: SettingsTab;
+  activeTab: SettingsTab;
+  onTabChange: (tab: SettingsTab) => void;
   installBinary: () => Promise<void>;
   installXray?: () => Promise<unknown>;
   openRuntimeCheck: () => void;
@@ -104,7 +106,7 @@ export function SettingsDrawer({
 
   return (
     <Drawer title={t("nav.settings")} close={close} t={t}>
-      <Tabs defaultValue={initialTab} className="settings-tabs">
+      <Tabs value={activeTab} onValueChange={(tab) => onTabChange(tab as SettingsTab)} className="settings-tabs">
         <TabsList className="settings-tab-list" aria-label={t("settings.sections")}>
           <TabsTrigger value="general">
             <SlidersHorizontal size={15} aria-hidden="true" />

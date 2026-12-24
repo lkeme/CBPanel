@@ -40,7 +40,7 @@ export interface AppUpdateDownload {
 export interface AppUpdateCheck {
   /** When the last check produced a verdict. Absent when every attempt has failed. */
   checkedAt?: string;
-  /** When the last attempt ran, successful or not. The startup TTL is measured from here. */
+  /** When the last attempt ran, successful or not. */
   attemptedAt: string;
   currentVersion: string;
   latestVersion?: string;
@@ -51,7 +51,6 @@ export interface AppUpdateCheck {
   errorCode?: string;
 }
 
-export const APP_UPDATE_STARTUP_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
 export const APP_UPDATE_REPOSITORY = "lkeme/CBPanel";
 export const APP_UPDATE_MANIFEST_URL =
   `https://github.com/${APP_UPDATE_REPOSITORY}/releases/latest/download/app-update-manifest.json`;
@@ -75,15 +74,17 @@ const FILE_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
 const MAX_VERSION_LENGTH = 64;
 const MAX_FILE_NAME_LENGTH = 128;
 
-export function shouldRunStartupAppUpdateCheck(
+/** Only the release information survives an upgrade. Its availability depends on the running build. */
+export function resolveAppUpdateCheck(
   check: AppUpdateCheck | undefined,
-  now = Date.now(),
-): boolean {
-  const attemptedAt = check?.attemptedAt ?? check?.checkedAt;
-  if (!attemptedAt) return true;
-  const attempted = Date.parse(attemptedAt);
-  if (!Number.isFinite(attempted)) return true;
-  return now - attempted >= APP_UPDATE_STARTUP_CHECK_TTL_MS;
+  currentVersion: string | undefined,
+): AppUpdateCheck | undefined {
+  if (!check || !currentVersion) return undefined;
+  return {
+    ...check,
+    currentVersion,
+    updateAvailable: Boolean(check.latestVersion && compareAppVersions(check.latestVersion, currentVersion) > 0),
+  };
 }
 
 /**

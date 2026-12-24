@@ -1,24 +1,38 @@
-import type { Dispatch, SetStateAction } from "react";
+import { type Dispatch, type SetStateAction, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import type { TranslationKey } from "../i18n";
 import { api, errorMessage } from "../lib/apiClient";
-import type { AppUpdateCheck } from "../shared/appUpdate";
+import { type AppUpdateCheck, resolveAppUpdateCheck } from "../shared/appUpdate";
 import type { PanelState } from "../shared/profile";
 import { mergeSettings } from "../shared/settings";
 
+const APP_UPDATE_INTERVAL_MS = 60 * 60 * 1000;
+
 export function useAppUpdateActions({
+  autoCheckEnabled,
+  aboutOpen,
+  currentVersion,
+  lastCheck,
   setState,
-  setBusy,
   t,
   toast,
 }: {
+  autoCheckEnabled: boolean;
+  aboutOpen: boolean;
+  currentVersion: string | undefined;
+  lastCheck: AppUpdateCheck | undefined;
   setState: Dispatch<SetStateAction<PanelState | null>>;
-  setBusy: Dispatch<SetStateAction<string>>;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
   toast: (kind: "success" | "error" | "info", text: string) => void;
 }) {
-  async function checkAppUpdate(options: { silent?: boolean } = {}): Promise<AppUpdateCheck | null> {
-    if (!options.silent) setBusy("app-update-check");
+  const appUpdateCheck = resolveAppUpdateCheck(lastCheck, currentVersion);
+  const [checking, setChecking] = useState(false);
+  const inFlight = useRef(false);
+
+  async function checkAppUpdate(options: { silent?: boolean } = {}): Promise<void> {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setChecking(true);
     try {
       const check = await api<AppUpdateCheck>("/api/app-update/check", { method: "POST" });
       setState((current) => current
@@ -27,19 +41,35 @@ export function useAppUpdateActions({
       if (check.error) {
         if (!options.silent) toast("error", t("about.update.error", { message: check.error }));
       } else if (check.updateAvailable && check.latestVersion) {
-        // The one message a silent check may speak: a new version is actionable, a failure is not.
-        toast("info", t("about.update.available", { version: check.latestVersion }));
+        if (!options.silent || check.latestVersion !== lastCheck?.latestVersion) {
+          toast("info", t("about.update.available", { version: check.latestVersion }));
+        }
       } else if (!options.silent) {
         toast("success", t("about.update.upToDate"));
       }
-      return check;
     } catch (error) {
       if (!options.silent) toast("error", errorMessage(error));
-      return null;
     } finally {
-      if (!options.silent) setBusy("");
+      inFlight.current = false;
+      setChecking(false);
     }
   }
 
-  return { checkAppUpdate };
+  const refresh = useEffectEvent(() => {
+    void checkAppUpdate({ silent: true });
+  });
+
+  // Check on startup and reconnect, and keep checking even if an update is already available.
+  useEffect(() => {
+    if (!autoCheckEnabled) return;
+    refresh();
+    const timer = window.setInterval(refresh, APP_UPDATE_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [autoCheckEnabled]);
+
+  useEffect(() => {
+    if (autoCheckEnabled && aboutOpen) refresh();
+  }, [autoCheckEnabled, aboutOpen]);
+
+  return { appUpdateCheck, checking, checkAppUpdate };
 }
