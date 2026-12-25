@@ -4281,6 +4281,7 @@ dl.browser-core-download-details .mono-cell {
 }
 
 .proxy-row-actions {
+  width: 100%;
   justify-content: center;
 }
 
@@ -9666,13 +9667,30 @@ body.is-column-dragging .column-config-row:not(.dragging) {
   border: 0;
 }
 
+.proxy-table-actions-label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+}
+
 .proxy-sort-column:hover,
 .proxy-table-row.head [aria-sort] {
   color: var(--primary);
 }
 
 .proxy-table-row.head .cell.align-center {
-  padding-inline: 4px;
+  padding-inline: 8px;
+}
+
+/* The header row is 38px tall; without pinning its cells to that height the row's min-height
+   wins while the 46px cells bleed 8px past it, so the sticky actions cell covers the group
+   heading below and stops matching the other columns. */
+.proxy-table-row.head .cell {
+  min-height: 38px;
+  padding-block: 4px;
 }
 
 .proxy-sort-column:focus-visible,
@@ -9838,6 +9856,7 @@ body.is-column-dragging .column-config-row:not(.dragging) {
   position: sticky;
   top: 0;
   z-index: 3;
+  height: 38px;
   min-height: 38px;
   color: var(--foreground-muted);
   background: var(--table-header);
@@ -9948,7 +9967,10 @@ body.is-column-dragging .column-config-row:not(.dragging) {
 
 .proxy-table-row.head > .proxy-table-actions {
   z-index: 4;
-  background: var(--table-header);
+  /* The sticky header row already paints the header background; keeping this cell transparent
+     lets the row's inset bottom border run across the full width instead of stopping at the
+     actions column. */
+  background: transparent;
 }
 
 /* 引用计数：一行内的小徽章，不再是带边框的大方块按钮。 */

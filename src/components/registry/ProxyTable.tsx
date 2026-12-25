@@ -81,7 +81,9 @@ export function ProxyTableHeader({
       {column("protocol", t("proxy.table.protocol"))}
       {column("latency", t("proxy.sort.checkLatency"))}
       {column("references", t("proxy.table.references"))}
-      <div className="cell proxy-table-actions align-center" role="columnheader">{t("proxy.table.actions")}</div>
+      <div className="cell proxy-table-actions align-center" role="columnheader">
+        <span className="proxy-table-actions-label">{t("proxy.table.actions")}</span>
+      </div>
     </div>
   );
 }
@@ -190,7 +192,7 @@ export function ProxyTableRow({
           <strong>{stat.count}</strong>
         </button>
       </div>
-      <div className="cell proxy-table-actions" role="cell">
+      <div className="cell proxy-table-actions align-center" role="cell">
         {proxy && (
           <div className="module-row-actions proxy-row-actions">
             <button
