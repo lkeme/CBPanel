@@ -325,6 +325,47 @@ test("signature reuse verifies every runtime file and rebuilds missing or corrup
   await fs.rm(root, { recursive: true, force: true });
 });
 
+test("store metadata removed by Chromium on load does not invalidate registration", async () => {
+  const root = await makeTempDir();
+  const source = await writeExtension(root, "store-metadata-source", {
+    manifest_version: 3,
+    name: "Store Metadata",
+    version: "1.0.0",
+    key: MANIFEST_KEY,
+    background: { service_worker: "sw.js" },
+  }, {
+    "sw.js": "globalThis.storeMetadata = true;\n",
+    "_metadata/verified_contents.json": "[]\n",
+    "_metadata/computed_hashes.json": "{}\n",
+  });
+  const service = runtimeService(root);
+  const environmentId = "environment-store-metadata";
+  const entity = extensionEntity("extension-store-metadata", source, "copy");
+  const first = await service.materialize({ environmentId, extension: entity, lifecycleRevision: "binding-store-metadata" });
+  assert.equal(await exists(path.join(first.path, "_metadata")), false);
+  await fs.mkdir(path.join(root, "browser-data", environmentId, "Default"), { recursive: true });
+  await fs.writeFile(
+    path.join(root, "browser-data", environmentId, "Default", "Secure Preferences"),
+    JSON.stringify({ extensions: { settings: { [first.registration!.browserExtensionId]: {} } } }),
+    "utf8",
+  );
+  const updated = await service.materialize({
+    environmentId,
+    extension: { ...entity, lastInstalledAt: "2026-09-01T00:00:00.000Z" },
+    lifecycleRevision: "binding-store-metadata",
+  });
+  assert.equal(updated.registration?.migrationRequired, true);
+  assert.equal(await exists(path.join(updated.path, "_metadata")), false);
+  await service.markRegistrationReady(updated.path, updated.registration!.signature);
+  const ready = await service.materialize({
+    environmentId,
+    extension: { ...entity, lastInstalledAt: "2026-09-01T00:00:00.000Z" },
+    lifecycleRevision: "binding-store-metadata",
+  });
+  assert.equal(ready.registration?.migrationRequired, false);
+  await fs.rm(root, { recursive: true, force: true });
+});
+
 test("adapts MV3 modules and both supported MV2 background forms", async (context) => {
   const root = await makeTempDir();
   const service = runtimeService(root);

@@ -3026,7 +3026,8 @@ code {
 }
 
 .row-primary.loading svg,
-.spin-icon {
+.spin-icon,
+.spin {
   animation: cbpanel-spin 900ms linear infinite;
 }
 
@@ -4280,7 +4281,7 @@ dl.browser-core-download-details .mono-cell {
 }
 
 .proxy-row-actions {
-  justify-content: flex-end;
+  justify-content: center;
 }
 
 .proxy-row-menu {
@@ -4309,12 +4310,6 @@ dl.browser-core-download-details .mono-cell {
 
 .proxy-check-state .pill.error {
   justify-content: flex-start;
-}
-
-@media (max-width: 1280px) {
-  .proxy-row-actions {
-    justify-content: flex-start;
-  }
 }
 
 .module-subsection {

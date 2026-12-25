@@ -435,6 +435,13 @@ export class ExtensionRuntimeService {
       if (expectedSourceRevision !== undefined && await fingerprintDirectory(tempDir) !== expectedSourceRevision) {
         throw sourceChangedDuringMaterialization();
       }
+      // Chromium owns `_metadata/` (CRX verified-contents and computed hashes). Once the lifecycle
+      // wrapper and manifest key are injected the package hashes no longer match the signed store
+      // archive, so Chromium deletes these files on first load of the unpacked copy. Leaving them in
+      // the materialized tree makes the runtime directory fingerprint change under the browser,
+      // which then reads as a stale registration on the next launch. They carry no runtime value for
+      // an unpacked extension, so drop them before the integrity fingerprint is computed.
+      await fs.rm(path.join(tempDir, "_metadata"), { recursive: true, force: true });
       await injectLifecycleAdapter(tempDir, manifest, config, background, signature);
       const integritySha256 = await fingerprintDirectory(tempDir, MATERIALIZATION_METADATA_PATH);
       await writeMaterializationMetadata(

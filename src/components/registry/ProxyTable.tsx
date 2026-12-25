@@ -81,7 +81,7 @@ export function ProxyTableHeader({
       {column("protocol", t("proxy.table.protocol"))}
       {column("latency", t("proxy.sort.checkLatency"))}
       {column("references", t("proxy.table.references"))}
-      <div className="cell proxy-table-actions" role="columnheader">{t("proxy.table.actions")}</div>
+      <div className="cell proxy-table-actions align-center" role="columnheader">{t("proxy.table.actions")}</div>
     </div>
   );
 }
