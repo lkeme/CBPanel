@@ -420,10 +420,7 @@ export interface ExtensionPreflightReport {
   optionalHostPermissions: string[];
   permissionRisks: ExtensionPermissionRisk[];
   discrepancies: Array<{ field: "name" | "version"; catalog?: string; package: string }>;
-  permissionApproval?: {
-    token: string;
-    added: string[];
-  };
+  permissionApproval?: ExtensionPermissionApproval;
   catalog?: {
     providerId: ExtensionCatalogProviderId;
     observedAt: string;
@@ -452,6 +449,17 @@ export interface ExtensionAcquisitionConflictCandidate {
   matchBy: "store-identity" | "developer-identity" | "metadata-store-id";
   eligible: boolean;
   blockingReason?: "developer-identity-mismatch" | "ambiguous-metadata" | "installed-identity-missing";
+  /** The row has no store authority yet, so even an equal version is worth moving to store management. */
+  adoptsStoreIdentity?: boolean;
+  /** The local files only claim the developer key, so the row may be replaced but never reused. */
+  unprovenCopy?: boolean;
+  /** Permissions an upgrade of this row would add, with the token that approves exactly that set. */
+  permissionApproval?: ExtensionPermissionApproval;
+}
+
+export interface ExtensionPermissionApproval {
+  token: string;
+  added: string[];
 }
 
 export interface ExtensionAcquisitionSessionError {

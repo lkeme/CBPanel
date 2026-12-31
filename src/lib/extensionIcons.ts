@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { api } from "./apiClient";
+import { api, type ApiError } from "./apiClient";
 import type { ExtensionIconAsset } from "../shared/entities";
 
 type CachedIcon = { key: string; dataUrl: string | null };
@@ -33,12 +33,17 @@ export function loadExtensionIcon(id: string, updatedAt: string): Promise<string
 
   const request = api<ExtensionIconAsset>(`/api/extensions/${id}/icon`)
     .then((asset) => (asset?.mime && asset?.data ? `data:${asset.mime};base64,${asset.data}` : null))
-    .catch(() => null)
     .then((dataUrl) => {
       iconCache.set(id, { key, dataUrl });
-      iconRequests.delete(key);
       return dataUrl;
-    });
+    }, (error: unknown) => {
+      // Only the server's own verdict on this package is final. A lost connection or a busy server
+      // says nothing about the icon, so the next mount asks again.
+      const { status } = error as ApiError;
+      if (status === 400 || status === 404) iconCache.set(id, { key, dataUrl: null });
+      return null;
+    })
+    .finally(() => iconRequests.delete(key));
   iconRequests.set(key, request);
   return request;
 }

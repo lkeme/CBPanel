@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
+import type { Locale } from "../i18n";
 import {
   chromeWebStoreListingUrl,
   isCanonicalChromeExtensionId,
@@ -63,5 +64,36 @@ export async function openExtensionListing(input: ExtensionListingInput): Promis
   // With `noopener`/`noreferrer`, some browsers deliberately return `null`
   // even when the new tab opened.  Do not misreport that privacy-preserving
   // behavior as a popup failure.
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+/**
+ * The address of a link inside an extension's overview, or nothing when it may not be opened.
+ *
+ * The text is third-party, so only plain https survives: no other scheme, and no `user@host` form, which
+ * exists in such a link only to make the destination look like another site.
+ */
+export function overviewLinkUrl(href: string): string | undefined {
+  try {
+    const url = new URL(href);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Open a link from an extension's overview in the user's browser.
+ *
+ * Unlike every other destination this one cannot be rebuilt from a known id, so the desktop command
+ * validates the address again and has the user confirm it in a native dialog that shows it in full.
+ */
+export async function openOverviewLink(href: string, locale: Locale): Promise<void> {
+  const url = overviewLinkUrl(href);
+  if (!url) throw new Error("Overview links must be plain https addresses.");
+  if (isTauri()) {
+    await invoke("cbpanel_open_external_link", { locale, url });
+    return;
+  }
   window.open(url, "_blank", "noopener,noreferrer");
 }

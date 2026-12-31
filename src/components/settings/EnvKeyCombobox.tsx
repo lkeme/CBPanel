@@ -7,6 +7,7 @@ import {
   ChoiceList,
   ChoiceOption,
   closeOnFocusLeave,
+  focusChoiceTrigger,
   isComposingInput,
   nextChoiceIndex,
 } from "../ui/choice-list";
@@ -137,6 +138,7 @@ export function EnvKeyCombobox({
         aria-label={t("browserCore.envKeyOptions")}
         className="env-key-combobox-trigger"
         disabled={disabled}
+        onMouseDown={focusChoiceTrigger}
         onClick={() => {
           setActiveIndex(filteredOptions.findIndex((option) => option === normalizedValue));
           setOpen((current) => !current);

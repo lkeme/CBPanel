@@ -325,13 +325,23 @@ test("bounded analyzer requires one exact unambiguous Manifest and preserves cal
   await expectArchiveCode(
     analyzeAndStageBoundedZip({
       zipBytes: extensionZip({
-        "manifest.json": manifestBytes(),
-        "nested/manifest.json": manifestBytes(),
+        "first/manifest.json": manifestBytes(),
+        "second/manifest.json": manifestBytes(),
       }),
       outputDir: path.join(directory, "ambiguous"),
     }),
     "EXTENSION_ARCHIVE_MANIFEST_AMBIGUOUS",
   );
+  const rooted = await analyzeAndStageBoundedZip({
+    zipBytes: extensionZip({
+      ".vite/manifest.json": strToU8("{}"),
+      "a/b/c/d/manifest.json": strToU8("{}"),
+      "manifest.json": manifestBytes(),
+    }),
+    outputDir: path.join(directory, "rooted"),
+  });
+  assert.equal(rooted.manifestRelativePath, "manifest.json");
+  assert.equal(rooted.stagedFileCount, 3, "nested manifests stay ordinary package files");
   await expectArchiveCode(
     analyzeAndStageBoundedZip({
       zipBytes: extensionZip({ "Manifest.json": manifestBytes() }),
@@ -464,7 +474,15 @@ function streamingZip(entries: Array<[string, Uint8Array]>): Promise<Uint8Array>
         return;
       }
       if (chunk) chunks.push(chunk);
-      if (final) resolve(Buffer.concat(chunks.map((value) => Buffer.from(value))));
+      if (final) {
+        const archive = Buffer.concat(chunks);
+        // fflate 0.8.4 writes descriptors but omits their flag from the central directory.
+        // This fixture needs matching headers so the analyzer reaches the descriptor itself.
+        for (const offset of signatureOffsets(archive, CENTRAL_HEADER_SIGNATURE)) {
+          archive[offset + 8] |= 0x08;
+        }
+        resolve(archive);
+      }
     });
     for (const [name, bytes] of entries) {
       const file = new ZipDeflate(name, { level: 6 });

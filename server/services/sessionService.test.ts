@@ -67,6 +67,7 @@ test("browser evaluate callback serialization health rejects sourceless native-c
 
 type TestRuntimeHandle = {
   close: () => Promise<void>;
+  restartClose?: () => Promise<void>;
   pageUrl: () => string | undefined;
   ready: Promise<{ warning?: string }>;
 };
@@ -853,8 +854,11 @@ class ThrowingInitialPageUrlSessionService extends SessionService {
 
 // A browser that will not exit: close() never settles, which is the realistic wedge on Windows when a
 // renderer refuses to go. The budget is shortened so the test does not sit out the real one.
+// Closes the way a Playwright context does: once closing has started, another close() returns at once
+// although the browser is still there, so only restartClose can observe the exit.
 class WedgedCloseSessionService extends SessionService {
   closeCalls = 0;
+  restartCalls = 0;
   private readonly rejectClose: boolean;
 
   constructor(options: ConstructorParameters<typeof SessionService>[0], rejectClose = false) {
@@ -867,12 +871,19 @@ class WedgedCloseSessionService extends SessionService {
   }
 
   protected override async startRuntime(): Promise<TestRuntimeHandle> {
+    let closing = false;
     return {
       close: () => {
         this.closeCalls += 1;
+        if (closing) return Promise.resolve();
+        closing = true;
         return this.rejectClose
           ? Promise.reject(new Error("关闭失败"))
           : new Promise<void>(() => undefined);
+      },
+      restartClose: () => {
+        this.restartCalls += 1;
+        return new Promise<void>(() => undefined);
       },
       pageUrl: () => "about:blank",
       ready: Promise.resolve({}),
@@ -1310,6 +1321,29 @@ function registrationPreflightProcess(options: {
     pageUrl: () => "about:blank",
   };
   return { process, commands, finishCalls: () => finishCalls, closeCalls: () => closeCalls };
+}
+
+/** A session service whose one extension has a pending registration, with a preflight that succeeds. */
+function registrationPreflightService(
+  profile: BrowserProfile,
+  options: Partial<ConstructorParameters<typeof SessionService>[0]>,
+) {
+  const registration = extensionRegistration();
+  const service = new RegistrationPreflightSessionService({
+    browserDataDir: "data/browser-data-test",
+    readBinaryInfo: async () => ({ installed: true, binaryPath: "C:/fake/chrome.exe", version: "test" }),
+    extensionService: extensionServiceWithRegistrations(profile, [registration], []),
+    ...options,
+  }, async () => registrationPreflightProcess().process, {
+    listWorkers: async () => [{
+      url: registrationWorkerUrl(registration),
+      readRuntimeRevision: async () => registration.runtimeRevision,
+    }],
+    openManagementPage: async () => {
+      throw new Error("current workers must not be toggled");
+    },
+  });
+  return service;
 }
 
 function extensionServiceWithRegistrations(
@@ -2010,7 +2044,7 @@ test("extension recovery stops starting new target reads after its global deadli
   assert.equal(reads, 1);
 });
 
-test("registration preflight launch options are minimal and never include extension paths", () => {
+test("registration preflight launch options never include extension paths", () => {
   const userDataDir = path.resolve("data/browser-data/preflight-options-test");
   const executablePath = path.resolve("browser-cache/chromium-151/chrome.exe");
   const options = buildExtensionRegistrationPreflightLaunchOptions(
@@ -2021,15 +2055,14 @@ test("registration preflight launch options are minimal and never include extens
 
   assert.equal(options.userDataDir, userDataDir);
   assert.equal(options.executablePath, executablePath);
-  assert.deepEqual(options.args, [
-    `--user-data-dir=${userDataDir}`,
+  assert.equal(options.args[0], `--user-data-dir=${userDataDir}`);
+  assert.equal(options.args.at(-1), "about:blank");
+  assert.deepEqual(options.args.filter((arg) => /extension|headless|remote-debugging/.test(arg)), [
+    "--disable-component-extensions-with-background-pages",
+    "--disable-extensions",
     "--remote-debugging-address=127.0.0.1",
     "--remote-debugging-port=0",
-    "--disable-extensions",
     "--headless=new",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "about:blank",
   ]);
   assert.equal(options.timeout, 1234);
   assert.deepEqual(options.spawnOptions, {
@@ -2840,18 +2873,141 @@ test("pending registrations are cleared in a closed preflight before formal laun
   );
   assert.equal(service.preflightOptions?.userDataDir, path.resolve("data/browser-data-test", profile.id));
   assert.equal(service.preflightOptions?.executablePath, "E:/fake/chromium-151/chrome.exe");
-  assert.deepEqual(service.preflightOptions?.args, [
-    `--user-data-dir=${path.resolve("data/browser-data-test", profile.id)}`,
-    "--remote-debugging-address=127.0.0.1",
-    "--remote-debugging-port=0",
-    "--disable-extensions",
-    "--headless=new",
-    "--no-first-run",
-    "--no-default-browser-check",
-    "about:blank",
-  ]);
+  const preflightArgs = service.preflightOptions?.args ?? [];
+  assert.equal(preflightArgs[0], `--user-data-dir=${path.resolve("data/browser-data-test", profile.id)}`);
+  assert.ok(preflightArgs.includes("--no-sandbox"), "the wrapper's defaults must reach the maintenance browser");
+  assert.ok(preflightArgs.includes("--license-route=direct"), "so must the profile's own flags");
+  assert.equal(preflightArgs.some((arg) => arg.startsWith("--proxy-server")), false);
   assert.equal(Object.hasOwn(service.preflightOptions ?? {}, "extensionPaths"), false);
   assert.deepEqual(marked, registrations);
+});
+
+test("the registration preflight uses the proxy and identity of the launch it prepares", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-preflight-proxy-"));
+  try {
+    const base = defaultProfile({ id: "registration-preflight-proxy-test" });
+    const profile = defaultProfile({
+      id: base.id,
+      proxy: { ...base.proxy, enabled: true, scheme: "socks5", host: "192.0.2.10", port: "1080", username: "user", password: "p@ss=" },
+    });
+    const dataDir = path.join(root, profile.id);
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.writeFile(path.join(dataDir, ".cloakbrowser-seed"), "42069\n", "utf8");
+    const registration = extensionRegistration();
+    const harness = registrationPreflightProcess({ order: [] });
+    const service = new RegistrationPreflightSessionService({
+      browserDataDir: root,
+      readBinaryInfo: async () => ({ installed: true, binaryPath: "E:/fake/chrome.exe", version: "151.0.7922.108" }),
+      extensionService: extensionServiceWithRegistrations(profile, [registration], []),
+    }, async () => harness.process, {
+      listWorkers: async () => [{
+        url: registrationWorkerUrl(registration),
+        readRuntimeRevision: async () => registration.runtimeRevision,
+      }],
+      openManagementPage: async () => {
+        throw new Error("current workers must not be toggled");
+      },
+    });
+
+    await service.launchProfile(profile);
+
+    const args = service.preflightOptions?.args ?? [];
+    assert.ok(args.includes("--proxy-server=socks5://user:p%40ss%3D@192.0.2.10:1080"), args.join(" "));
+    assert.ok(args.includes("--license-route=proxy"));
+    assert.deepEqual(args.filter((arg) => arg.startsWith("--fingerprint=")), ["--fingerprint=42069"]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+// A share link and a chained proxy exist only as the engine's loopback port: the stored profile either
+// cannot be dialled or would leave without its front proxy.
+for (const [name, proxy] of [
+  ["share-link node", {
+    scheme: "xray",
+    shareLink: "vless://b831381d-6324-4d53-ad4f-8cda48b30811@node.example.com:443?security=tls&type=ws&path=%2Fws#Node",
+  }],
+  ["chained proxy", { scheme: "socks5", host: "target.example.com", port: "1081", preProxyId: "proxy-front" }],
+] as const) {
+  test(`the registration preflight of a ${name} leaves through the local Xray port`, async () => {
+    const base = defaultProfile();
+    const profile = defaultProfile({
+      id: "registration-preflight-xray-test",
+      proxy: { ...base.proxy, enabled: true, ...proxy },
+    });
+    const service = registrationPreflightService(profile, {
+      xray: {
+        isRequired: () => true,
+        start: async () => ({
+          port: 40001,
+          localProxyUrl: "socks5://127.0.0.1:40001",
+          upstream: "upstream",
+          stop: async () => undefined,
+        }),
+        preflight: async () => ({ installed: true, binaryPath: "/fake/xray" }),
+      },
+    });
+
+    await service.launchProfile(profile);
+
+    const args = service.preflightOptions?.args ?? [];
+    assert.deepEqual(
+      args.filter((arg) => arg.startsWith("--proxy-server")),
+      ["--proxy-server=socks5://127.0.0.1:40001"],
+    );
+    assert.ok(args.includes("--license-route=proxy"));
+  });
+}
+
+test("the registration preflight takes the timezone and locale GeoIP derives for the exit IP", async () => {
+  const base = defaultProfile();
+  const proxy = { ...base.proxy, enabled: true, scheme: "socks5", host: "192.0.2.10", port: "1080" } as const;
+  const lookups: string[] = [];
+  const geoArgs = async (
+    overrides: Partial<BrowserProfile>,
+    lookup: () => Promise<{ timezone: string; locale: string }> = async () => ({ timezone: "Asia/Tokyo", locale: "ja-JP" }),
+  ) => {
+    const profile = defaultProfile({ id: "registration-preflight-geoip-test", proxy, ...overrides });
+    const service = registrationPreflightService(profile, {
+      checkNetwork: async () => ({ checkedAt: "2026-12-01T00:00:00.000Z", ok: true, ip: "203.0.113.9", source: "environment-check" }),
+      geoipDatabase: {
+        isPresent: async () => true,
+        ensure: async () => undefined,
+        lookup: async (ip) => {
+          lookups.push(ip);
+          return await lookup();
+        },
+      },
+    });
+    const session = await service.launchProfile(profile);
+    assert.equal(session.status, "running");
+    return {
+      args: (service.preflightOptions?.args ?? []).filter((arg) => /^--(lang|fingerprint-(timezone|locale))=/.test(arg)).sort(),
+      warnings: session.events?.filter((event) => event.level === "warn").length ?? 0,
+    };
+  };
+
+  assert.deepEqual(await geoArgs({}), {
+    args: ["--fingerprint-locale=ja-JP", "--fingerprint-timezone=Asia/Tokyo", "--lang=ja-JP"],
+    warnings: 0,
+  });
+  assert.deepEqual(lookups, ["203.0.113.9"]);
+
+  const rawLocale = { runtime: { ...base.runtime, extraArgs: ["--lang=fr-FR"] } };
+  assert.deepEqual((await geoArgs(rawLocale)).args, [
+    "--fingerprint-locale=fr-FR", "--fingerprint-timezone=Asia/Tokyo", "--lang=fr-FR",
+  ]);
+
+  // The wrapper still launches when only the explicit half is known, so the preflight must not refuse.
+  const failed = await geoArgs(
+    { fingerprint: { ...base.fingerprint, timezone: "Europe/Paris" } },
+    async () => { throw new Error("no timezone for this address"); },
+  );
+  assert.deepEqual(failed, { args: ["--fingerprint-timezone=Europe/Paris"], warnings: 1 });
+
+  lookups.length = 0;
+  assert.deepEqual((await geoArgs({ runtime: { ...base.runtime, geoip: false } })).args, []);
+  assert.deepEqual(lookups, []);
 });
 
 test("ready registrations skip the isolated preflight", async () => {
@@ -3464,8 +3620,10 @@ test("Stop again after a timed-out stop starts a fresh close attempt", async () 
 
   const second = await service.stopProfile(profile.id);
 
-  assert.equal(service.closeCalls, 2, "the retry must reach the handle, not the wedged promise");
+  assert.equal(service.restartCalls, 1, "the retry must reach the browser, not the wedged promise");
+  assert.equal(service.closeCalls, 1, "a repeated context close would report an exit nobody observed");
   assert.equal(second.status, "error");
+  assert.deepEqual([...service.profileIdsHoldingRuntime()], [profile.id]);
   assert.match(second.lastError ?? "", /停止超时/);
 });
 
@@ -3501,6 +3659,38 @@ test("a relaunch after an unconfirmed close forbids replacing an existing extens
 
   assert.deepEqual(allowReplacement, [true, false]);
   assert.equal(service.listSessions().find((item) => item.profileId === profile.id)?.closeUnconfirmed, true);
+});
+
+test("a runtime check never replaces extension files while a browser may hold them", async () => {
+  const profile = defaultProfile({ id: "preflight-runtime-in-use-test" });
+  const seen: Array<{ allowRuntimeReplacement?: boolean; keepExistingRuntime?: boolean }> = [];
+  const service = new WedgedCloseSessionService({
+    browserDataDir: "data/browser-data-test",
+    readBinaryInfo: async () => ({ installed: true, binaryPath: "C:/fake/chrome.exe", version: "test" }),
+    extensionService: {
+      resolveEnvironment: async () => ({ environment: { extensionIds: ["extension-1"] }, profile: profile.runtime }),
+      ensureExtensionsInstalled: async (
+        _environmentId: string,
+        options: { allowRuntimeReplacement?: boolean; keepExistingRuntime?: boolean },
+      ) => {
+        seen.push({ ...options });
+        return { paths: ["D:/extensions/runtime"], warnings: [] };
+      },
+    } as unknown as ExtensionService,
+  });
+
+  await service.preflight(profile);
+  await service.launchProfile(profile);
+  await service.preflight(profile);
+  await service.stopProfile(profile.id);
+  await service.preflight(profile);
+
+  assert.deepEqual(seen.map((options) => [options.allowRuntimeReplacement, options.keepExistingRuntime]), [
+    [true, false],
+    [true, undefined],
+    [false, true],
+    [false, true],
+  ]);
 });
 
 test("a pending registration preflight cannot mutate a profile held by an unconfirmed older generation", async () => {

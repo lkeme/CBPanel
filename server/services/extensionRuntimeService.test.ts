@@ -366,6 +366,65 @@ test("store metadata removed by Chromium on load does not invalidate registratio
   await fs.rm(root, { recursive: true, force: true });
 });
 
+// Chromium indexes static declarativeNetRequest rulesets into the unpacked directory on every load, which
+// is before the panel confirms the registration.
+test("rulesets indexed by Chromium on load do not invalidate a pending registration", async () => {
+  const root = await makeTempDir();
+  const source = await writeExtension(root, "ruleset-source", {
+    manifest_version: 3,
+    name: "Rulesets",
+    version: "1.0.0",
+    key: MANIFEST_KEY,
+    background: { service_worker: "sw.js" },
+    declarative_net_request: { rule_resources: [{ id: "ads", enabled: true, path: "rules/ads.json" }] },
+  }, { "sw.js": "globalThis.rulesets = true;\n", "rules/ads.json": "[]\n" });
+  const service = runtimeService(root);
+  const environmentId = "environment-rulesets";
+  const entity = extensionEntity("extension-rulesets", source, "copy");
+  const updatedEntity = { ...entity, lastInstalledAt: "2026-09-01T00:00:00.000Z" };
+  const materialize = (extension: ExtensionEntity) => service.materialize({
+    environmentId,
+    extension,
+    lifecycleRevision: "binding-rulesets",
+  });
+  const simulateBrowserLoad = async (runtimePath: string) => {
+    const indexed = path.join(runtimePath, "_metadata", "generated_indexed_rulesets");
+    await fs.rm(path.join(runtimePath, "_metadata"), { recursive: true, force: true });
+    await fs.mkdir(indexed, { recursive: true });
+    await fs.writeFile(path.join(indexed, "_ruleset1"), "indexed", "utf8");
+  };
+
+  const first = await materialize(entity);
+  await simulateBrowserLoad(first.path);
+  await fs.mkdir(path.join(root, "browser-data", environmentId, "Default"), { recursive: true });
+  await fs.writeFile(
+    path.join(root, "browser-data", environmentId, "Default", "Secure Preferences"),
+    JSON.stringify({ extensions: { settings: { [first.registration!.browserExtensionId]: {} } } }),
+    "utf8",
+  );
+  const reused = await materialize(entity);
+  assert.equal(reused.registration?.migrationRequired, false);
+  assert.equal(await exists(path.join(reused.path, "_metadata")), true, "a loaded copy is reused, not recopied");
+
+  // The state older builds were stuck in: an updated copy whose load had already written the index while
+  // the previous signature stayed registered.
+  const stuck = await materialize(updatedEntity);
+  await simulateBrowserLoad(stuck.path);
+  const retried = await materialize(updatedEntity);
+  assert.equal(retried.registration?.migrationRequired, true);
+  await simulateBrowserLoad(retried.path);
+  await service.markRegistrationReady(retried.path, retried.registration!.signature);
+  assert.equal((await materialize(updatedEntity)).registration?.migrationRequired, false);
+
+  // Only the reserved top-level directory is the browser's; the same name deeper down is extension data.
+  await fs.mkdir(path.join(retried.path, "rules", "_metadata"), { recursive: true });
+  await assert.rejects(
+    service.markRegistrationReady(retried.path, retried.registration!.signature),
+    { code: "EXTENSION_RUNTIME_REGISTRATION_STALE" },
+  );
+  await fs.rm(root, { recursive: true, force: true });
+});
+
 test("adapts MV3 modules and both supported MV2 background forms", async (context) => {
   const root = await makeTempDir();
   const service = runtimeService(root);
@@ -448,6 +507,18 @@ test("adapts MV3 modules and both supported MV2 background forms", async (contex
         assert.match(page, /src="\/cbpanel_lifecycle\/bootstrap\.js"/);
       },
     },
+    ...["bg.html?x=1", "/bg.html#a", "bg.html?next=../other.html#a?b"].map((page, index) => ({
+      name: `mv2-page-url-${index}`,
+      manifest: { manifest_version: 2, name: "Page URL", version: "1.0.0", key: MANIFEST_KEY, background: { page } },
+      files: { "bg.html": "<script src=\"original.js\"></script>", "original.js": "" },
+      verify: async (runtimePath: string) => {
+        assert.match(await fs.readFile(path.join(runtimePath, "bg.html"), "utf8"), /cbpanel_lifecycle\/bootstrap\.js/);
+        const manifest = JSON.parse(await fs.readFile(path.join(runtimePath, "manifest.json"), "utf8")) as {
+          background: { page: string };
+        };
+        assert.equal(manifest.background.page, page, "the page still receives its query and fragment");
+      },
+    })),
   ];
 
   for (const [index, item] of cases.entries()) {
@@ -579,21 +650,62 @@ test("rejects commas in the final runtime path before copying", async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-test("rejects absolute manifest background paths instead of silently rebasing them", async () => {
-  const root = await makeTempDir();
-  const source = await writeExtension(root, "absolute-worker", {
-    manifest_version: 3,
-    name: "Absolute Worker",
-    version: "1.0.0",
-    key: MANIFEST_KEY,
-    background: { service_worker: "/sw.js" },
-  }, { "sw.js": "globalThis.loaded = true;\n" });
+test("a leading slash in a manifest background path names the extension root", async (context) => {
+  for (const type of ["classic", "module"] as const) {
+    await context.test(type, async () => {
+      const root = await makeTempDir();
+      const source = await writeExtension(root, "rooted-worker", {
+        manifest_version: 3,
+        name: "Rooted Worker",
+        version: "1.0.0",
+        key: MANIFEST_KEY,
+        background: { service_worker: "/js/background.js", ...(type === "module" ? { type } : {}) },
+      }, { "js/background.js": "globalThis.loaded = true;\n" });
 
-  await assert.rejects(runtimeService(root).materialize({
-    environmentId: "environment-absolute",
-    extension: extensionEntity("extension-absolute", source, "reference"),
-    lifecycleRevision: "binding-absolute",
-  }), /must be relative to the extension directory/);
+      const runtime = await runtimeService(root).materialize({
+        environmentId: "environment-rooted",
+        extension: extensionEntity("extension-rooted", source, "reference"),
+        lifecycleRevision: "binding-rooted",
+      });
+
+      assert.equal(runtime.protected, true);
+      const layout = await readMv3Layout(runtime.path);
+      assert.equal(path.posix.dirname(layout.wrapper), "js");
+      const wrapper = await fs.readFile(toRuntimePath(runtime.path, layout.wrapper), "utf8");
+      assert.match(wrapper, type === "module" ? /"\.\/background\.js"/ : /getURL\("js\/background\.js"\)/);
+      await fs.rm(root, { recursive: true, force: true });
+    });
+  }
+});
+
+test("rejects manifest background paths that leave the extension directory", async () => {
+  const root = await makeTempDir();
+  await fs.writeFile(path.join(root, "outside.js"), "globalThis.outside = true;\n", "utf8");
+  const rejected = [
+    ["//host/sw.js", /must be relative/],
+    ["\\\\host\\share\\sw.js", /must be relative/],
+    ["C:\\sw.js", /must be relative/],
+    ["/C:/sw.js", /must be relative/],
+    ["../outside.js", /escapes the extension directory/],
+    ["/../outside.js", /escapes the extension directory/],
+    ["/nested/../../outside.js", /escapes the extension directory/],
+    ["/", /escapes the extension directory/],
+  ] as const;
+  for (const [index, [workerPath, message]] of rejected.entries()) {
+    const source = await writeExtension(root, `absolute-worker-${index}`, {
+      manifest_version: 3,
+      name: "Absolute Worker",
+      version: "1.0.0",
+      key: MANIFEST_KEY,
+      background: { service_worker: workerPath },
+    }, { "sw.js": "globalThis.loaded = true;\n" });
+
+    await assert.rejects(runtimeService(root).materialize({
+      environmentId: "environment-absolute",
+      extension: extensionEntity("extension-absolute", source, "reference"),
+      lifecycleRevision: "binding-absolute",
+    }), message, workerPath);
+  }
   assert.equal(await exists(path.join(root, "extension-runtimes")), false);
   await fs.rm(root, { recursive: true, force: true });
 });
@@ -755,6 +867,35 @@ test("replacement can be forbidden without blocking first creation or valid reus
 
   const replaced = await service.materialize({ ...input, allowReplaceExisting: true });
   assert.match(await fs.readFile(path.join(replaced.path, "sw.js"), "utf8"), /replacement = 2/);
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+test("a check keeps an outdated runtime copy that a browser may be using and says so", async () => {
+  const root = await makeTempDir();
+  const source = await writeExtension(root, "in-use-source", {
+    manifest_version: 3,
+    name: "In Use",
+    version: "1.0.0",
+    key: MANIFEST_KEY,
+    background: { service_worker: "sw.js" },
+  }, { "sw.js": "globalThis.revision = 1;\n" });
+  const service = runtimeService(root);
+  const input = {
+    environmentId: "environment-in-use",
+    extension: extensionEntity("extension-in-use", source, "reference"),
+    lifecycleRevision: "binding-in-use",
+  } as const;
+  const check = { ...input, allowReplaceExisting: false, keepExistingRuntime: true };
+  const running = await service.materialize(input);
+  assert.equal((await service.materialize(check)).warning, undefined);
+  const before = await fingerprintTestTree(running.path);
+
+  await fs.writeFile(path.join(source, "sw.js"), "globalThis.revision = 2;\n", "utf8");
+  const checked = await service.materialize(check);
+
+  assert.equal(checked.path, running.path);
+  assert.match(checked.warning ?? "", /重新启动后才会生效/);
+  assert.equal(await fingerprintTestTree(running.path), before);
   await fs.rm(root, { recursive: true, force: true });
 });
 

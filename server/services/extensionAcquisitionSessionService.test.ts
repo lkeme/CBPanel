@@ -319,6 +319,21 @@ test("startup sweep treats disk sessions as non-authoritative derived work", asy
   await service.initialize();
   assert.deepEqual(await fs.readdir(root), []);
   assert.deepEqual(service.list(), []);
+
+  // A file another process still holds costs disk space, not the start.
+  await fs.mkdir(path.join(root, "locked-session"));
+  const realRm = fs.rm;
+  const realError = console.error;
+  const reported: string[] = [];
+  fs.rm = async () => { throw Object.assign(new Error("EBUSY"), { code: "EBUSY" }); };
+  console.error = (message: unknown) => { reported.push(String(message)); };
+  try {
+    await service.initialize();
+  } finally {
+    fs.rm = realRm;
+    console.error = realError;
+  }
+  assert.equal(reported.length, 1);
   repository.close();
 });
 

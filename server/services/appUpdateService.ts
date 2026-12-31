@@ -108,9 +108,24 @@ export class AppUpdateService {
     return check;
   }
 
+  /**
+   * The mirror first, then GitHub itself. Some mirrors refuse release assets or answer with an HTML
+   * page, so anything short of a valid manifest falls through, and only the last failure is reported.
+   */
   private async fetchManifest() {
-    const mirrorPrefix = await this.resolveMirrorPrefix();
-    const url = new URL(mirroredAppUpdateManifestUrl(this.manifestUrl, mirrorPrefix));
+    const mirrored = mirroredAppUpdateManifestUrl(this.manifestUrl, await this.resolveMirrorPrefix());
+    if (mirrored !== this.manifestUrl) {
+      try {
+        return await this.fetchManifestFrom(mirrored);
+      } catch {
+        // The direct request below decides the outcome.
+      }
+    }
+    return this.fetchManifestFrom(this.manifestUrl);
+  }
+
+  private async fetchManifestFrom(manifestUrl: string) {
+    const url = new URL(manifestUrl);
     if (url.protocol !== "https:" && !isLoopbackHttp(url)) {
       throw Object.assign(new Error("The app update manifest must be served over HTTPS."), {
         code: "APP_UPDATE_MANIFEST_URL_UNSUPPORTED",

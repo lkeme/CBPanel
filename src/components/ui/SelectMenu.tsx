@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { ChoiceList, ChoiceOption, clampChoiceIndex, closeOnFocusLeave, nextChoiceIndex } from "./choice-list";
+import { ChoiceList, ChoiceOption, clampChoiceIndex, closeOnFocusLeave, focusChoiceTrigger, nextChoiceIndex } from "./choice-list";
 
 export function SelectMenu<T extends string>({
   disabled = false,
@@ -43,6 +43,7 @@ export function SelectMenu<T extends string>({
         aria-expanded={open}
         className="select-menu-trigger"
         disabled={disabled}
+        onMouseDown={focusChoiceTrigger}
         onClick={() => {
           if (!open) openAt(selectedIndex);
           else setOpen(false);
@@ -82,6 +83,7 @@ export function SelectMenu<T extends string>({
           {options.map((option) => (
             <ChoiceOption
               active={options[activeIndex]?.value === option.value || (!options[activeIndex] && option.value === value)}
+              keepFocus
               key={option.value}
               onMouseEnter={() => setActiveIndex(options.findIndex((candidate) => candidate.value === option.value))}
               onClick={() => {

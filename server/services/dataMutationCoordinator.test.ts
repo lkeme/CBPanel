@@ -103,3 +103,43 @@ test("leases are non-reentrant, release is idempotent, and invalid keys fail saf
 async function tick(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
+
+test("a closed coordinator refuses new operations and reports when the running ones have ended", async () => {
+  const coordinator = new DataMutationCoordinator();
+  assert.equal(await coordinator.waitForIdle(0), true);
+  const restore = coordinator.enter("app-backup");
+  coordinator.close("shutdown");
+  for (const kind of ["app-backup", "environment-package", "extension-cache-commit"] as const) {
+    assert.throws(() => coordinator.enter(kind), { code: "ENVIRONMENT_DATA_OPERATION_IN_PROGRESS" });
+  }
+  assert.equal(await coordinator.waitForIdle(5), false);
+  const idle = coordinator.waitForIdle(5_000);
+  restore.release();
+  assert.equal(await idle, true);
+  assert.equal(coordinator.closedReason(), "shutdown");
+});
+
+test("a restore that needs recovery is still reported as such during and after a shutdown", () => {
+  const coordinator = new DataMutationCoordinator();
+  coordinator.close("shutdown");
+  coordinator.close("recovery");
+  assert.equal(coordinator.closedReason(), "recovery");
+  coordinator.close("shutdown");
+  assert.equal(coordinator.closedReason(), "recovery");
+});
+
+test("waiting for idle includes an extension operation whose lease was released while it ran", async () => {
+  const coordinator = new DataMutationCoordinator();
+  const lease = coordinator.enter("extension-cache-commit");
+  let finish: (() => void) | undefined;
+  const operation = lease.runWithExtensions(["one"], () => new Promise<void>((resolve) => {
+    finish = resolve;
+  }));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  lease.release();
+  assert.equal(await coordinator.waitForIdle(5), false);
+  const idle = coordinator.waitForIdle(5_000);
+  finish?.();
+  await operation;
+  assert.equal(await idle, true);
+});

@@ -12,6 +12,7 @@ import {
   isManagedCloakBrowserEnvKey,
   isPanelSettingCloakBrowserEnvKey,
   mergeSettings,
+  migrateStoredSettings,
   normalizeCloakBrowserEnvKey,
   normalizeNetworkTraceSettings,
   normalizeSettings,
@@ -19,6 +20,8 @@ import {
   resolveGithubMirrorPrefix,
   resolveNetworkTraceProvider,
   resolveLanguageMode,
+  SETTINGS_SCHEMA_VERSION,
+  type AppSettings,
   type GithubMirrorProviderId,
 } from "./settings";
 
@@ -582,8 +585,8 @@ test("normalizeSettings pins fixed profile columns at the edges", () => {
   assert.equal(settings.table.columns.find((column) => column.id === "actions")?.width, 112);
 });
 
-test("normalizeSettings migrates old default proxy and ip columns to the merged exit view", () => {
-  const settings = normalizeSettings({
+test("stored settings migrate old default proxy and ip columns to the merged exit view", () => {
+  const settings = migrateStoredSettings({
     table: {
       ...DEFAULT_APP_SETTINGS.table,
       columns: [
@@ -601,8 +604,8 @@ test("normalizeSettings migrates old default proxy and ip columns to the merged 
   assert.equal(settings.table.columns.find((column) => column.id === "ip")?.order, 50);
 });
 
-test("normalizeSettings migrates old table defaults to the compact workbench defaults", () => {
-  const settings = normalizeSettings({
+test("stored settings migrate old table defaults to the compact workbench defaults", () => {
+  const settings = migrateStoredSettings({
     table: {
       ...DEFAULT_APP_SETTINGS.table,
       columns: [
@@ -650,8 +653,8 @@ test("normalizeSettings keeps custom tag visibility and icon column widths", () 
   assert.equal(settings.table.columns.find((column) => column.id === "tags")?.visible, true);
 });
 
-test("normalizeSettings migrates old icon column widths independently", () => {
-  const settings = normalizeSettings({
+test("stored settings migrate old icon column widths independently", () => {
+  const settings = migrateStoredSettings({
     table: {
       ...DEFAULT_APP_SETTINGS.table,
       columns: [
@@ -804,4 +807,51 @@ test("resolveLanguageMode maps system language to supported locale", () => {
   assert.equal(resolveLanguageMode("system", "zh-Hans-CN"), "zh-CN");
   assert.equal(resolveLanguageMode("system", "en-GB"), "en-US");
   assert.equal(resolveLanguageMode("zh-CN", "en-US"), "zh-CN");
+});
+
+/** What a build before the schema version wrote: every group, no version. */
+function legacyRow(patch: Partial<AppSettings>): Partial<AppSettings> {
+  const { schemaVersion: _version, ...row } = structuredClone(DEFAULT_APP_SETTINGS);
+  return { ...row, ...patch };
+}
+
+test("old default font sizes follow the new defaults once, when an unversioned row is read", () => {
+  const row = legacyRow({
+    appearance: { ...DEFAULT_APP_SETTINGS.appearance, baseFontSize: 14, tableFontSize: 13, codeFontSize: 12, theme: "dark" },
+  });
+  const migrated = migrateStoredSettings(row);
+  const { baseFontSize, codeFontSize, tableFontSize } = DEFAULT_APP_SETTINGS.appearance;
+  assert.deepEqual(migrated.appearance, { ...DEFAULT_APP_SETTINGS.appearance, baseFontSize, codeFontSize, tableFontSize, theme: "dark" });
+  assert.equal(migrated.schemaVersion, SETTINGS_SCHEMA_VERSION);
+  assert.equal(row.appearance?.baseFontSize, 14, "the input is not modified");
+});
+
+test("sizes and widths that used to be defaults can be chosen and survive a reload", () => {
+  const wide = (settings: AppSettings, id: string) => settings.table.columns.find((column) => column.id === id);
+  const columns = DEFAULT_APP_SETTINGS.table.columns.map((column) => {
+    if (column.id === "proxy") return { ...column, visible: true };
+    const width = ({ ip: 110, mode: 78, status: 104, updatedAt: 96 } as Record<string, number>)[column.id];
+    return width ? { ...column, width } : column;
+  });
+  const chosen = mergeSettings(DEFAULT_APP_SETTINGS, {
+    appearance: { baseFontSize: 14, tableFontSize: 13, codeFontSize: 12 },
+    table: { columns },
+  });
+  for (const settings of [chosen, migrateStoredSettings(JSON.parse(JSON.stringify(chosen)) as AppSettings)]) {
+    assert.equal(settings.appearance.baseFontSize, 14);
+    assert.equal(settings.appearance.tableFontSize, 13);
+    assert.equal(settings.appearance.codeFontSize, 12);
+    assert.equal(wide(settings, "proxy")?.visible, true);
+    assert.deepEqual(["ip", "mode", "status", "updatedAt"].map((id) => wide(settings, id)?.width), [110, 78, 104, 96]);
+  }
+});
+
+test("a row with an unusable version or no groups still loads", () => {
+  for (const schemaVersion of ["1", null, Number.NaN, -1]) {
+    const row = { ...legacyRow({}), schemaVersion } as unknown as AppSettings;
+    assert.deepEqual(migrateStoredSettings(row), normalizeSettings());
+  }
+  assert.deepEqual(migrateStoredSettings({}), normalizeSettings());
+  assert.deepEqual(migrateStoredSettings(null), normalizeSettings());
+  assert.deepEqual(migrateStoredSettings({ table: { columns: [null, 1, {}] } } as unknown as AppSettings), normalizeSettings());
 });

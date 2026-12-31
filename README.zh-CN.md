@@ -8,7 +8,7 @@ CBPanel 是 [CloakBrowser](https://github.com/CloakHQ/CloakBrowser/) 的本地 W
 
 ## 兼容性说明
 
-开发和 CI 工具链要求 Node.js 26 或更高版本（npm 11 或更高版本），Tauri 桌面壳要求 Rust 1.90.0 或更高版本。目前只测试过 Windows 便携版；其他产物按当前状态提供，不保证可用。
+开发和 CI 工具链要求 Node.js 26 或更高版本（npm 11 或更高版本），Tauri 桌面壳要求 Rust 1.94.0 或更高版本。目前只测试过 Windows 便携版；其他产物按当前状态提供，不保证可用。
 
 ## 快速开始
 
@@ -25,6 +25,14 @@ npm run dev
 http://127.0.0.1:4173
 ```
 
+同一个数据目录同时只能由一个服务使用；对同一目录再次启动会给出提示并退出。
+
+服务监听 `127.0.0.1`，只响应面板自身页面和非浏览器程序的请求。`localhost` 和 IP 地址可以配合任意端口使用，例如经由 SSH 隧道访问。如需通过其他主机名（例如反向代理的域名）打开面板，请将其写入 `CBPANEL_ALLOWED_HOSTS`（逗号分隔，不含端口）。Web 模式没有登录验证，对外开放的地址需要自行保护。
+
+```bash
+CBPANEL_ALLOWED_HOSTS=panel.example.com npm run dev
+```
+
 常用检查：
 
 ```bash
@@ -32,6 +40,8 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+在 macOS 上请使用 `TMPDIR=/private/tmp npm test` 运行测试：默认临时目录位于符号链接之后，会被数据目录检查拒绝。
 
 桌面端命令：
 

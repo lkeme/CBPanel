@@ -9,9 +9,12 @@ import {
 } from "./crx3Verifier";
 import {
   fingerprintManifest,
+  packageRowFields,
   preflightExtensionPackage,
+  type ExtensionPackageFields,
 } from "./extensionPackagePreflight";
 import { fingerprintStagedExtensionTree } from "./boundedZipAnalyzer";
+import { sameExtensionPermissionDeclaration } from "./extensionMatchPatterns";
 
 export class ExtensionArtifactTransferValidationError extends Error {
   readonly status = 400;
@@ -34,10 +37,13 @@ export interface ValidateTransferredExtensionArtifactOptions {
   preflightPackage?: typeof preflightExtensionPackage;
 }
 
-/** Re-establishes trust from retained bytes; no exporting-machine proof claim is accepted on faith. */
+/**
+ * Re-establishes trust from retained bytes; no exporting-machine proof claim is accepted on faith. Returns
+ * the row fields of the verified package: not all of them are compared, so a receiver has to store these.
+ */
 export async function validateTransferredExtensionArtifact(
   options: ValidateTransferredExtensionArtifactOptions,
-): Promise<void> {
+): Promise<ExtensionPackageFields> {
   const { extension } = options;
   if (!extension.storeIdentity || !extension.provenance || !extension.manifestKey) {
     throw transferInvalid(`Retained extension evidence is incomplete for ${extension.id}.`);
@@ -122,6 +128,7 @@ export async function validateTransferredExtensionArtifact(
         await fs.rm(transferredRoot, { recursive: true, force: true }).catch(() => undefined);
       }
     }
+    return packageRowFields(packageFacts);
   } catch (error) {
     if (error instanceof ExtensionArtifactTransferValidationError) throw error;
     throw transferInvalid(`Retained extension package facts are invalid for ${extension.id}.`);
@@ -268,6 +275,11 @@ function sameTreeSnapshot(left: TreeSnapshot, right: TreeSnapshot): boolean {
   return true;
 }
 
+/**
+ * The display name is not evidence: it depends on the locale it was resolved with, and 1.0.24 and older
+ * stored another locale's name. The Manifest fingerprint already binds it, and receivers store the
+ * verified package's own name.
+ */
 function assertTransferredEvidence(
   extension: ExtensionEntity,
   artifactSha256: string,
@@ -291,13 +303,9 @@ function assertTransferredEvidence(
     || provenance.verification.manifestSha256 !== packageFacts.manifestSha256
     || extension.manifestSha256 !== packageFacts.manifestSha256
     || extension.manifestKey !== verification.developerSpkiBase64
-    || extension.name !== packageFacts.name
     || extension.version !== packageFacts.version
     || extension.manifestVersion !== packageFacts.manifestVersion
-    || !sameStrings(extension.permissions, packageFacts.permissions)
-    || !sameStrings(extension.hostPermissions, packageFacts.hostPermissions)
-    || !sameStrings(extension.optionalPermissions ?? [], packageFacts.optionalPermissions)
-    || !sameStrings(extension.optionalHostPermissions ?? [], packageFacts.optionalHostPermissions)
+    || !sameExtensionPermissionDeclaration(extension, packageFacts)
   ) {
     throw transferInvalid(`Retained extension evidence disagrees with verified package ${extension.id}.`);
   }
@@ -319,13 +327,6 @@ async function sha256File(filePath: string): Promise<string> {
   } finally {
     await handle.close();
   }
-}
-
-function sameStrings(left: readonly string[], right: readonly string[]): boolean {
-  if (left.length !== right.length) return false;
-  const sortedLeft = [...left].sort();
-  const sortedRight = [...right].sort();
-  return sortedLeft.every((value, index) => value === sortedRight[index]);
 }
 
 function transferInvalid(message: string): ExtensionArtifactTransferValidationError {

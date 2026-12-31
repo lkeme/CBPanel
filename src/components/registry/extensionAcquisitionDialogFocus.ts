@@ -1,5 +1,7 @@
 import { useEffect, useRef, type KeyboardEvent } from "react";
 
+import { useModalLayer } from "../ui/modalLayers";
+
 // `:disabled` also matches controls disabled by an ancestor <fieldset>;
 // `[disabled]` does not. Source-channel saves disable the whole fieldset, so
 // using the attribute selector would let Tab escape through radios that the
@@ -59,6 +61,7 @@ export function restoreExtensionAcquisitionDialogFocus(
   if (target?.isConnected) target.focus();
 }
 
+/** Focus and keyboard behaviour of a modal panel, shared by the acquisition dialogs and `DialogShell`. */
 export function useExtensionAcquisitionDialogFocus({
   closeDisabled,
   onClose,
@@ -69,12 +72,21 @@ export function useExtensionAcquisitionDialogFocus({
   const layerRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
+  // Read while rendering: by the time effects run, an `autoFocus` control inside the dialog has it.
+  if (returnFocusRef.current === null && typeof document !== "undefined") {
+    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+
+  // `handleKeyDown` stops the Escape it sees; this one covers the key while focus is outside the panel.
+  useModalLayer("dialog", () => {
+    if (!closeDisabled) onClose();
+  });
 
   useEffect(() => {
-    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const frame = window.requestAnimationFrame(() => {
       const requested = layerRef.current?.querySelector<HTMLElement>("[data-acquisition-autofocus]");
-      (requested ?? panelRef.current)?.focus();
+      if (requested) requested.focus();
+      else if (!layerRef.current?.contains(document.activeElement)) panelRef.current?.focus();
     });
     return () => {
       window.cancelAnimationFrame(frame);

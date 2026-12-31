@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type FocusEvent } from "react";
 import { FilePlus2, X } from "lucide-react";
 
 import {
@@ -6,11 +6,13 @@ import {
   ChoiceList,
   ChoiceOption,
   closeOnFocusLeave,
+  focusChoiceTrigger,
   isComposingInput,
   nextChoiceIndex,
 } from "./choice-list";
 
 export function CreatableCombobox({
+  allowEmpty = false,
   createLabel,
   disabled = false,
   emptyLabel,
@@ -19,6 +21,8 @@ export function CreatableCombobox({
   placeholder,
   value,
 }: {
+  /** Emptying the field stores "", for values that have a default to fall back to. Otherwise it reverts. */
+  allowEmpty?: boolean;
   /**
    * Template for the "create this value" row. Omit it for a field whose free text is an ordinary value
    * rather than a new catalogue entry — the row would read as "create a search engine" otherwise.
@@ -57,11 +61,20 @@ export function CreatableCombobox({
 
   function commit(nextValue: string) {
     const cleanValue = nextValue.trim();
-    if (!cleanValue) return;
-    onChange(cleanValue);
-    setInput(cleanValue);
+    // Without a "create" row for it, text that names an existing entry in another case is that entry.
+    const committed = cleanValue
+      ? (createLabel ? matchingOption(options, cleanValue) : undefined) ?? cleanValue
+      : allowEmpty ? "" : value;
+    if (committed !== value) onChange(committed);
+    setInput(committed);
     setActiveIndex(-1);
     setOpen(false);
+  }
+
+  // The field shows what was typed, so leaving it has to store that: Save reads the draft, not the input.
+  function handleLeave() {
+    if (input === value) setOpen(false);
+    else commit(input);
   }
 
   function commitActive() {
@@ -79,7 +92,7 @@ export function CreatableCombobox({
   return (
     <div
       className={`combo-input ${open ? "open" : ""}`}
-      onBlur={(event) => closeOnFocusLeave(event, () => setOpen(false))}
+      onBlur={(event) => commitOnFocusLeave(event, handleLeave)}
     >
       <div className="combo-control">
         <input
@@ -118,6 +131,7 @@ export function CreatableCombobox({
         <button
           disabled={disabled}
           aria-label={placeholder}
+          onMouseDown={focusChoiceTrigger}
           onClick={() => {
             setActiveIndex(selectedOptionIndex);
             setOpen((current) => !current);
@@ -198,7 +212,8 @@ export function CreatableTagInput({
   function commit(tag: string) {
     const cleanTag = tag.trim();
     if (!cleanTag) return;
-    onAdd(cleanTag);
+    const existing = matchingOption([...selected, ...options], cleanTag) ?? cleanTag;
+    if (!selected.has(existing)) onAdd(existing);
     setInput("");
     setActiveIndex(-1);
     setOpen(false);
@@ -216,10 +231,15 @@ export function CreatableTagInput({
     commit(input);
   }
 
+  function handleLeave() {
+    if (cleanInput) commit(input);
+    else setOpen(false);
+  }
+
   return (
     <div
       className={`tag-combobox ${open ? "open" : ""} ${disabled ? "disabled" : ""}`}
-      onBlur={(event) => closeOnFocusLeave(event, () => setOpen(false))}
+      onBlur={(event) => commitOnFocusLeave(event, handleLeave)}
     >
       <div className="tag-combobox-control" onClick={() => !disabled && setOpen(true)}>
         {value.map((tag) => (
@@ -295,6 +315,20 @@ export function CreatableTagInput({
       )}
     </div>
   );
+}
+
+/**
+ * Switching to another window blurs the field as well, but it stays the document's active element and gets
+ * the focus back: the text is still being typed, so it must not be committed half-way.
+ */
+function commitOnFocusLeave(event: FocusEvent<HTMLElement>, onLeave: () => void) {
+  if (event.currentTarget.contains(document.activeElement)) return;
+  closeOnFocusLeave(event, onLeave);
+}
+
+/** Exact match first, so two entries that differ only in case both stay reachable. */
+function matchingOption(options: string[], text: string): string | undefined {
+  return options.find((option) => option === text) ?? options.find((option) => option.toLowerCase() === text.toLowerCase());
 }
 
 function ChevronDownIcon() {

@@ -11,10 +11,11 @@ import {
   Store,
   Star,
 } from "lucide-react";
-import { marked, Renderer } from "marked";
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
+import { toast } from "sonner";
 
 import type { Locale } from "../../i18n";
+import { openOverviewLink } from "../../lib/extensionExternalNavigation";
 import {
   chromeWebStoreListingUrl,
   type ExtensionArtifactOffer,
@@ -25,6 +26,7 @@ import {
 } from "../../shared/extensionAcquisition";
 import { StatusPill } from "../ui/StatusPill";
 import { ChromeMark } from "./ChromeMark";
+import { ExtensionOverviewMarkdown } from "./ExtensionOverviewMarkdown";
 import {
   ExtensionAcquisitionErrorText,
   type ExtensionAcquisitionUiError,
@@ -504,10 +506,6 @@ export function ExtensionCatalogDetail({
   t: ExtensionAcquisitionUiTranslator;
 }) {
   const headingId = useId();
-  const overviewHtml = useMemo(() => {
-    if (!item.overview) return "";
-    return renderOverviewMarkdown(item.overview);
-  }, [item.overview]);
 
   return (
     <section aria-labelledby={headingId} className="acquisition-result-detail">
@@ -575,9 +573,11 @@ export function ExtensionCatalogDetail({
         <section className="acquisition-detail-overview">
           <h4>{t("extension.acquisition.results.overview")}</h4>
           {item.overview ? (
-            <div
-              className="acquisition-detail-markdown"
-              dangerouslySetInnerHTML={{ __html: overviewHtml }}
+            <ExtensionOverviewMarkdown
+              markdown={item.overview}
+              onOpenLink={(url) => {
+                void openOverviewLink(url, locale).catch(() => toast.error(t("extension.acquisition.openLinkFailed")));
+              }}
             />
           ) : (
             <p className="acquisition-detail-no-overview">{t("extension.acquisition.results.noDescription")}</p>
@@ -650,42 +650,6 @@ function formatDetailDate(value: string, locale: Locale): string {
     month: "2-digit",
     day: "2-digit",
   }).format(timestamp);
-}
-
-/**
- * Render catalog overview markdown to HTML. Overview text is third-party
- * (CRX搜搜) content, so the renderer deliberately strips raw HTML and
- * external images: only structural markdown (headings, lists, code, quotes,
- * tables, links) survives, and links always open externally.
- */
-const overviewRenderer = new Renderer();
-overviewRenderer.html = () => "";
-overviewRenderer.image = ({ text }) => escapeHtmlText(text);
-overviewRenderer.link = ({ href, title, tokens }) => {
-  const text = overviewRenderer.parser.parseInline(tokens);
-  const safeHref = /^https:\/\//i.test(href) ? href : "";
-  if (!safeHref) return text;
-  const titleAttr = title ? ` title="${escapeHtmlAttribute(title)}"` : "";
-  return `<a href="${escapeHtmlAttribute(safeHref)}"${titleAttr} target="_blank" rel="noopener noreferrer nofollow">${text}</a>`;
-};
-
-function renderOverviewMarkdown(markdown: string): string {
-  return marked.parse(markdown, { async: false, renderer: overviewRenderer }) as string;
-}
-
-function escapeHtmlAttribute(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
-
-function escapeHtmlText(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
 }
 
 export function formatAcquisitionCount(value: number): string {

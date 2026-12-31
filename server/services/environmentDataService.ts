@@ -6,6 +6,8 @@ import { pathExists } from "./archiveUtils";
 type EnvironmentDataServiceOptions = {
   browserDataDir: string;
   extensionRuntimeDir?: string;
+  /** Removes what the Xray engine kept for an environment: its log, and any config left by a crash. */
+  removeEngineData?: (id: string) => Promise<void>;
 };
 
 export type EnvironmentDataCleanupResult = {
@@ -67,6 +69,11 @@ export class EnvironmentDataService {
         } catch (error) {
           warnings.push(`Failed to remove extension runtime data for ${id}: ${(error as Error).message}`);
         }
+      }
+      try {
+        await this.options.removeEngineData?.(id);
+      } catch (error) {
+        warnings.push(`Failed to remove Xray engine data for ${id}: ${(error as Error).message}`);
       }
     }
     return { removed, warnings };

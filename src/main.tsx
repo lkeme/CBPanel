@@ -18,7 +18,8 @@ import { DetailsDrawer } from "./components/profiles/ProfileDetails";
 import type { ProfileEditorTab } from "./components/profiles/ProfileEditorDrawer";
 import { ProfileWorkbenchControls } from "./components/profiles/ProfileWorkbenchControls";
 import { ProfilePagination, ProfileTable } from "./components/profiles/ProfileTable";
-import { planDraftSync } from "./components/profiles/draftSync";
+import { draftAfterSave, newDraftNeedsDiscardPrompt, planDraftSync } from "./components/profiles/draftSync";
+import { type ProxyCheckResult, type ProxyUrlInput, proxyCheckText } from "./components/profiles/proxyEditorState";
 import {
   nextAvailableProfileName,
   profileNameValidationError,
@@ -81,15 +82,19 @@ import {
 } from "./shared/settings";
 import { formatAppTitle, resolveAppVersions } from "./shared/appVersion";
 import { openAboutLink, openAppUpdateAsset, openDataDirectory, openSidecarEndpoint } from "./lib/aboutExternalNavigation";
-import { api, errorMessage, initializeDesktopBridge, type RuntimeError } from "./lib/apiClient";
+import { api, errorMessage, initializeDesktopBridge, workspaceLoadErrorMessage, type RuntimeError } from "./lib/apiClient";
+import { mayRevealProfile, viewForCoreInstallState } from "./lib/backgroundNavigation";
 import { applyBrowserCoreChange, refreshBrowserCoreState } from "./lib/browserCoreChange";
 import { omitKeys, withoutIds } from "./lib/collectionState";
 import { workbenchViewFromHash, workbenchViewHash } from "./lib/workbenchNavigation";
 import { useBrowserCoreActions } from "./hooks/useBrowserCoreActions";
 import { useAppUpdateActions } from "./hooks/useAppUpdateActions";
+import { useDesktopCloseActions } from "./hooks/useDesktopCloseActions";
+import { useLatestRef } from "./hooks/useLatestRef";
 import { useDiagnosticsActions } from "./hooks/useDiagnosticsActions";
 import { useResolvedTheme } from "./hooks/useResolvedTheme";
 import { shouldRunStartupXrayUpdateCheck, useXrayActions } from "./hooks/useXrayActions";
+import { useExtensionAcquisitionOwner } from "./hooks/useExtensionAcquisitionOwner";
 import { useExtensionActions, type ExtensionReferenceState } from "./hooks/useExtensionActions";
 import {
   type AbortableSingleFlight,
@@ -308,6 +313,7 @@ function App() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [draft, setDraft] = useState<BrowserProfile | null>(null);
   const [draftIsNew, setDraftIsNew] = useState(false);
+  const newDraftInitialRef = useRef<BrowserProfile | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>("runtime");
   const [drawerMode, setDrawerMode] = useDeferredOpenState<DrawerMode>(null, {
     shouldWait: (nextState) => nextState === "edit" || nextState === "settings" || nextState === "columns",
@@ -332,6 +338,11 @@ function App() {
   const [localProxyDraftIds, setLocalProxyDraftIds] = useState<Set<string>>(() => new Set());
   const [draftProxyLibraryIds, setDraftProxyLibraryIds] = useState<Record<string, string>>({});
   const [confirmDialog, setConfirmDialog] = useDeferredOpenState<ConfirmDialogState>(null, {
+    shouldWait: (nextState) => Boolean(nextState),
+    ensureReady: ensureConfirmDialogReady,
+  });
+  // Of its own, so that a running operation can neither cover the question nor clear it.
+  const [closeDialog, setCloseDialog] = useDeferredOpenState<ConfirmDialogState>(null, {
     shouldWait: (nextState) => Boolean(nextState),
     ensureReady: ensureConfirmDialogReady,
   });
@@ -383,7 +394,8 @@ function App() {
     shouldWait: (nextState) => Boolean(nextState),
     ensureReady: ensureEnvironmentPackageOperationDialogReady,
   });
-  const [proxyCheck, setProxyCheck] = useState("");
+  const [proxyCheck, setProxyCheck] = useState<ProxyCheckResult>(null);
+  const [proxyUrlInput, setProxyUrlInput] = useState<ProxyUrlInput>(null);
   const [binaryInfo, setBinaryInfo] = useState<BinaryInfo | null>(null);
   const [xrayStatus, setXrayStatus] = useState<XrayEngineStatus | null>(null);
   const [preflight, setPreflight] = useState<ProfilePreflightReport | null>(null);
@@ -392,6 +404,16 @@ function App() {
   const [runtimeError, setRuntimeError] = useState<RuntimeError | null>(null);
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
   const [diagnostics, setDiagnostics] = useState<SystemDiagnostics | null>(null);
+  // What async work reads after it resumes; see useLatestRef.
+  const stateRef = useLatestRef(state);
+  const draftRef = useLatestRef(draft);
+  const draftIsNewRef = useLatestRef(draftIsNew);
+  const drawerModeRef = useLatestRef(drawerMode);
+  const preflightRef = useLatestRef(preflight);
+  const proxyUrlInputRef = useLatestRef(proxyUrlInput);
+  /** The stored record `draft` was cloned from, which is what tells an edited draft from an outdated one. */
+  const draftBaselineRef = useRef<BrowserProfile | null>(null);
+  const savedDraftSeqRef = useRef(0);
   const importInput = useRef<HTMLInputElement>(null);
   const pendingLaunchIdsRef = useRef<Set<string>>(new Set());
   const launchRequestsRef = useRef<Map<string, ProfileLaunchRequest>>(new Map());
@@ -536,34 +558,6 @@ function App() {
 
   useEffect(() => {
     if (runtime?.shell !== "desktop") return;
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    void import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<{ action: "open" | "settings" | "quit" }>("cbpanel-tray-action", (event) => {
-          if (disposed) return;
-          if (event.payload.action === "settings") {
-            openSettings("general");
-            return;
-          }
-          if (event.payload.action === "quit") {
-            requestDesktopQuit();
-          }
-        }),
-      )
-      .then((cleanup) => {
-        if (disposed) cleanup();
-        else unlisten = cleanup;
-      })
-      .catch((error) => console.warn("Tauri tray listener failed", error));
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, [runtime?.shell]);
-
-  useEffect(() => {
-    if (runtime?.shell !== "desktop") return;
     const runningCount = (state?.sessions ?? []).filter((session) =>
       session.status === "running" || session.status === "launching" || session.status === "stopping"
     ).length;
@@ -577,16 +571,27 @@ function App() {
   // refresh, and the effect writes `draft` itself. The current draft is still read here, because an
   // effect always runs with the values of the render that committed it.
   useEffect(() => {
-    const plan = planDraftSync({ draft, draftIsNew, profiles: state?.profiles, selectedId });
+    const plan = planDraftSync({ baseline: draftBaselineRef.current, draft, draftIsNew, profiles: state?.profiles, selectedId });
     if (plan.action === "skip") return;
     if (plan.action === "clear") {
       setDraft(null);
       return;
     }
     if (plan.selectedId !== selectedId) setSelectedId(plan.selectedId);
-    if (plan.action === "adopt") setDraft(structuredClone(plan.profile));
+    if (plan.action === "adopt") {
+      adoptStoredDraft(plan.profile);
+    }
+    if (plan.action === "rebase") {
+      draftBaselineRef.current = plan.profile;
+      setDraft(plan.draft);
+    }
     setPreflight((current) => (current?.profileId === plan.selectedId ? current : null));
   }, [draftIsNew, state, selectedId]);
+
+  // A draft is replaced from many places (another row, "New", a cancelled "New", a restored backup). The
+  // proxy choices kept beside the old one are dropped here, so that none of them can forget to.
+  const draftId = draft?.id;
+  useEffect(() => (draftId ? () => discardDraftProxyInput(draftId) : undefined), [draftId]);
 
   const sessionsByProfileId = useMemo(
     () => new Map((state?.sessions ?? []).map((session) => [session.profileId, session])),
@@ -717,6 +722,13 @@ function App() {
     return () => window.clearInterval(interval);
   }, [binaryInfo?.core?.license.active, binaryInfo?.core?.license.checkedAt, binaryInfo?.core?.licensePolicy, binaryInfo?.core?.channelMode]);
 
+  // Only when the answer changes: the polls above re-read the same one about once a second.
+  useEffect(() => {
+    if (!binaryInfo) return;
+    const nextView = viewForCoreInstallState(binaryInfo.installed, workbenchView, drawerMode !== null);
+    if (nextView) setWorkbenchView(nextView);
+  }, [binaryInfo?.installed]);
+
   const runtimeIsCustomDesktop = runtime?.shell === "desktop" && runtime.platform === "windows" && runtime.chrome === "custom";
   // The bridge answers before the sidecar, and a packaged sidecar may predate this field, so each
   // version falls back to the binary info the panel already polls.
@@ -796,16 +808,20 @@ function App() {
       if (isAbortError(error)) return;
       setRuntimeError({
         title: t("error.workspaceLoadFailed"),
-        detail: t("error.workspaceLoadFailedDetail", { message: errorMessage(error) }),
+        detail: workspaceLoadErrorMessage(error, t),
       });
     }
   }
 
   async function loadState(signal?: AbortSignal): Promise<PanelState> {
+    const savedDraftSeq = savedDraftSeqRef.current;
     const next = await api<PanelState>("/api/state", { signal });
     if (signal?.aborted) {
       throw signal.reason ?? new DOMException("Session state request was aborted", "AbortError");
     }
+    // A draft was saved while this response was on its way, so it may still hold the record from before:
+    // applying it would put the old values back into the table and the open editor.
+    if (savedDraftSeq !== savedDraftSeqRef.current) return loadState(signal);
     const settledLaunches = reconcileProfileLaunchRequests(launchRequestsRef.current, next.sessions);
     for (const { profileId, session } of settledLaunches) {
       markLaunchPending(profileId, false);
@@ -856,7 +872,19 @@ function App() {
         ? "toast.launchStopping"
         : "toast.launchFailed";
     toast(outcome.tone, outcome.message ?? t(fallbackKey));
-    setSelectedId(session.profileId);
+    revealProfile(session.profileId);
+  }
+
+  function revealProfile(profileId: string) {
+    const allowed = mayRevealProfile({
+      baseline: draftBaselineRef.current,
+      draft: draftRef.current,
+      draftIsNew: draftIsNewRef.current,
+      drawerMode: drawerModeRef.current,
+      profileId,
+    });
+    if (!allowed) return;
+    setSelectedId(profileId);
     setDrawerMode("details");
   }
 
@@ -872,11 +900,6 @@ function App() {
     try {
       const info = await api<BinaryInfo>("/api/binary");
       setBinaryInfo(info);
-      if (!info.installed) {
-        setWorkbenchView((current) => (current === "profiles" ? "runtimeCheck" : current));
-      } else {
-        setWorkbenchView((current) => (current === "runtimeCheck" ? "profiles" : current));
-      }
       if (notify) toast("success", t("actions.refresh"));
     } catch (error) {
       if (notify) toast("error", (error as Error).message);
@@ -894,6 +917,28 @@ function App() {
   function updateDraft(next: BrowserProfile) {
     setDraft(next);
     setPreflight((current) => (current?.profileId === next.id ? null : current));
+  }
+
+  function adoptStoredDraft(profile: BrowserProfile | null) {
+    draftBaselineRef.current = profile;
+    setDraft(profile ? structuredClone(profile) : null);
+  }
+
+  function settleSavedDraft(sent: BrowserProfile, saved: BrowserProfile) {
+    savedDraftSeqRef.current += 1;
+    const next = draftAfterSave({ current: draftRef.current, saved, sent });
+    if (!next) return;
+    draftBaselineRef.current = saved;
+    setDraft(next);
+    setDraftIsNew(false);
+    setSelectedId(saved.id);
+  }
+
+  /** Proxy choices kept beside a draft are part of it: dropping the draft has to drop them too. */
+  function discardDraftProxyInput(draftId: string) {
+    setLocalProxyDraftIds((current) => withoutIds(current, [draftId]));
+    setDraftProxyLibraryIds((current) => omitKeys(current, [draftId]));
+    setProxyUrlInput(null);
   }
 
   async function ensureProfileEditorDrawerReady(): Promise<ProfileEditorDrawerComponent> {
@@ -981,7 +1026,12 @@ function App() {
         onConfirm: async () => {
           setBusy("profile-config-import");
           try {
-            updateDraft(applyProfileConfigShare(draft, share));
+            const current = draftRef.current;
+            if (current?.id !== draft.id) {
+              setConfirmDialog(null);
+              return;
+            }
+            updateDraft(applyProfileConfigShare(current, share));
             setLocalProxyDraftIds((current) => new Set(current).add(draft.id));
             setDraftProxyLibraryIds((current) => omitKeys(current, [draft.id]));
             setConfirmDialog(null);
@@ -1025,20 +1075,66 @@ function App() {
 
   async function refreshAfterAppBackupRestore() {
     setSelectedIds(new Set());
-    setDraft(null);
+    adoptStoredDraft(null);
     setDrawerMode(null);
     const [nextState] = await Promise.all([loadState(), loadBinaryInfo(false), loadRuntimeInfo(), loadDiagnostics()]);
     setSelectedId(nextState.profiles[0]?.id ?? "");
   }
 
+  function hasUnsavedNewDraft(): boolean {
+    return newDraftNeedsDiscardPrompt({
+      draft,
+      draftIsNew,
+      initial: newDraftInitialRef.current,
+      // A library proxy is bound by id next to the draft, so the draft alone does not show the choice.
+      proxyPicked: Boolean(draft && draftProxyLibraryIds[draft.id]),
+    });
+  }
+
+  /** Runs `proceed` at once, or after the user agreed to lose the environment they have not saved yet. */
+  function withNewDraftDiscarded(proceed: () => void) {
+    if (!hasUnsavedNewDraft()) {
+      proceed();
+      return;
+    }
+    confirmNewDraftDiscard(proceed, setConfirmDialog);
+  }
+
+  function confirmNewDraftDiscard(proceed: () => void, setDialog: (dialog: ConfirmDialogState) => void) {
+    setDialog({
+      title: t("confirm.discardNewProfileTitle"),
+      body: t("confirm.discardNewProfileBody", { name: draft?.name ?? "" }),
+      confirmLabel: t("confirm.discardNewProfileConfirm"),
+      cancelLabel: t("confirm.discardNewProfileKeep"),
+      tone: "danger",
+      onConfirm: async () => {
+        setDialog(null);
+        proceed();
+      },
+    });
+  }
+
   function closeDrawer() {
+    if (!draftIsNew) {
+      setDrawerMode(null);
+      return;
+    }
+    // The settings drawer can replace the editor (tray menu, "open core settings"); closing it goes back
+    // to the environment being created instead of dropping it.
+    if (drawerMode !== "edit" && hasUnsavedNewDraft()) {
+      setDrawerMode("edit");
+      return;
+    }
+    withNewDraftDiscarded(discardNewDraft);
+  }
+
+  function discardNewDraft() {
     setDrawerMode(null);
-    if (!draftIsNew) return;
     setDraftIsNew(false);
     const selected = state?.profiles.find((profile) => profile.id === selectedId)
       ?? (selectedId ? state?.profiles[0] : undefined)
       ?? null;
-    setDraft(selected ? structuredClone(selected) : null);
+    adoptStoredDraft(selected);
   }
 
   const {
@@ -1046,26 +1142,29 @@ function App() {
     checkProxy,
     deleteProfile: deleteProfileAction,
     duplicateProfile,
+    launchDraft,
     launchProfile,
+    rerunPreflight,
     resolveProxyGeoip,
     saveDraft,
     showBrowserCoreMissing,
     stopProfile,
   } = useProfileLifecycleActions({
     browserCoreMissing,
-    draft,
-    draftIsNew,
+    draftBaselineRef,
+    draftIsNewRef,
     draftProxyLibraryIds,
+    draftRef,
     launchRequestsRef,
     loadState,
     localProxyDraftIds,
     markLaunchPending,
     markStopPending,
+    proxyUrlInputRef,
     reportSettledLaunch,
+    revealProfile,
     setBusy,
     setConfirmDialog,
-    setDraft,
-    setDraftIsNew,
     setDraftProxyLibraryIds,
     setDrawerMode,
     setLocalProxyDraftIds,
@@ -1075,7 +1174,8 @@ function App() {
     setSelectedIds,
     setState,
     setWorkbenchView,
-    state,
+    settleSavedDraft,
+    stateRef,
     stopRequestsRef,
     t,
     locale,
@@ -1181,6 +1281,10 @@ function App() {
   }
 
   function createProfile() {
+    withNewDraftDiscarded(startNewDraft);
+  }
+
+  function startNewDraft() {
     // The trash counts as taken: it keeps the profiles row of a soft-deleted environment, so reusing the
     // bare default name looked free in the table and came back as a 409 the moment the draft was saved.
     const name = nextAvailableProfileName(
@@ -1188,6 +1292,7 @@ function App() {
       reservedProfileNames(state?.profiles ?? [], state?.trash ?? []),
     );
     const profile = defaultProfile({ name });
+    newDraftInitialRef.current = structuredClone(profile);
     setDraft(profile);
     setDraftIsNew(true);
     setPreflight(null);
@@ -1221,10 +1326,11 @@ function App() {
           method: "PUT",
           body: JSON.stringify({ ...draft, updatedAt: nowIso(), proxyId: proxy.id }),
         });
-        await loadState();
-        setDraft(structuredClone(environment.runtimeProfile));
+        settleSavedDraft(draft, environment.runtimeProfile);
+        // The environment itself now names the library record; a copy kept here would outlive the next rebind.
         setLocalProxyDraftIds((current) => withoutIds(current, [draft.id]));
-        setDraftProxyLibraryIds((current) => ({ ...current, [draft.id]: proxy.id }));
+        setDraftProxyLibraryIds((current) => omitKeys(current, [draft.id]));
+        await loadState();
       } else {
         await loadState();
         setDraftProxyLibraryIds((current) => ({ ...current, [draft.id]: proxy.id }));
@@ -1261,7 +1367,7 @@ function App() {
     updateBinary,
   } = useBrowserCoreActions({
     binaryInfo,
-    checkPreflight,
+    checkPreflight: refreshPreflightReport,
     draft,
     preflight,
     setBinaryInfo,
@@ -1315,6 +1421,20 @@ function App() {
     t,
     toast,
   });
+  const { closeDesktopWindow } = useDesktopCloseActions({
+    closeBehavior: normalizedSettings.desktop.closeBehavior,
+    confirmDraftDiscard: (proceed) => confirmNewDraftDiscard(proceed, setCloseDialog),
+    enabled: runtime?.shell === "desktop",
+    hasUnsavedDraft: hasUnsavedNewDraft,
+    openSettings: () => openSettings("general"),
+    runtimeFailed: Boolean(runtimeError),
+    saveCloseBehavior: saveDesktopCloseBehavior,
+    sessionsActive: shouldPollSessions,
+    setConfirmDialog: setCloseDialog,
+    settingsSaved: () => settingsSaveQueueRef.current,
+    t,
+  });
+
   const { appUpdateCheck, checking: checkingAppUpdate, checkAppUpdate } = useAppUpdateActions({
     autoCheckEnabled: Boolean(state) && isOnline,
     aboutOpen,
@@ -1325,13 +1445,19 @@ function App() {
     toast,
   });
 
+  /** Nothing to refresh once the report was dropped, which an edit or another selection does. */
+  async function refreshPreflightReport() {
+    const report = preflightRef.current;
+    if (report && report.profileId === draftRef.current?.id) await rerunPreflight(report.profileId);
+  }
+
   // An install changes what the last preflight said about the engine. Refresh the report for the open
   // draft and the diagnostics page, so the panel stops pointing at an install that already happened.
   async function installXrayEngine(): Promise<boolean> {
     const installed = await installXray();
     if (installed) {
       void loadDiagnostics();
-      if (draft && preflight?.profileId === draft.id) await checkPreflight();
+      await refreshPreflightReport();
     }
     return installed;
   }
@@ -1376,6 +1502,7 @@ function App() {
   });
   const {
     batchCheckProxies,
+    brokenChainText,
     proxyBatch,
     checkManagedProxy,
     deleteProxyNow,
@@ -1441,6 +1568,12 @@ function App() {
     toast,
   });
 
+  const extensionAcquisition = useExtensionAcquisitionOwner({
+    settings: normalizedSettings.extensionAcquisition,
+    persistSettings: (patch) => saveSettings({ extensionAcquisition: patch }, { throwOnError: true }),
+    reloadState: () => loadState(),
+  });
+
   function toggleCurrentPageSelected() {
     setSelectedIds((current) => {
       const next = new Set(current);
@@ -1494,30 +1627,29 @@ function App() {
     setTagFilters(patch.tags ?? []);
   }
 
+  /** Read per item: earlier items of a batch take seconds, and a row can be started or stopped meanwhile. */
+  function currentLifecycleActionState(profileId: string) {
+    return profileLifecycleActionState(
+      stateRef.current?.sessions.find((session) => session.profileId === profileId),
+      pendingLaunchIdsRef.current.has(profileId),
+      pendingStopIdsRef.current.has(profileId),
+    );
+  }
+
   async function launchSelectedProfiles() {
     if (browserCoreMissing) {
       showBrowserCoreMissing();
       return;
     }
     for (const profile of selectedProfiles) {
-      const session = sessionsByProfileId.get(profile.id);
-      if (profileLifecycleActionState(
-        session,
-        pendingLaunchIds.has(profile.id),
-        pendingStopIds.has(profile.id),
-      ).canStop) continue;
+      if (currentLifecycleActionState(profile.id).canStop) continue;
       await launchProfile(profile.id);
     }
   }
 
   async function stopSelectedProfiles() {
     for (const profile of selectedProfiles) {
-      const session = sessionsByProfileId.get(profile.id);
-      if (profileLifecycleActionState(
-        session,
-        pendingLaunchIds.has(profile.id),
-        pendingStopIds.has(profile.id),
-      ).canStop) {
+      if (currentLifecycleActionState(profile.id).canStop) {
         await stopProfile(profile.id);
       }
     }
@@ -1575,9 +1707,11 @@ function App() {
   }
 
   function selectProfile(profile: BrowserProfile, openEditor = false) {
-    setDraftIsNew(false);
-    setSelectedId(profile.id);
-    if (openEditor) setDrawerMode("edit");
+    withNewDraftDiscarded(() => {
+      setDraftIsNew(false);
+      setSelectedId(profile.id);
+      if (openEditor) setDrawerMode("edit");
+    });
   }
 
   function toggleInspector() {
@@ -1597,105 +1731,9 @@ function App() {
     setDrawerMode("settings");
   }
 
-  async function saveDesktopCloseBehavior(closeBehavior: DesktopCloseBehavior, options: { wait?: boolean } = {}) {
+  async function saveDesktopCloseBehavior(closeBehavior: DesktopCloseBehavior) {
     if (normalizedSettings.desktop.closeBehavior === closeBehavior) return;
-    const nextDesktop = { ...normalizedSettings.desktop, closeBehavior };
-    const save = saveSettings({ desktop: nextDesktop });
-    if (options.wait) await save;
-    else void save;
-  }
-
-  function runDesktopCommand(command: string) {
-    try {
-      void invoke(command).catch((error) => console.warn("Tauri desktop command failed", error));
-    } catch (error) {
-      console.warn("Tauri desktop command failed", error);
-    }
-  }
-
-  function hideWindowToTray() {
-    runDesktopCommand("cbpanel_window_hide_to_tray");
-  }
-
-  async function hideWindowToTrayAfterSettingsSaved() {
-    await settingsSaveQueueRef.current;
-    hideWindowToTray();
-  }
-
-  function quitDesktopApp() {
-    runDesktopCommand("cbpanel_app_quit");
-  }
-
-  function confirmRunningSessionsBeforeExit(): boolean {
-    if (!shouldPollSessions) return false;
-    setConfirmDialog({
-      title: t("tray.closeRunningTitle"),
-      body: t("tray.closeRunningBody"),
-      confirmLabel: t("tray.hideToTray"),
-      cancelLabel: t("actions.cancel"),
-      dangerLabel: t("tray.quitApp"),
-      busyKey: "window-close",
-      onConfirm: async () => {
-        hideWindowToTray();
-        setConfirmDialog(null);
-      },
-      onDanger: async () => {
-        quitDesktopApp();
-        setConfirmDialog(null);
-      },
-    });
-    return true;
-  }
-
-  function requestDesktopQuit() {
-    if (confirmRunningSessionsBeforeExit()) return;
-    quitDesktopApp();
-  }
-
-  function closeDesktopWindow() {
-    if (confirmRunningSessionsBeforeExit()) {
-      return;
-    }
-    if (normalizedSettings.desktop.closeBehavior === "tray") {
-      void hideWindowToTrayAfterSettingsSaved();
-      return;
-    }
-    if (normalizedSettings.desktop.closeBehavior === "quit") {
-      quitDesktopApp();
-      return;
-    }
-    setConfirmDialog({
-      title: t("tray.closeChoiceTitle"),
-      body: t("tray.closeChoiceBody"),
-      confirmLabel: t("actions.confirm"),
-      hideCancel: true,
-      showCloseButton: true,
-      busyKey: "settings",
-      choice: {
-        defaultValue: "tray",
-        footerNote: t("tray.closeChoiceFootnote"),
-        options: [
-          {
-            value: "tray",
-            label: t("tray.hideToTray"),
-          },
-          {
-            value: "quit",
-            label: t("tray.quitApp"),
-          },
-        ],
-      },
-      onConfirm: async ({ choice }) => {
-        setConfirmDialog(null);
-        if (choice === "quit") {
-          await saveDesktopCloseBehavior("quit", { wait: true });
-          quitDesktopApp();
-          return;
-        }
-        await saveDesktopCloseBehavior("tray", { wait: true });
-        hideWindowToTray();
-      },
-    });
+    await saveSettings({ desktop: { ...normalizedSettings.desktop, closeBehavior } });
   }
 
   return (
@@ -1877,6 +1915,7 @@ function App() {
                       clearTrashEnvironments={clearTrashEnvironments}
                       deleteExtension={deleteExtension}
                       duplicateProxy={duplicateProxy}
+                      extensionAcquisition={extensionAcquisition}
                       editGroup={(group) => setRegistryEditor({ kind: "group", mode: "edit", entity: group })}
                       editProxy={(proxy) => openProxyEditor("edit", proxy)}
                       editProxySubscription={(subscription) => openProxySubscriptionEditor("edit", subscription)}
@@ -1942,7 +1981,8 @@ function App() {
           tags={state?.tags ?? []}
           boundExtensionIds={state?.environments?.find((environment) => environment.id === draft.id)?.extensionIds ?? []}
           proxies={state?.proxies ?? []}
-          proxyCheck={proxyCheck}
+          proxyCheck={proxyCheckText(draft, proxyCheck)}
+          proxyUrlInput={proxyUrlInput}
           proxyLibraryDraftIds={draftProxyLibraryIds}
           browserCoreMissing={browserCoreMissing}
           canStop={draftActionState.canStop}
@@ -1959,13 +1999,14 @@ function App() {
           }}
           setDraftExtensionBinding={setDraftExtensionBinding}
           setDraft={updateDraft}
+          setProxyUrlInput={setProxyUrlInput}
           setDraftProxyLocal={(draftId) => {
             setLocalProxyDraftIds((current) => new Set(current).add(draftId));
             setDraftProxyLibraryIds((current) => omitKeys(current, [draftId]));
           }}
           stopProfile={() => stopProfile()}
           copyManagedProxyToLocal={copyManagedProxyToLocal}
-          launchProfile={() => launchProfile()}
+          launchProfile={launchDraft}
           importConfigFromClipboard={importDraftConfigFromClipboard}
           shareConfigToClipboard={shareDraftConfigToClipboard}
           installXray={installXrayEngine}
@@ -2193,6 +2234,7 @@ function App() {
 
       {proxyReference && ProxyReferenceDialogRenderer && (
         <ProxyReferenceDialogRenderer
+          brokenChainText={brokenChainText([proxyReference.proxy.id])}
           busy={busy}
           close={() => setProxyReference(null)}
           deleteProxy={deleteProxyNow}
@@ -2227,6 +2269,16 @@ function App() {
           busy={busy}
           close={() => setTextInputDialog(null)}
           state={textInputDialog}
+          t={t}
+        />
+      )}
+
+      {/* Last, because dialogs share one z-index and the later one is on top. */}
+      {closeDialog && ConfirmDialogRenderer && (
+        <ConfirmDialogRenderer
+          busy={busy}
+          close={() => setCloseDialog(null)}
+          state={closeDialog}
           t={t}
         />
       )}

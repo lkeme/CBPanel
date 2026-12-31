@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
 import { createServer } from "node:net";
+import path from "node:path";
 import test, { after, before } from "node:test";
 import type { ProxyEntity, XrayEngineStatus } from "../src/shared/entities";
 import { startPanelHarness, type PanelHarness } from "./testing/httpHarness";
@@ -267,6 +269,34 @@ test("POST /api/proxies/import-subscription validates the address before fetchin
   assert.equal((invalid.body as { code?: string }).code, "PROXY_SUBSCRIPTION_URL_INVALID");
   const scheme = await panel.request("POST", "/api/proxies/import-subscription", { url: "ftp://example.test/sub" });
   assert.equal(scheme.status, 400);
+});
+
+test("permanently deleting an environment removes the engine files kept for it", async () => {
+  const environment = await panel.request("POST", "/api/environments", { name: "Engine files" });
+  const id = (environment.body as { id: string }).id;
+  const kept = path.join(panel.dataDir, "xray", "instances", "other", "xray.log");
+  const log = path.join(panel.dataDir, "xray", "instances", id, "xray.log");
+  for (const file of [kept, log]) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "log");
+  }
+  await panel.request("DELETE", `/api/environments/${id}`);
+  assert.equal((await panel.request("DELETE", `/api/trash/environments/${id}`)).status, 204);
+  await assert.rejects(fs.stat(path.dirname(log)), { code: "ENOENT" });
+  assert.equal(await fs.readFile(kept, "utf8"), "log");
+});
+
+test("importing a node the engine cannot run says why, and one that asks for a skipped verification is imported with a notice", async () => {
+  const text = [TROJAN_LINK, "trojan://p@quic.example.com:443?type=quic", "trojan://p@self.example.com:443?allowInsecure=1"].join("\n");
+  const result = await panel.request("POST", "/api/proxies/import-links", { text });
+  assert.equal(result.status, 201);
+  const body = result.body as { imported: ProxyEntity[]; insecureIgnored?: number; failed: Array<{ error: string; unsupported?: string }> };
+  assert.equal(body.imported.length, 2);
+  assert.equal(body.insecureIgnored, 1);
+  assert.equal(body.imported.find((proxy) => proxy.host === "self.example.com")?.xrayNode?.insecureIgnored, true);
+  assert.deepEqual(body.failed.map((item) => item.unsupported), ["transport-quic"]);
+  assert.match(body.failed[0].error, /QUIC/);
+  for (const proxy of body.imported) await panel.request("DELETE", `/api/proxies/${proxy.id}`);
 });
 
 test("system diagnostics carry the engine status", async () => {

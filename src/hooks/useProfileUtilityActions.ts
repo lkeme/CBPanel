@@ -4,7 +4,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { Locale, TranslationKey } from "../i18n";
 import type { TextInputDialogState } from "../components/registry/RegistryDialogs";
 import type { ConfirmDialogState } from "../components/ui/ConfirmDialog";
-import { api } from "../lib/apiClient";
+import { api, profileErrorMessage } from "../lib/apiClient";
 import type { EnvironmentPackageOperation, EnvironmentPackageOperationResult } from "../shared/environmentPackage";
 import {
   type BrowserProfile,
@@ -16,6 +16,7 @@ import {
   snapshotToMarkdown,
 } from "../shared/profile";
 import { withLaunchExtensionPaths } from "../shared/extensionDisplay";
+import type { ProfileImportResult } from "../shared/profileImport";
 
 export function useProfileUtilityActions({
   batchLaunch,
@@ -104,6 +105,9 @@ export function useProfileUtilityActions({
     } catch (error) {
       toast("error", (error as Error).message);
     } finally {
+      // The server also created missing groups and tags and moved the references the registry pages count,
+      // for the profiles it reached before a failure too.
+      await loadState().catch(() => undefined);
       setBusy("");
     }
   }
@@ -117,7 +121,7 @@ export function useProfileUtilityActions({
     if (!profiles.length) return;
     try {
       const saved = await downloadTextFile(`${JSON.stringify({ profiles }, null, 2)}\n`, "cbpanel-selected-profiles.json", "application/json");
-      if (saved) toast("success", t("toast.exported"));
+      if (saved) toast("success", t("toast.exportedMasked"));
     } catch (error) {
       toast("error", (error as Error).message);
     }
@@ -203,7 +207,7 @@ export function useProfileUtilityActions({
     setBusy("import");
     try {
       const parsed = JSON.parse(await file.text()) as unknown;
-      const result = await api<{ imported: number; profiles: BrowserProfile[] }>("/api/profiles/import", {
+      const result = await api<ProfileImportResult>("/api/profiles/import", {
         method: "POST",
         body: JSON.stringify(parsed),
       });
@@ -216,9 +220,16 @@ export function useProfileUtilityActions({
             }
           : current,
       );
+      await loadState().catch(() => undefined);
       toast("success", t("toast.imported", { count: result.imported }));
+      if (result.credentialsRequired.length > 0) {
+        toast("info", t("toast.importedCredentials", {
+          count: result.credentialsRequired.length,
+          names: result.credentialsRequired.map((item) => item.name).join(", "),
+        }));
+      }
     } catch (error) {
-      toast("error", (error as Error).message);
+      toast("error", profileErrorMessage(error, t));
     } finally {
       setBusy("");
       if (importInput.current) importInput.current.value = "";
@@ -238,7 +249,7 @@ export function useProfileUtilityActions({
         "cbpanel-profiles.json",
         "application/json",
       );
-      if (saved) toast("success", t("toast.exported"));
+      if (saved) toast("success", t("toast.exportedMasked"));
     } catch (error) {
       toast("error", (error as Error).message);
     } finally {
@@ -346,8 +357,8 @@ export function useProfileUtilityActions({
       extensions: counts.extensions,
       warnings: result?.warnings.length ?? 0,
     }));
-    const warning = result?.warnings[0];
-    if (warning) toast("info", t("environmentPackage.warning", { message: warning }));
+    // The first few; the count above covers all of them.
+    for (const warning of result?.warnings.slice(0, 5) ?? []) toast("info", t("environmentPackage.warning", { message: warning }));
   }
 
   return {

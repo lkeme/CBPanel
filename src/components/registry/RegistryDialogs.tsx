@@ -18,7 +18,8 @@ import type {
 import { DEFAULT_PROXY_SUBSCRIPTION_INTERVAL_HOURS, PROXY_SUBSCRIPTION_INTERVAL_HOURS } from "../../shared/entities";
 import type { ProxyImportOutcome } from "../../hooks/useProxyActions";
 import { proxyImportErrorMessage } from "../../lib/apiClient";
-import { type ProxyScheme, nowIso, parseProxyUrlInput, proxyUrlFromParts } from "../../shared/profile";
+import { type ProxyScheme, nowIso, proxyUrlFromParts } from "../../shared/profile";
+import { parseProxyUrlText } from "../../shared/proxyUrlText";
 import { detectXrayShareLinkProtocol, type XrayUtlsFingerprint } from "../../shared/xray";
 import { DialogShell } from "../ui/DialogShell";
 import { Field, Segmented, ToggleField } from "../ui/form-controls";
@@ -218,6 +219,11 @@ function registryEntityInitialDraft(kind: "group" | "tag", entity?: GroupEntity 
   return base as TagEntity;
 }
 
+/** Whether a form still holds what it opened with. Both sides are built by the same function, so the keys line up. */
+function sameFields(draft: object, initial: object): boolean {
+  return JSON.stringify(draft) === JSON.stringify(initial);
+}
+
 export function TextInputDialog({
   busy,
   close,
@@ -260,6 +266,7 @@ export function TextInputDialog({
       close={close}
       closeDisabled={isBusy}
       description={state.body ? renderDialogBody(state.body, state.bodyCode) : undefined}
+      dirty={value !== (state.defaultValue ?? "")}
       labelledBy="text-input-dialog-title"
       onSubmit={submit}
       panelClassName="input-panel"
@@ -316,7 +323,8 @@ export function RegistryEntityDialog({
   saveTag: (mode: "create" | "edit", input: Partial<TagEntity>, tag?: TagEntity) => Promise<void>;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }) {
-  const [draft, setDraft] = useState(() => registryEntityInitialDraft(kind, entity));
+  const [initialDraft] = useState(() => registryEntityInitialDraft(kind, entity));
+  const [draft, setDraft] = useState(initialDraft);
   const nameError = draft.name.trim() ? "" : t(kind === "group" ? "registry.editor.groupNameRequired" : "registry.editor.tagNameRequired");
   const busyKey = mode === "create" ? `${kind}-create` : entity ? `${kind}-update:${entity.id}` : `${kind}-update`;
   const isBusy = busy === busyKey;
@@ -352,6 +360,7 @@ export function RegistryEntityDialog({
       close={close}
       closeDisabled={isBusy}
       description={kind === "group" && "isDefault" in draft && draft.isDefault ? t("module.defaultGroupLocked") : undefined}
+      dirty={!sameFields(draft, initialDraft)}
       labelledBy="registry-editor-title"
       panelClassName="registry-editor-panel"
       t={t}
@@ -621,6 +630,7 @@ export function ExtensionImportDialog({
       }
       close={close}
       closeDisabled={isBusy}
+      dirty={Boolean(pathValue.trim() || selectedFile)}
       labelledBy="extension-import-title"
       panelClassName="registry-editor-panel"
       t={t}
@@ -871,6 +881,7 @@ export function ExtensionReferenceDialog({
 }
 
 export function ProxyReferenceDialog({
+  brokenChainText,
   busy,
   close,
   deleteProxy,
@@ -885,6 +896,8 @@ export function ProxyReferenceDialog({
   unbindAndDelete,
   unbindReferences,
 }: {
+  /** What deleting the proxy breaks beyond the environments bound to it; "" for nothing. */
+  brokenChainText: string;
   busy: string;
   close: () => void;
   deleteProxy: (proxy: ProxyEntity) => Promise<void>;
@@ -899,7 +912,8 @@ export function ProxyReferenceDialog({
   unbindAndDelete: (proxy: ProxyEntity) => Promise<void>;
   unbindReferences: (proxy: ProxyEntity) => Promise<void>;
 }) {
-  const candidates = proxies.filter((item) => item.id !== proxy.id);
+  // Moving environments onto a disabled proxy would make them direct.
+  const candidates = proxies.filter((item) => item.id !== proxy.id && item.status !== "disabled");
   const [targetId, setTargetId] = useState(candidates[0]?.id ?? "");
   const isReplace = type === "replace";
   const titleKey = type === "delete" ? "proxy.references.deleteTitle" : type === "unbind" ? "proxy.references.unbindTitle" : "proxy.references.replaceTitle";
@@ -983,6 +997,7 @@ export function ProxyReferenceDialog({
         </div>
       )}
       {type === "delete" && referenceCount === 0 && <p className="muted-line">{t("proxy.delete.body")}</p>}
+      {type === "delete" && brokenChainText && <p className="muted-line" role="alert">{brokenChainText}</p>}
     </DialogShell>
   );
 }
@@ -990,6 +1005,7 @@ export function ProxyReferenceDialog({
 type ProxyEditorDraft = {
   canSave: boolean;
   chained: boolean;
+  dirty: boolean;
   draft: ProxyEntity;
   hostError: string;
   isXray: boolean;
@@ -1007,7 +1023,8 @@ type ProxyEditorDraft = {
 
 /** The draft, validation and preview shared by the single-proxy editor and the add-proxy dialog. */
 function useProxyDraftEditor(proxy: ProxyEntity | undefined, t: (key: TranslationKey) => string): ProxyEditorDraft {
-  const [draft, setDraft] = useState<ProxyEntity>(() => proxyEditorInitialDraft(proxy));
+  const [initialDraft] = useState<ProxyEntity>(() => proxyEditorInitialDraft(proxy));
+  const [draft, setDraft] = useState(initialDraft);
   const [proxyUrlText, setProxyUrlText] = useState(() => proxyUrlFromParts(draft));
   const [proxyUrlError, setProxyUrlError] = useState("");
   const isXray = draft.scheme === "xray";
@@ -1032,6 +1049,8 @@ function useProxyDraftEditor(proxy: ProxyEntity | undefined, t: (key: Translatio
         password: "",
       }
     : draft;
+  // The URL field can hold text that no draft could be read from.
+  const dirty = !sameFields(draft, initialDraft) || proxyUrlText !== proxyUrlFromParts(initialDraft);
   const saveInput: Partial<ProxyEntity> = isXray
     ? { ...previewDraft, name: draft.name.trim() || shareLinkAnalysis?.parsed?.summary.remark || previewDraft.host }
     : draft;
@@ -1051,20 +1070,21 @@ function useProxyDraftEditor(proxy: ProxyEntity | undefined, t: (key: Translatio
       setDraft((current) => ({ ...current, scheme: "xray", shareLink: value.trim(), host: "", port: "", username: "", password: "" }));
       return;
     }
-    const parsed = parseProxyUrlInput(value);
+    const parsed = parseProxyUrlText(value, draft.scheme);
     setProxyUrlText(value);
     setProxyUrlError(value.trim() && !parsed ? t("error.proxyUrlInvalid") : "");
     if (!value.trim()) return;
     if (!parsed) return;
     setDraft((current) => ({
       ...current,
-      ...parsed,
+      ...parsed.parts,
     }));
   };
 
   return {
     canSave,
     chained,
+    dirty,
     draft,
     hostError,
     isXray,
@@ -1215,6 +1235,7 @@ export function ProxyEditorDialog({
       bodyClassName="modal-body proxy-editor-body"
       close={close}
       closeDisabled={isBusy}
+      dirty={editor.dirty}
       labelledBy="proxy-editor-title"
       panelClassName="proxy-editor-panel"
       t={t}
@@ -1250,6 +1271,8 @@ export function ProxyAddDialog({
   const [tab, setTab] = useState<"single" | "batch">("single");
   const editor = useProxyDraftEditor(undefined, t);
   const [text, setText] = useState("");
+  /** The list that went in without a failure; until it is edited there is nothing left in it to lose. */
+  const [importedText, setImportedText] = useState("");
   const [outcome, setOutcome] = useState<ProxyImportOutcome | null>(null);
   const isBusy = busy === "proxy-create" || busy === "proxy-import";
   const result = outcome?.result;
@@ -1268,7 +1291,9 @@ export function ProxyAddDialog({
       if (await saveProxy(editor.saveInput)) close();
       return;
     }
-    setOutcome(await importLinks(text));
+    const next = await importLinks(text);
+    setOutcome(next);
+    if (next.result && next.result.failedTotal === 0) setImportedText(text);
   }
 
   return (
@@ -1286,6 +1311,7 @@ export function ProxyAddDialog({
       bodyClassName="modal-body proxy-editor-body"
       close={close}
       closeDisabled={isBusy}
+      dirty={editor.dirty || Boolean(text.trim() && text !== importedText)}
       labelledBy="proxy-add-title"
       panelClassName="proxy-editor-panel"
       t={t}
@@ -1340,6 +1366,9 @@ export function ProxyAddDialog({
               {(result.removed ?? 0) > 0 && <small>{t("proxy.import.removed", { count: result.removed ?? 0 })}</small>}
               {(result.detached ?? 0) > 0 && <small>{t("proxy.import.detached", { count: result.detached ?? 0 })}</small>}
               {result.removalSkipped && <small className="proxy-import-warning">{t("proxy.import.removalSkipped", { count: result.failedTotal })}</small>}
+              {(result.insecureIgnored ?? 0) > 0 && (
+                <small className="proxy-import-warning">{t("proxy.import.insecureIgnored", { count: result.insecureIgnored ?? 0 })}</small>
+              )}
               {result.failedTotal > result.failed.length && (
                 <small>{t("proxy.import.failedTotal", { failed: result.failedTotal, shown: result.failed.length })}</small>
               )}
@@ -1348,7 +1377,7 @@ export function ProxyAddDialog({
                   {result.failed.slice(0, 20).map((failure, index) => (
                     <li key={`${failure.link}-${index}`}>
                       <span className="mono-cell">{failure.link}</span>
-                      <small>{failure.error}</small>
+                      <small>{failure.unsupported ? t(`xray.unsupported.${failure.unsupported}`) : failure.error}</small>
                     </li>
                   ))}
                 </ul>
@@ -1410,6 +1439,12 @@ export function ProxySubscriptionDialog({
   const [notes, setNotes] = useState(subscription?.notes ?? "");
   const busyKey = mode === "create" ? "subscription-create" : subscription ? `subscription-update:${subscription.id}` : "subscription-update";
   const isBusy = busy === busyKey;
+  const dirty = url.trim() !== (subscription?.url ?? "")
+    || name !== (subscription?.name ?? "")
+    || autoRefresh !== (subscription?.autoRefresh ?? true)
+    || refreshIntervalHours !== (subscription?.refreshIntervalHours ?? DEFAULT_PROXY_SUBSCRIPTION_INTERVAL_HOURS)
+    || excludeKeywords !== (subscription?.excludeKeywords ?? "")
+    || notes !== (subscription?.notes ?? "");
   const urlValid = /^https?:\/\/\S+$/i.test(url.trim());
   // Only a typed address is judged; editing may leave it blank to keep the one on file (the list
   // never carried it), and a fresh dialog should not open with a complaint.
@@ -1446,6 +1481,7 @@ export function ProxySubscriptionDialog({
       close={close}
       closeDisabled={isBusy}
       description={t("subscription.body")}
+      dirty={dirty}
       labelledBy="proxy-subscription-title"
       onSubmit={(event) => {
         event.preventDefault();

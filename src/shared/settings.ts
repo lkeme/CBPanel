@@ -41,7 +41,15 @@ export type GithubMirrorProviderId =
   | "gh-proxy-com"
   | "custom";
 
+/**
+ * Bumped whenever a stored default changes in a way old rows have to follow. Rows written before the
+ * field existed (v1.0.24 and earlier) carry no version and count as 0.
+ */
+export const SETTINGS_SCHEMA_VERSION = 1;
+
 export interface AppSettings {
+  /** Which one-time migrations the values already went through; see `migrateStoredSettings`. */
+  schemaVersion: number;
   appearance: AppearanceSettings;
   table: TableSettings;
   desktop: DesktopSettings;
@@ -84,7 +92,7 @@ export interface XraySettings {
 }
 
 export type AppSettingsPatch = {
-  [Key in Exclude<keyof AppSettings, "extensionAcquisition">]?: Partial<AppSettings[Key]>;
+  [Key in Exclude<keyof AppSettings, "extensionAcquisition" | "schemaVersion">]?: Partial<AppSettings[Key]>;
 } & {
   extensionAcquisition?: Partial<ExtensionAcquisitionSettings>;
 };
@@ -257,9 +265,10 @@ export const DEFAULT_PROFILE_COLUMNS: ProfileColumnConfig[] = [
   { id: "actions", visible: true, width: 112, order: 110 },
 ];
 
-const LEGACY_STATUS_DEFAULT_WIDTH = 104;
-const LEGACY_MODE_DEFAULT_WIDTH = 78;
-const LEGACY_UPDATED_AT_DEFAULT_WIDTH = 96;
+/** Defaults that shipped before `SETTINGS_SCHEMA_VERSION` 1; a stored row still holding one follows the new default. */
+const LEGACY_FONT_SIZES = { baseFontSize: 14, tableFontSize: 13, codeFontSize: 12 } as const;
+const LEGACY_COLUMN_WIDTHS: Readonly<Record<string, number>> = { status: 104, mode: 78, updatedAt: 96 };
+const LEGACY_IP_COLUMN_MAX_WIDTH = 112;
 const NARROW_PROFILE_COLUMN_IDS = new Set(["status", "mode"]);
 
 export const DEFAULT_NETWORK_TRACE_PROVIDER_ID = "alibaba-dns-detect";
@@ -750,6 +759,7 @@ export const CLOAKBROWSER_ENV_SUGGESTION_KEYS = [
 export type CloakBrowserEnvSuggestionKey = (typeof CLOAKBROWSER_ENV_SUGGESTION_KEYS)[number];
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
+  schemaVersion: SETTINGS_SCHEMA_VERSION,
   appearance: {
     theme: "system",
     language: "system",
@@ -844,15 +854,16 @@ export function normalizeSettings(input: AppSettingsPatch = {}): AppSettings {
   const licenseKey = normalizeLicenseKey(binary.licenseKey, base.binary.licenseKey);
 
   return {
+    schemaVersion: SETTINGS_SCHEMA_VERSION,
     appearance: {
       theme: enumValue(appearance.theme, ["system", "light", "dark"], base.appearance.theme),
       language: enumValue(appearance.language, ["system", "zh-CN", "en-US"], base.appearance.language),
       density: enumValue(appearance.density, ["compact", "comfortable"], base.appearance.density),
       uiFontFamily: normalizeUiFontFamily(appearance.uiFontFamily),
       monoFontFamily: stringValue(appearance.monoFontFamily, base.appearance.monoFontFamily),
-      baseFontSize: normalizeFontSize(appearance.baseFontSize, 14, 12, 22, base.appearance.baseFontSize),
-      tableFontSize: normalizeFontSize(appearance.tableFontSize, 13, 11, 20, base.appearance.tableFontSize),
-      codeFontSize: normalizeFontSize(appearance.codeFontSize, 12, 11, 20, base.appearance.codeFontSize),
+      baseFontSize: clampNumber(appearance.baseFontSize, 12, 22, base.appearance.baseFontSize),
+      tableFontSize: clampNumber(appearance.tableFontSize, 11, 20, base.appearance.tableFontSize),
+      codeFontSize: clampNumber(appearance.codeFontSize, 11, 20, base.appearance.codeFontSize),
     },
     table: {
       columns: normalizeColumns(table.columns),
@@ -921,6 +932,46 @@ function normalizeXrayUpdateCheck(value: unknown): XrayUpdateCheck | undefined {
   };
 }
 
+/**
+ * Reads settings that were written by some earlier build: the stored row or a backup.
+ *
+ * Old defaults can only be told apart from a choice by where they come from, so this is the one place
+ * that rewrites them. `normalizeSettings` runs on every save and must take the same values literally.
+ */
+export function migrateStoredSettings(stored: Partial<AppSettings> | null | undefined): AppSettings {
+  const input = stored ?? {};
+  const version = Number.isSafeInteger(input.schemaVersion) ? Number(input.schemaVersion) : 0;
+  return normalizeSettings(version < 1 ? migrateLegacyDefaults(input) : input);
+}
+
+function migrateLegacyDefaults(input: Partial<AppSettings>): AppSettingsPatch {
+  const appearance: Partial<AppearanceSettings> = { ...input.appearance };
+  for (const key of Object.keys(LEGACY_FONT_SIZES) as Array<keyof typeof LEGACY_FONT_SIZES>) {
+    if (typeof appearance[key] === "number" && Math.round(appearance[key]) === LEGACY_FONT_SIZES[key]) delete appearance[key];
+  }
+  const columns: unknown = input.table?.columns;
+  if (!Array.isArray(columns)) return { ...input, appearance };
+
+  const column = (id: string) => columns.find((item): item is ProfileColumnConfig => item?.id === id);
+  const ip = column("ip");
+  // Before the exit IP and the proxy shared one column, both were on and the IP one was narrow.
+  const separateProxyColumn =
+    column("proxy")?.visible === true
+    && ip?.visible === true
+    && (ip.width === undefined || ip.width <= LEGACY_IP_COLUMN_MAX_WIDTH);
+  return {
+    ...input,
+    appearance,
+    table: {
+      ...input.table,
+      columns: columns
+        // Dropping both puts them back at their defaults: the IP column shown, the proxy one hidden.
+        .filter((item) => !(separateProxyColumn && (item?.id === "ip" || item?.id === "proxy")))
+        .map((item) => (LEGACY_COLUMN_WIDTHS[item?.id] === item?.width ? { ...item, width: undefined } : item)),
+    },
+  };
+}
+
 export function mergeSettings(current: AppSettings, patch: AppSettingsPatch): AppSettings {
   const desktop: DesktopSettings = {
     ...current.desktop,
@@ -974,7 +1025,6 @@ function normalizeColumns(input: unknown): ProfileColumnConfig[] {
   const known = new Map(DEFAULT_PROFILE_COLUMNS.map((column) => [column.id, column]));
   const incoming = Array.isArray(input) ? input : [];
   const byId = new Map<string, Partial<ProfileColumnConfig>>();
-  let looksLikeOldProxyIpDefault = false;
 
   for (const item of incoming) {
     if (!item || typeof item !== "object") continue;
@@ -983,56 +1033,18 @@ function normalizeColumns(input: unknown): ProfileColumnConfig[] {
     byId.set(column.id, column);
   }
 
-  const incomingProxy = byId.get("proxy");
-  const incomingIp = byId.get("ip");
-  const incomingStatus = byId.get("status");
-  const incomingMode = byId.get("mode");
-  const incomingUpdatedAt = byId.get("updatedAt");
-  looksLikeOldProxyIpDefault =
-    incomingProxy?.visible === true
-    && incomingIp?.visible === true
-    && (incomingIp.width === undefined || incomingIp.width <= 112);
-  const looksLikeOldStatusDefault =
-    incomingStatus?.width === undefined || incomingStatus.width === LEGACY_STATUS_DEFAULT_WIDTH;
-  const looksLikeOldModeDefault =
-    incomingMode?.width === undefined || incomingMode.width === LEGACY_MODE_DEFAULT_WIDTH;
-  const looksLikeOldUpdatedAtDefault =
-    incomingUpdatedAt?.width === undefined || incomingUpdatedAt.width === LEGACY_UPDATED_AT_DEFAULT_WIDTH;
-
   const normalized = DEFAULT_PROFILE_COLUMNS.map((fallback) => {
     const column = byId.get(fallback.id);
-    const width =
-      fallback.id === "select"
-        ? 46
-        : (fallback.id === "ip" || fallback.id === "proxy") && looksLikeOldProxyIpDefault
-          ? fallback.width
-        : fallback.id === "status" && looksLikeOldStatusDefault
-          ? fallback.width
-        : fallback.id === "mode" && looksLikeOldModeDefault
-          ? fallback.width
-        : fallback.id === "updatedAt" && looksLikeOldUpdatedAtDefault
-          ? fallback.width
-        : typeof column?.width === "number" && Number.isFinite(column.width)
-          ? normalizeColumnWidth(fallback.id, column.width)
-          : fallback.width;
+    const pinned = fallback.id === "select" || fallback.id === "actions";
     return {
       id: fallback.id,
-      visible:
-        fallback.id === "select" || fallback.id === "actions"
-          ? true
-          : fallback.id === "proxy" && looksLikeOldProxyIpDefault
-          ? false
-          : typeof column?.visible === "boolean"
-            ? column.visible
-            : fallback.visible,
-      width,
+      visible: pinned ? true : typeof column?.visible === "boolean" ? column.visible : fallback.visible,
+      width:
+        fallback.id !== "select" && typeof column?.width === "number" && Number.isFinite(column.width)
+          ? normalizeColumnWidth(fallback.id, column.width)
+          : fallback.width,
       order:
-        (fallback.id === "ip" || fallback.id === "proxy") && looksLikeOldProxyIpDefault
-          ? fallback.order
-        : fallback.id === "select" || fallback.id === "actions"
-          ? fallback.order
-        :
-        typeof column?.order === "number" && Number.isFinite(column.order)
+        !pinned && typeof column?.order === "number" && Number.isFinite(column.order)
           ? Math.round(column.order)
           : fallback.order,
     };
@@ -1286,13 +1298,6 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
   return Math.round(Math.min(max, Math.max(min, value)));
 }
-
-function normalizeFontSize(value: unknown, oldDefault: number, min: number, max: number, fallback: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  if (Math.round(value) === oldDefault) return fallback;
-  return clampNumber(value, min, max, fallback);
-}
-
 
 function normalizeCustomEnvVars(value: unknown): BrowserCoreEnvVarSetting[] {
   if (!Array.isArray(value)) return [];

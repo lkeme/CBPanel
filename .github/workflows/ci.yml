@@ -64,3 +64,55 @@ jobs:
 
       - name: Bundle baseline
         run: npm run bundle:baseline
+
+  posix:
+    name: Test on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # The build dependencies of release.yml, without the packaging tools.
+      - name: Install Tauri Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libayatana-appindicator3-dev \
+            libgtk-3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libwebkit2gtk-4.1-dev \
+            libxdo-dev
+
+      - name: Check desktop Rust crate
+        run: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets
+
+      - name: Test desktop Rust crate
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked
+
+      # The default macOS temp directory is behind a symbolic link, which the data directory checks refuse.
+      - name: Use a real temp directory
+        if: runner.os == 'macOS'
+        run: echo "TMPDIR=/private/tmp" >> "${GITHUB_ENV}"
+
+      - name: Test
+        run: npm test

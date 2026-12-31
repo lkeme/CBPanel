@@ -5,6 +5,7 @@ import { performance } from "node:perf_hooks";
 import type { Browser, BrowserContext } from "playwright-core";
 import {
   type BrowserProfile,
+  type LaunchPreview,
   type ProfilePreflightEnvironment,
   type ProfilePreflightReport,
   type ProfilePreflightXrayEngine,
@@ -19,18 +20,25 @@ import {
 } from "../../src/shared/profile";
 import type { BrowserEnvironment, NetworkCheckResult } from "../../src/shared/entities";
 import { networkCheckSummaryText } from "../../src/shared/networkCheckDisplay";
+import { assertProxyNotRemoved } from "../../src/shared/proxyRemoval";
 import { buildWatermarkScript } from "../../src/shared/watermark";
 import { buildVoicesScript, voicesSeed } from "../../src/shared/voices";
 import type { BrowserCoreTier } from "../../src/shared/browserCore";
 import { normalizeSettings, type AppSettings, type RuntimePlatform } from "../../src/shared/settings";
 import type { ExtensionLaunchRegistration, ExtensionService } from "./extensionService";
+import { browserExitEvent, contextCloseAttempts, watchLastPageClosed } from "./browserContextLifecycle";
+import { buildRegistrationPreflightArgs, explicitLaunchGeo, type RegistrationPreflightArgsInput } from "./chromiumLaunchArgs";
 import { applyGithubMirrorFetch } from "./githubMirrorFetch";
 import { checkRequiredFonts, effectiveFontPersona } from "./hostDiagnostics";
 import { GithubMirrorProbeService } from "./githubMirrorProbeService";
+import { launchedIdentity, PERSISTENT_SEED_FILE, readPersistentSeed } from "./profileIdentitySeed";
 
 type RuntimeHandle = {
   close: () => Promise<void>;
-  /** A close attempt that does not reuse an earlier idempotent wrapper's promise. */
+  /**
+   * The close attempt a second Stop makes after the first was never confirmed. It must settle only when
+   * the browser has exited. Without one, the retry waits for the first attempt or repeats a failed one.
+   */
   restartClose?: () => Promise<void>;
   pageUrl: () => string | undefined;
   ready: Promise<RuntimeReady>;
@@ -90,6 +98,8 @@ export type SessionXrayBridge = {
     profile: BrowserProfile,
     ownerId: string,
     onEvent: (level: SessionEventLevel, message: string, detail?: string) => void,
+    /** Aborted when the launch is stopped, so an engine that is still starting goes away with it. */
+    signal: AbortSignal,
   ) => Promise<SessionXrayHandle>;
   preflight: (profile: BrowserProfile) => Promise<ProfilePreflightXrayEngine>;
 };
@@ -116,6 +126,7 @@ type RunningSession = SessionSummary & {
 // repository.close() and orphaning browsers that were about to exit.
 const SESSION_CLOSE_TIMEOUT_MS = 6_000;
 const SESSION_FORMAL_LAUNCH_TIMEOUT_MS = 60_000;
+const SESSION_LAST_PAGE_GRACE_MS = 5_000;
 const EXTENSION_REGISTRATION_MIGRATION_TIMEOUT_MS = 15_000;
 const EXTENSION_PAGE_RECOVERY_TIMEOUT_MS = 5_000;
 const EXTENSION_REGISTRATION_PREFLIGHT_TIMEOUT_MS = 15_000;
@@ -123,11 +134,6 @@ const EXTENSION_REGISTRATION_PREFLIGHT_LAUNCH_GRACE_MS = 1_000;
 const EXTENSION_REGISTRATION_PREFLIGHT_CLOSE_GRACE_MS = 3_000;
 const CANCELLED_LAUNCH_REQUEST_TTL_MS = 10 * 60_000;
 const MAX_CANCELLED_LAUNCH_REQUESTS = 2_048;
-/**
- * The per-profile identity file the wrapper writes on the first launch of a persistent profile and
- * reuses on every later one (README: delete it and the next launch picks a new seed).
- */
-const PERSISTENT_SEED_FILE = ".cloakbrowser-seed";
 
 type BrowserCoreRuntimeInfo = {
   installed: boolean;
@@ -168,15 +174,18 @@ type GeoipDatabaseInitializer = {
     onProgress?: (receivedBytes: number) => void;
   }) => Promise<unknown>;
   isPresent: () => Promise<boolean>;
+  /** The timezone and locale a `geoip: true` launch derives for an exit IP, read from the same database. */
+  lookup?: (ip: string) => Promise<{ timezone: string; locale: string }>;
 };
 
-type CloakBrowserModule = {
+export type CloakBrowserModule = {
   launch: (options?: Parameters<typeof import("cloakbrowser")["launch"]>[0]) => Promise<Browser>;
   launchPersistentContext: (options: Parameters<typeof import("cloakbrowser")["launchPersistentContext"]>[0]) => Promise<BrowserContext>;
   launchContext: (options?: Parameters<typeof import("cloakbrowser")["launchContext"]>[0]) => Promise<BrowserContext>;
   // 0.7.1: reports the denial recorded for this launch without making a browser call. Optional so the
   // test doubles that only stand in for the launch functions stay valid.
   licenseDenial?: typeof import("cloakbrowser")["licenseDenial"];
+  getDefaultStealthArgs: typeof import("cloakbrowser")["getDefaultStealthArgs"];
 };
 
 /** Reads the denial a launch recorded; 0.7.1 exposes this through cloakbrowser's `licenseDenial()`. */
@@ -292,7 +301,13 @@ export class SessionService {
   }
 
   async preflight(profile: BrowserProfile): Promise<ProfilePreflightReport> {
-    const resolved = await this.resolveRuntimeProfile(profile, { install: false });
+    // A check must not swap the extension files a browser has open: it reports what the next launch loads.
+    const runtimeInUse = this.profileIdsHoldingRuntime().has(profile.id);
+    const resolved = await this.resolveRuntimeProfile(profile, {
+      install: false,
+      allowRuntimeReplacement: !runtimeInUse,
+      keepExistingRuntime: runtimeInUse,
+    });
     return preflightProfile(
       resolved.profile,
       await this.buildPreflightEnvironment(resolved.profile, resolved.extensionErrors, resolved.extensionWarnings),
@@ -361,6 +376,9 @@ export class SessionService {
 
     let formalLaunchStarted = false;
     try {
+      // First of all: nothing may be installed, checked or started for an environment whose proxy was
+      // taken away, because every later step would treat it as one without a proxy.
+      assertProxyNotRemoved(profile.proxy);
       const resolved = await this.resolveRuntimeProfile(profile, {
         install: true,
         allowRuntimeReplacement: !previousCloseUnconfirmed,
@@ -401,11 +419,14 @@ export class SessionService {
       // proxy on the loopback, so the check measures the very path the browser will use.
       let launchProfile = runtimeProfile;
       if (this.options.xray && await this.options.xray.isRequired(runtimeProfile)) {
+        const engineStart = new AbortController();
+        const removeListener = session.launchInterruption.onInterrupt(() => engineStart.abort());
         const handle = await this.options.xray.start(
           runtimeProfile,
           profile.id,
           (level, message, detail) => pushSessionEvent(session, level, message, detail),
-        );
+          engineStart.signal,
+        ).finally(removeListener);
         session.xrayHandle = handle;
         if (!this.isCurrentLaunching(session)) {
           await this.releaseSessionXray(session);
@@ -437,11 +458,13 @@ export class SessionService {
       pushSessionEvent(session, "info", "启动计划已生成", `${session.launch.runtimeLauncher} -> ${session.launch.sdkLauncher}`);
       if (resolved.extensionRegistrations.some((registration) => registration.migrationRequired)) {
         if (!this.isCurrentLaunching(session)) return publicSession(session);
+        // The proxied profile: this browser opens the environment's own data and must leave the same way.
         await this.preflightPendingExtensionRegistrations(
-          runtimeProfile,
+          launchProfile,
           session,
           binary,
           resolved.extensionRegistrations,
+          networkCheck?.ip,
         );
         // A restore/import or shutdown can be queued while the isolated preflight owns the profile.
         // Recheck before the formal extension-enabled browser is created.
@@ -650,6 +673,10 @@ export class SessionService {
     return SESSION_CLOSE_TIMEOUT_MS;
   }
 
+  protected lastPageGraceMs(): number {
+    return SESSION_LAST_PAGE_GRACE_MS;
+  }
+
   protected formalLaunchTimeoutMs(): number {
     return SESSION_FORMAL_LAUNCH_TIMEOUT_MS;
   }
@@ -705,11 +732,9 @@ export class SessionService {
   private publishRuntimeHandle(session: RunningSession, runtime: RuntimeHandle): RuntimeHandle {
     const published: RuntimeHandle = {
       ...runtime,
+      // Shared so the panel stop, the browser's own exit and a failed-launch cleanup never close twice; an
+      // explicit retry after a timed-out stop is the one caller that needs `restartClose`.
       close: idempotentAsync(runtime.close),
-      // The same underlying handle, away from the idempotent wrapper. `close` must stay shared so the
-      // panel stop, the browser's own exit and a failed-launch cleanup never close twice; an explicit
-      // retry after a timed-out stop is the one caller that needs a new attempt.
-      restartClose: () => runtime.close(),
     };
     if (this.isCurrentSession(session) && (session.status === "launching" || session.status === "stopping")) {
       session.runtime = published;
@@ -997,7 +1022,7 @@ export class SessionService {
 
   private async resolveRuntimeProfile(
     profile: BrowserProfile,
-    options: { install: boolean; allowRuntimeReplacement?: boolean },
+    options: { install: boolean; allowRuntimeReplacement?: boolean; keepExistingRuntime?: boolean },
   ): Promise<{
     profile: BrowserProfile;
     extensionErrors: Array<{ name: string; detail: string }>;
@@ -1015,6 +1040,7 @@ export class SessionService {
     try {
       const ensured = await this.options.extensionService.ensureExtensionsInstalled(profile.id, {
         allowRuntimeReplacement: options.allowRuntimeReplacement,
+        keepExistingRuntime: options.keepExistingRuntime,
       });
       return {
         profile: {
@@ -1193,6 +1219,13 @@ export class SessionService {
     if (typeof source.on === "function") source.on(eventName, onClosed);
   }
 
+  /** Ends a session whose browser is still running after the user closed its last window. */
+  private async stopWindowlessSession(session: RunningSession): Promise<void> {
+    if (!this.isCurrentSession(session) || session.status !== "running") return;
+    pushSessionEvent(session, "info", "浏览器窗口已关闭", "最后一个窗口关闭后浏览器仍在后台运行，正在结束会话");
+    await this.stopProfile(session.profileId);
+  }
+
   protected registrationPreflightTimeoutMs(): number {
     return EXTENSION_REGISTRATION_PREFLIGHT_TIMEOUT_MS;
   }
@@ -1217,15 +1250,26 @@ export class SessionService {
     session: RunningSession,
     binary: BrowserCoreRuntimeInfo,
     registrations: ExtensionLaunchRegistration[],
+    exitIp?: string,
   ): Promise<void> {
     const pending = registrations.filter((registration) => registration.migrationRequired);
     if (pending.length === 0) return;
     if (!this.isCurrentLaunching(session)) return;
     const timeoutMs = this.registrationPreflightTimeoutMs();
+    const userDataDir = this.profileDataDir(profile);
     const options = buildExtensionRegistrationPreflightLaunchOptions(
-      this.profileDataDir(profile),
+      userDataDir,
       binary.binaryPath,
       timeoutMs,
+      {
+        launchOptions: await this.withLaunchGeo(
+          buildLaunchPreview(profile, userDataDir, browserVersionLaunchHints(binary.version)).options,
+          session,
+          exitIp,
+        ),
+        wrapperArgs: (await this.loadBrowserModule()).getDefaultStealthArgs(),
+        storedSeed: await readPersistentSeed(userDataDir),
+      },
     );
     pushSessionEvent(session, "info", "准备扩展注册迁移", `${pending.length} extension(s)`);
     if (!this.isCurrentLaunching(session)) return;
@@ -1397,6 +1441,30 @@ export class SessionService {
     pushSessionEvent(session, "info", "扩展注册预迁移完成");
   }
 
+  /**
+   * Fills in the timezone and locale the wrapper derives from the proxy's exit IP inside a `geoip: true`
+   * launch, for the browser that runs before that launch. Without them its extension workers would report
+   * the host's own through the environment's proxy. An environment without a proxy has no checked exit
+   * IP and keeps the host's values, which belong to the address it leaves from.
+   */
+  private async withLaunchGeo(
+    options: LaunchPreview["options"],
+    session: RunningSession,
+    exitIp: string | undefined,
+  ): Promise<LaunchPreview["options"]> {
+    const lookup = this.options.geoipDatabase?.lookup;
+    if (!options.geoip || !lookup || !exitIp) return options;
+    const explicit = explicitLaunchGeo(options);
+    if (explicit.timezone && explicit.locale) return { ...options, ...explicit };
+    try {
+      return { ...options, ...await lookup(exitIp), ...explicit };
+    } catch (error) {
+      // Not a launch failure of its own: the wrapper resolves this again and refuses the launch if it must.
+      pushSessionEvent(session, "warn", "扩展注册迁移未取得 GeoIP 时区与语言", errorMessage(error));
+      return { ...options, ...explicit };
+    }
+  }
+
   protected async startRuntime(
     profile: BrowserProfile,
     session: RunningSession,
@@ -1406,6 +1474,11 @@ export class SessionService {
     return this.startPlaywrightContextRuntime(profile, session, binary, registrations);
   }
 
+  /** A seam for tests: the launcher path runs against a fake context without a Chromium binary. */
+  protected async loadBrowserModule(): Promise<CloakBrowserModule> {
+    return await loadCloakBrowser();
+  }
+
   private async startPlaywrightContextRuntime(
     profile: BrowserProfile,
     session: RunningSession,
@@ -1413,7 +1486,7 @@ export class SessionService {
     registrations: ExtensionLaunchRegistration[],
   ): Promise<RuntimeHandle> {
     await this.applyGithubMirrorFetch();
-    const runtime = await loadCloakBrowser();
+    const runtime = await this.loadBrowserModule();
     const preview = buildLaunchPreview(profile, this.profileDataDir(profile), browserVersionLaunchHints(binary.version));
     pushSessionEvent(session, "info", "调用 Playwright Context 启动器", preview.launcher);
     this.assertGenerationMaySpawn(session);
@@ -1425,10 +1498,14 @@ export class SessionService {
         : await runtime.launchContext(preview.options as unknown as Parameters<CloakBrowserModule["launchContext"]>[0]);
 
     if (!context) throw new Error("CloakBrowser 未返回 BrowserContext");
-    this.watchExternalClose(session, context, "close", () => runtime.licenseDenial?.(context));
-    await applyPlaywrightInitScripts(context, profile);
+    const exit = browserExitEvent(context, profile.mode);
+    this.watchExternalClose(session, exit.target, exit.event, () => runtime.licenseDenial?.(context));
     let page: ReturnType<BrowserContext["pages"]>[number] | undefined;
+    // Everything that can fail once the browser runs belongs in here: the handle below is what a failed
+    // launch closes the browser with.
     const ready = (async (): Promise<RuntimeReady> => {
+      const identity = await launchedIdentity(profile, this.profileDataDir(profile));
+      await applyPlaywrightInitScripts(context, profile, identity);
       const registrationBrowser = playwrightRegistrationMigrationBrowser(context);
       await this.migrateExtensionRegistrations(
         registrationBrowser,
@@ -1450,9 +1527,17 @@ export class SessionService {
       return { warning };
     })();
     ready.catch(() => undefined);
+    // Another DevTools client may close every page and open the next one whenever it likes, so a profile
+    // that opens a debugging port keeps its browser until someone stops it.
+    if (!exposesRemoteDebugging(profile)) {
+      void ready.then(() => watchLastPageClosed(context, {
+        graceMs: this.lastPageGraceMs(),
+        onEmpty: () => void this.stopWindowlessSession(session),
+      })).catch(() => undefined);
+    }
 
     return {
-      close: () => context.close(),
+      ...contextCloseAttempts(context),
       pageUrl: () => page?.url(),
       ready,
     };
@@ -1485,21 +1570,13 @@ export function buildExtensionRegistrationPreflightLaunchOptions(
   userDataDir: string,
   executablePath: string,
   timeoutMs = EXTENSION_REGISTRATION_PREFLIGHT_TIMEOUT_MS,
+  launch: Omit<RegistrationPreflightArgsInput, "userDataDir"> = {},
 ): ExtensionRegistrationPreflightLaunchOptions {
   const resolvedUserDataDir = path.resolve(userDataDir);
   return {
     userDataDir: resolvedUserDataDir,
     executablePath,
-    args: [
-      `--user-data-dir=${resolvedUserDataDir}`,
-      "--remote-debugging-address=127.0.0.1",
-      "--remote-debugging-port=0",
-      "--disable-extensions",
-      "--headless=new",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "about:blank",
-    ],
+    args: buildRegistrationPreflightArgs({ ...launch, userDataDir: resolvedUserDataDir }),
     timeout: Math.max(1, timeoutMs),
     spawnOptions: {
       windowsHide: true,
@@ -2751,6 +2828,10 @@ async function loadCloakBrowser(): Promise<CloakBrowserModule> {
   return await import("cloakbrowser");
 }
 
+function exposesRemoteDebugging(profile: BrowserProfile): boolean {
+  return profile.runtime.extraArgs.some((arg) => /^--remote-debugging-(port|address|socket-name)(=|$)/.test(arg.trim()));
+}
+
 function createLaunchInterruption(): LaunchInterruption {
   let settled = false;
   let resolvePromise!: () => void;
@@ -2999,18 +3080,18 @@ export async function getOrCreatePlaywrightPage(context: Pick<BrowserContext, "p
  * Every caller-side init script the panel installs after a launch: the watermark and the voices
  * shaping. An empty entry means its feature is off, and the caller must then not touch the injection
  * API at all — even an empty init script is an observable surface. The order matches the generated
- * launch snippet, which mirrors these calls one for one.
+ * launch snippet, which mirrors these calls one for one. `identity` is `launchedIdentity()`.
  *
  * Exported for tests: the injection decision is asserted without a CloakBrowser binary, which the
  * launcher method itself needs (see `applyPlaywrightInitScripts`).
  */
-export function initScriptsForProfile(profile: BrowserProfile): string[] {
+export function initScriptsForProfile(profile: BrowserProfile, identity: string): string[] {
   return [
     buildWatermarkScript(profile.name, profile.runtime.watermark),
     buildVoicesScript(
-      voicesSeed(profile.fingerprint.seed, profile.id),
+      voicesSeed(identity, profile.id),
       profile.fingerprint.locale,
-      profile.runtime.voices,
+      profile.runtime.voiceSubset === true,
     ),
   ].filter(Boolean);
 }
@@ -3027,8 +3108,9 @@ export function initScriptsForProfile(profile: BrowserProfile): string[] {
 export async function applyPlaywrightInitScripts(
   context: Pick<BrowserContext, "addInitScript">,
   profile: BrowserProfile,
+  identity: string,
 ): Promise<void> {
-  for (const script of initScriptsForProfile(profile)) await context.addInitScript(script);
+  for (const script of initScriptsForProfile(profile, identity)) await context.addInitScript(script);
 }
 
 function selectSafeStartPage<Page extends { url: () => string }>(pages: Page[]): Page | undefined {

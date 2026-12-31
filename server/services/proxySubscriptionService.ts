@@ -1,17 +1,21 @@
 import type {
-  BrowserEnvironment,
   ProxyEntity,
   ProxyImportResult,
   ProxySubscriptionEntity,
   ProxySubscriptionRefreshResult,
 } from "../../src/shared/entities";
 import { clashYamlToShareLinks } from "../../src/shared/clash";
+import type { ProxySubscriptionPlan, ProxySubscriptionPlanResult } from "../storage/types";
 import {
   type SubscriptionTextKind,
   classifySubscriptionText,
+  decodeBase64Content,
   maskXrayShareLink,
   parseXrayShareLink,
   proxyNodeIdentity,
+  type XrayUnsupportedReason,
+  xrayUnsupportedMessage,
+  xrayUnsupportedReason,
 } from "../../src/shared/xray";
 
 /**
@@ -21,8 +25,9 @@ import {
  * address and makes the members match what it lists now: nodes that appeared are created, nodes
  * that vanished are deleted, nodes still listed are kept (renamed if only their remark changed).
  * Two rules protect the user's own work:
- *   - matching connection identities keep their IDs and bindings. A removed or replaced identity
- *     loses its references before deletion, even if a new node has the same display name;
+ *   - matching connection identities keep their IDs and bindings. A removed or replaced identity is
+ *     deleted even if a new node has the same display name, and an environment bound to it is blocked
+ *     from launching rather than switched to a direct connection;
  *   - a standalone proxy is never touched: a node that already exists outside the subscription is
  *     skipped rather than duplicated or adopted (the one exception is an entry the plain import of
  *     the same address created earlier, which a newly remembered subscription takes over).
@@ -31,15 +36,13 @@ import {
 export interface ProxySubscriptionRepository {
   listProxies(options?: { includeSecrets?: boolean }): Promise<ProxyEntity[]>;
   createProxy(input: Partial<ProxyEntity>): Promise<ProxyEntity>;
-  updateProxy(id: string, patch: Partial<ProxyEntity>): Promise<ProxyEntity>;
-  replaceProxyReferences(id: string): Promise<BrowserEnvironment[]>;
-  deleteProxy(id: string): Promise<void>;
   listProxyUsage(): Promise<Map<string, { environmentIds: string[]; chainedProxyIds: string[] }>>;
   listProxySubscriptions(options?: { includeSecrets?: boolean }): Promise<ProxySubscriptionEntity[]>;
   getProxySubscription(id: string, options?: { includeSecrets?: boolean }): Promise<ProxySubscriptionEntity | undefined>;
   createProxySubscription(input: Partial<ProxySubscriptionEntity>): Promise<ProxySubscriptionEntity>;
   updateProxySubscription(id: string, patch: Partial<ProxySubscriptionEntity>): Promise<ProxySubscriptionEntity>;
   saveProxySubscriptionRefresh(id: string, result: ProxySubscriptionRefreshResult): Promise<ProxySubscriptionEntity>;
+  applyProxySubscriptionPlan(id: string, plan: ProxySubscriptionPlan): Promise<ProxySubscriptionPlanResult>;
   deleteProxySubscription(id: string, options: { proxies: "keep" | "delete" }): Promise<{ detached: string[]; deleted: string[] }>;
 }
 
@@ -59,23 +62,34 @@ export interface ProxySubscriptionRefreshOutcome {
 // Enough failures to see the pattern, not enough to bury the summary.
 export const PROXY_IMPORT_FAILURE_LIMIT = 20;
 const SUBSCRIPTION_FETCH_TIMEOUT_MS = 20_000;
+const SUBSCRIPTION_READ_ATTEMPTS = 3;
 const SUBSCRIPTION_BODY_LIMIT = 4 * 1024 * 1024;
 const SCHEDULER_INTERVAL_MS = 5 * 60_000;
 const SCHEDULER_INITIAL_DELAY_MS = 20_000;
 
-type ParsedNode = { link: string; key: string; input: Partial<ProxyEntity> };
+type ParsedNode = {
+  link: string;
+  key: string;
+  input: Partial<ProxyEntity>;
+  unsupported?: XrayUnsupportedReason;
+  insecureIgnored?: boolean;
+};
 
 /** Everything one pass over a body did, before it is shaped into an import or a refresh result. */
 type ApplyOutcome = {
   imported: ProxyEntity[];
   memberOrder: string[];
-  failures: Array<{ link: string; error: string }>;
+  failures: ProxyImportResult["failed"];
+  /** Listed nodes the engine cannot run. Not stored, but understood: they say nothing about the rest of the feed. */
+  unsupported: ProxyImportResult["failed"];
   kept: number;
   removed: number;
   detached: number;
   skipped: number;
   filtered: number;
   adopted: number;
+  /** Stored nodes that ask for a skipped certificate verification they will not get. */
+  insecureIgnored: number;
   total: number;
   /** Incomplete feeds cannot establish which members have gone away. */
   removalSkipped: boolean;
@@ -98,6 +112,7 @@ export class ProxySubscriptionService {
   private readonly fetchBody: (url: string) => Promise<string>;
   private readonly now: () => Date;
   private readonly log: (message: string) => void;
+  private readonly engineInstalled: () => Promise<boolean>;
   private timer: NodeJS.Timeout | undefined;
   private schedulerRun: Promise<void> | undefined;
   /** One refresh per subscription at a time; a manual click during the scheduler's pass joins it. */
@@ -108,11 +123,14 @@ export class ProxySubscriptionService {
     fetchBody?: (url: string) => Promise<string>;
     now?: () => Date;
     log?: (message: string) => void;
+    /** Whether an entry that needs the Xray engine could run; without it a native proxy stays native. */
+    engineInstalled?: () => Promise<boolean>;
   }) {
     this.repository = options.repository;
     this.fetchBody = options.fetchBody ?? fetchSubscriptionBody;
     this.now = options.now ?? (() => new Date());
     this.log = options.log ?? ((message) => console.warn(message));
+    this.engineInstalled = options.engineInstalled ?? (async () => false);
   }
 
   /** Pasted share links, a base64 node list or a Clash/mihomo YAML, as standalone library entries. */
@@ -138,6 +156,7 @@ export class ProxySubscriptionService {
 
     let subscription = (await this.repository.listProxySubscriptions({ includeSecrets: true })).find((item) => item.url === address);
     if (!subscription) {
+      assertUsableNodes(parsed);
       subscription = await this.repository.createProxySubscription({ ...options.remember, url: address });
     }
     const outcome = await this.applyParsedBody(parsed, { sourceUrl: address, subscription });
@@ -152,6 +171,7 @@ export class ProxySubscriptionService {
     const address = validateSubscriptionUrl(typeof input.url === "string" ? input.url : "");
     const body = await this.fetchBody(address);
     const parsed = this.parseBody(body, { sourceUrl: address });
+    assertUsableNodes(parsed);
     const subscription = await this.repository.createProxySubscription({ ...input, url: address });
     const outcome = await this.applyParsedBody(parsed, { sourceUrl: address, subscription });
     const result = refreshResultFrom(outcome, this.now());
@@ -221,11 +241,10 @@ export class ProxySubscriptionService {
   }
 
   private async refreshNow(id: string): Promise<ProxySubscriptionRefreshOutcome> {
-    const subscription = await this.repository.getProxySubscription(id, { includeSecrets: true });
-    if (!subscription) throw Object.assign(new Error("订阅不存在"), { status: 404 });
+    let subscription: ProxySubscriptionEntity;
     let body: string;
     try {
-      body = await this.fetchBody(subscription.url);
+      ({ subscription, body } = await this.downloadSubscription(id));
     } catch (error) {
       const result: ProxySubscriptionRefreshResult = { ...emptyRefreshResult(this.now()), ok: false, error: (error as Error).message };
       await this.repository.saveProxySubscriptionRefresh(id, result);
@@ -242,6 +261,29 @@ export class ProxySubscriptionService {
     const result = refreshResultFrom(outcome, this.now());
     const saved = await this.repository.saveProxySubscriptionRefresh(id, result);
     return { subscription: saved, result };
+  }
+
+  /**
+   * The subscription and what its address lists. A download can take long enough for the user to edit
+   * or delete the subscription, so it is read again afterwards: the current keywords apply, a new
+   * address is downloaded instead, and a deleted subscription has nothing left to update.
+   */
+  private async downloadSubscription(id: string): Promise<{ subscription: ProxySubscriptionEntity; body: string }> {
+    let subscription = await this.readSubscription(id);
+    for (let attempt = 1; ; attempt += 1) {
+      const { url } = subscription;
+      const download = await this.fetchBody(url).then((body) => ({ body }), (error: unknown) => ({ error }));
+      subscription = await this.readSubscription(id);
+      if (subscription.url !== url && attempt < SUBSCRIPTION_READ_ATTEMPTS) continue;
+      if ("error" in download) throw download.error;
+      return { subscription, body: download.body };
+    }
+  }
+
+  private async readSubscription(id: string): Promise<ProxySubscriptionEntity> {
+    const subscription = await this.repository.getProxySubscription(id, { includeSecrets: true });
+    if (!subscription) throw Object.assign(new Error("订阅不存在"), { status: 404 });
+    return subscription;
   }
 
   private async applySubscriptionBody(
@@ -282,7 +324,7 @@ export class ProxySubscriptionService {
       links = classification.links;
       total = links.length;
     } else if (classification.kind === "clash-yaml") {
-      const conversion = clashYamlToShareLinks(text);
+      const conversion = clashYamlToShareLinks(classification.decodedFromBase64 ? decodeBase64Content(text) : text);
       if (conversion.total === 0 && conversion.providerCount > 0) {
         throw Object.assign(
           new Error("该订阅只包含 proxy-providers（远程节点集合），没有 proxies 节点。请在客户端中展开订阅后导出，或改用节点列表格式的订阅地址。"),
@@ -300,28 +342,15 @@ export class ProxySubscriptionService {
     const nodes: ParsedNode[] = [];
     for (const link of links) {
       try {
-        const input = proxyInputFromShareLink(link, options.sourceUrl);
-        nodes.push({ link, key: proxyNodeIdentity(inputIdentity(input)), input });
+        const { input, unsupported, insecureIgnored } = proxyInputFromShareLink(link, options.sourceUrl);
+        nodes.push({ link, key: proxyNodeIdentity(inputIdentity(input)), input, unsupported, insecureIgnored });
       } catch (error) {
         failures.push({ link: describeUnusableLine(link), error: (error as Error).message });
       }
     }
-    if (nodes.length === 0) {
-      // Not one usable node: that is one fact about the body, not hundreds of facts about its lines.
-      const sample = failures[0];
-      throw Object.assign(
-        new Error(
-          `共 ${total} 个节点，没有任何一个可用${sample ? `（例如 ${sample.link}：${sample.error}）` : ""}。`
-          + "支持 vmess://、vless://、trojan://、ss://、hysteria2://、socks://、http:// 分享链接、base64 节点列表，以及 Clash/mihomo YAML。",
-        ),
-        {
-          status: 400,
-          code: "PROXY_IMPORT_UNRECOGNIZED",
-          params: { total, ...(sample ? { sample: sample.link, sampleError: sample.error } : {}) },
-        },
-      );
-    }
-    return { nodes, failures, total };
+    const parsed = { nodes, failures, total };
+    if (nodes.length === 0) assertUsableNodes(parsed);
+    return parsed;
   }
 
   /**
@@ -339,8 +368,8 @@ export class ProxySubscriptionService {
     });
     const filtered = parsed.nodes.length - nodes.length;
     const outcome: ApplyOutcome = {
-      imported: [], memberOrder: [], failures, kept: 0, removed: 0, detached: 0, skipped: 0,
-      filtered, adopted: 0, total, removalSkipped: false,
+      imported: [], memberOrder: [], failures, unsupported: [], kept: 0, removed: 0, detached: 0, skipped: 0,
+      filtered, adopted: 0, insecureIgnored: 0, total, removalSkipped: false,
     };
     const subscriptionId = options.subscription?.id ?? "";
     const all = await this.repository.listProxies({ includeSecrets: true });
@@ -351,23 +380,36 @@ export class ProxySubscriptionService {
     const members = subscriptionId ? all.filter((proxy) => proxy.subscriptionId === subscriptionId) : [];
     const activeMemberIds = new Set(members.map((member) => member.id));
     const memberByKey = new Map(members.map((member) => [proxyNodeIdentity(member), member]));
+    const listedKeys = new Set(nodes.map((node) => node.key));
+    const relinked = members.length ? looselyMatchedMembers(members, nodes, listedKeys) : new Map<string, ProxyEntity>();
     const othersByKey = new Map<string, ProxyEntity>();
     for (const proxy of all) {
       if (activeMemberIds.has(proxy.id)) continue;
       const key = proxyNodeIdentity(proxy);
       if (!othersByKey.has(key)) othersByKey.set(key, proxy);
     }
+    // A feed of nothing but nodes the engine cannot run is still a usable reading while it lists members:
+    // v1.0.24 stored such nodes, and the feed has to be able to drop them.
+    if (!parsed.nodes.some(({ key }) => memberByKey.has(key) || relinked.has(key))) assertUsableNodes(parsed);
+    const engineInstalled = relinked.size > 0 && await this.engineInstalled();
     const sourceNotes = options.sourceUrl ? [subscriptionNote(options.sourceUrl), `订阅：${options.sourceUrl}`] : [];
 
     const seen = new Set<string>();
+    const plan: ProxySubscriptionPlan = { url: options.subscription?.url ?? "", creates: [], updates: [], removals: [] };
+    const createdNodes: ParsedNode[] = [];
+    // The ids of new members are only known once they are stored, so their place in the feed is kept.
+    const order: Array<string | ParsedNode> = [];
     for (const node of nodes) {
       if (seen.has(node.key)) continue;
       seen.add(node.key);
-      const member = memberByKey.get(node.key);
+      const member = memberByKey.get(node.key) ?? relinked.get(node.key);
       if (member) {
+        seen.add(proxyNodeIdentity(member));
         outcome.kept += 1;
-        outcome.memberOrder.push(member.id);
-        await this.renameKeptMember(member, node);
+        order.push(member.id);
+        if (node.insecureIgnored) outcome.insecureIgnored += 1;
+        const patch = keptMemberPatch(member, node, engineInstalled);
+        if (patch) plan.updates.push({ id: member.id, patch });
         continue;
       }
       const other = othersByKey.get(node.key);
@@ -379,24 +421,50 @@ export class ProxySubscriptionService {
           && !usage.has(other.id)
           && sourceNotes.includes(other.notes);
         if (adoptable) {
-          await this.repository.updateProxy(other.id, { subscriptionId, notes: "" });
-          outcome.memberOrder.push(other.id);
+          plan.updates.push({ id: other.id, patch: { subscriptionId, notes: "" } });
+          order.push(other.id);
           outcome.adopted += 1;
+          if (node.insecureIgnored) outcome.insecureIgnored += 1;
         } else {
           outcome.skipped += 1;
         }
         continue;
       }
-      try {
-        const created = await this.repository.createProxy({
-          ...node.input,
-          ...(subscriptionId ? { subscriptionId, notes: "" } : {}),
-        });
-        outcome.imported.push(created);
-        if (subscriptionId) outcome.memberOrder.push(created.id);
-      } catch (error) {
-        failures.push({ link: describeUnusableLine(node.link), error: (error as Error).message });
+      if (node.unsupported) {
+        outcome.unsupported.push(unsupportedNodeFailure(node));
+        continue;
       }
+      createdNodes.push(node);
+      order.push(node);
+      plan.creates.push(subscriptionId ? { ...node.input, notes: "" } : node.input);
+    }
+    if (subscriptionId && failures.length === 0) {
+      plan.removals = members.filter((member) => !seen.has(proxyNodeIdentity(member))).map((member) => member.id);
+    }
+
+    let created: ProxySubscriptionPlanResult["created"];
+    if (subscriptionId) {
+      const applied = await this.repository.applyProxySubscriptionPlan(subscriptionId, plan);
+      created = applied.created;
+      outcome.removed = applied.removed;
+      outcome.detached = applied.detached;
+    } else {
+      created = [];
+      for (const input of plan.creates) created.push(await this.repository.createProxy(input).catch((error: Error) => error));
+    }
+    const createdIds = new Map<ParsedNode, string>();
+    created.forEach((result, index) => {
+      const node = createdNodes[index];
+      if (result instanceof Error) {
+        failures.push({ link: describeUnusableLine(node.link), error: result.message });
+        return;
+      }
+      outcome.imported.push(result);
+      if (node.insecureIgnored) outcome.insecureIgnored += 1;
+      createdIds.set(node, result.id);
+    });
+    if (subscriptionId) {
+      outcome.memberOrder = order.flatMap((entry) => (typeof entry === "string" ? entry : createdIds.get(entry)) ?? []);
     }
 
     // A partial feed cannot prove a member is gone. A clean feed whose nodes all matched
@@ -409,33 +477,83 @@ export class ProxySubscriptionService {
       for (const id of options.subscription?.lastRefresh?.memberOrder ?? []) {
         if (activeMemberIds.delete(id)) outcome.memberOrder.push(id);
       }
-      return outcome;
-    }
-    for (const member of members) {
-      if (seen.has(proxyNodeIdentity(member))) continue;
-      const references = usage.get(member.id);
-      // Only environment bindings count as an unbound reference: chain fronts are unwound inside
-      // deleteProxy's clearPreProxyReferences and never held an environment binding.
-      if (references && references.environmentIds.length > 0) {
-        await this.repository.replaceProxyReferences(member.id);
-        outcome.detached += 1;
-      }
-      // Deletion also clears front-proxy references to this node.
-      await this.repository.deleteProxy(member.id);
-      outcome.removed += 1;
     }
     return outcome;
   }
+}
 
-  /** A member whose remark changed keeps its identity but follows the new name, unless the user renamed it. */
-  private async renameKeptMember(member: ProxyEntity, node: ParsedNode): Promise<void> {
-    if (member.scheme !== "xray" || member.shareLink === node.link) return;
-    const previousRemark = member.xrayNode?.remark ?? "";
-    const nextName = typeof node.input.name === "string" ? node.input.name : "";
-    const patch: Partial<ProxyEntity> = { shareLink: node.link };
-    if (nextName && (member.name === previousRemark || member.name === `${member.host}:${member.port}`)) patch.name = nextName;
-    await this.repository.updateProxy(member.id, patch);
+/** One fact about a body without a usable node, not hundreds of facts about its lines. */
+function assertUsableNodes({ nodes, failures, total }: ParsedBody): void {
+  if (nodes.some((node) => !node.unsupported)) return;
+  const sample = nodes[0] ? unsupportedNodeFailure(nodes[0]) : failures[0];
+  throw Object.assign(
+    new Error(
+      `共 ${total} 个节点，没有任何一个可用${sample ? `（例如 ${sample.link}：${sample.error}）` : ""}。`
+      + "支持 vmess://、vless://、trojan://、ss://、hysteria2://、socks://、http:// 分享链接、base64 节点列表，以及 Clash/mihomo YAML。",
+    ),
+    {
+      status: 400,
+      code: "PROXY_IMPORT_UNRECOGNIZED",
+      params: { total, ...(sample ? { sample: sample.link, sampleError: sample.error } : {}) },
+    },
+  );
+}
+
+/**
+ * A member whose remark changed keeps its identity but follows the new name, unless the user renamed it.
+ * A member that runs is never turned into one that cannot: not into a removed transport, and a native
+ * https proxy whose feed now pins the certificate only becomes an xray node when there is an engine.
+ */
+function keptMemberPatch(member: ProxyEntity, node: ParsedNode, engineInstalled: boolean): Partial<ProxyEntity> | undefined {
+  const { scheme = "http", host, port, username, password } = node.input;
+  if (member.scheme !== "xray") {
+    return scheme === "xray" && engineInstalled ? { scheme, shareLink: node.link } : undefined;
   }
+  if (member.shareLink === node.link) return undefined;
+  if (node.unsupported && !xrayUnsupportedReason(member)) return undefined;
+  const previousRemark = member.xrayNode?.remark ?? "";
+  const nextName = typeof node.input.name === "string" ? node.input.name : "";
+  const patch: Partial<ProxyEntity> = scheme === "xray" ? { shareLink: node.link } : { scheme, host, port, username, password };
+  if (nextName && (member.name === previousRemark || member.name === `${member.host}:${member.port}`)) patch.name = nextName;
+  return patch;
+}
+
+/**
+ * Members the feed still lists under a slightly different link (see `loose` in `xrayNodeIdentity`), by
+ * the listed node's key. Replacing them would drop their environment bindings for no reason. Only an
+ * unambiguous pair counts: one leftover member and one new node.
+ */
+function looselyMatchedMembers(members: ProxyEntity[], nodes: ParsedNode[], listedKeys: Set<string>): Map<string, ProxyEntity> {
+  const memberKeys = new Set(members.map((member) => proxyNodeIdentity(member)));
+  const matches = new Map<string, ProxyEntity>();
+  const matched = new Set<ProxyEntity>();
+  // The closer comparison goes first: two members can differ in nothing but what the second one overlooks.
+  for (const loose of ["same-client", true] as const) {
+    const leftovers = new Map<string, ProxyEntity | undefined>();
+    for (const member of members) {
+      if (matched.has(member) || listedKeys.has(proxyNodeIdentity(member))) continue;
+      const key = proxyNodeIdentity(member, { loose });
+      leftovers.set(key, leftovers.has(key) ? undefined : member);
+    }
+    const candidates = new Map<string, Set<string>>();
+    for (const node of nodes) {
+      if (matches.has(node.key) || memberKeys.has(node.key)) continue;
+      const key = proxyNodeIdentity(inputIdentity(node.input), { loose });
+      candidates.set(key, (candidates.get(key) ?? new Set()).add(node.key));
+    }
+    for (const [key, nodeKeys] of candidates) {
+      const member = leftovers.get(key);
+      if (!member || nodeKeys.size !== 1) continue;
+      matches.set([...nodeKeys][0], member);
+      matched.add(member);
+    }
+  }
+  return matches;
+}
+
+function unsupportedNodeFailure(node: ParsedNode): ProxyImportResult["failed"][number] {
+  const unsupported = node.unsupported!;
+  return { link: describeUnusableLine(node.link), error: xrayUnsupportedMessage(unsupported), unsupported };
 }
 
 export function isRefreshDue(subscription: Pick<ProxySubscriptionEntity, "lastRefresh" | "refreshIntervalHours">, now: Date): boolean {
@@ -459,17 +577,19 @@ function refreshResultFrom(outcome: ApplyOutcome, now: Date): ProxySubscriptionR
     detached: outcome.detached,
     skipped: outcome.skipped,
     filtered: outcome.filtered,
-    failed: outcome.failures.length,
+    failed: outcome.failures.length + outcome.unsupported.length,
     total: outcome.total,
+    ...(outcome.insecureIgnored > 0 ? { insecureIgnored: outcome.insecureIgnored } : {}),
     ...(outcome.removalSkipped ? { removalSkipped: true } : {}),
   };
 }
 
 function importResultFrom(outcome: ApplyOutcome, sourceUrl: string | undefined): ProxyImportResult {
+  const failed = [...outcome.unsupported, ...outcome.failures];
   return {
     imported: outcome.imported,
-    failed: outcome.failures.slice(0, PROXY_IMPORT_FAILURE_LIMIT),
-    failedTotal: outcome.failures.length,
+    failed: failed.slice(0, PROXY_IMPORT_FAILURE_LIMIT),
+    failedTotal: failed.length,
     skipped: outcome.skipped,
     filtered: outcome.filtered,
     kept: outcome.kept,
@@ -477,6 +597,7 @@ function importResultFrom(outcome: ApplyOutcome, sourceUrl: string | undefined):
     detached: outcome.detached,
     ...(outcome.removalSkipped ? { removalSkipped: true } : {}),
     ...(outcome.adopted > 0 ? { adopted: outcome.adopted } : {}),
+    ...(outcome.insecureIgnored > 0 ? { insecureIgnored: outcome.insecureIgnored } : {}),
     total: outcome.total,
     ...(sourceUrl ? { sourceUrl } : {}),
   };
@@ -502,25 +623,37 @@ export function subscriptionNote(url: string): string {
   }
 }
 
-/** A socks/http link is stored as the native proxy it is; every other protocol is an xray node. */
-export function proxyInputFromShareLink(link: string, sourceUrl?: string): Partial<ProxyEntity> {
+/**
+ * A socks/http link is stored as the native proxy it is; every other protocol is an xray node, and so
+ * is an https proxy with a pinned certificate, which the native fields have no place for.
+ */
+export function proxyInputFromShareLink(
+  link: string,
+  sourceUrl?: string,
+): Pick<ParsedNode, "input" | "unsupported" | "insecureIgnored"> {
   const parsed = parseXrayShareLink(link);
   const { summary } = parsed;
   const name = summary.remark || `${summary.address}:${summary.port}`;
   const notes = sourceUrl ? subscriptionNote(sourceUrl) : "";
-  if (summary.protocol === "socks" || summary.protocol === "http") {
+  const { unsupported, insecureIgnored } = summary;
+  const pinned = Boolean(parsed.outbound.streamSettings?.tlsSettings?.pinnedPeerCertSha256);
+  if (summary.protocol === "socks" || (summary.protocol === "http" && !pinned)) {
     const { address, port, user, pass } = parsed.outbound.settings;
     return {
-      name,
-      scheme: summary.protocol === "socks" ? "socks5" : summary.security === "tls" ? "https" : "http",
-      host: address,
-      port: String(port),
-      username: user ?? "",
-      password: pass ?? "",
-      notes,
+      input: {
+        name,
+        scheme: summary.protocol === "socks" ? "socks5" : summary.security === "tls" ? "https" : "http",
+        host: address,
+        port: String(port),
+        username: user ?? "",
+        password: pass ?? "",
+        notes,
+      },
+      unsupported,
+      insecureIgnored,
     };
   }
-  return { name, scheme: "xray", shareLink: link, notes };
+  return { input: { name, scheme: "xray", shareLink: link, notes }, unsupported, insecureIgnored };
 }
 
 export function subscriptionFormatError(kind: Exclude<SubscriptionTextKind, "links" | "clash-yaml">): Error {

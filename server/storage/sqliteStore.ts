@@ -10,6 +10,8 @@ import {
   normalizeXrayIpStrategy,
   normalizeXrayUtlsPreference,
   nowIso,
+  parseProxyUrlInput,
+  proxyUrlFromParts,
 } from "../../src/shared/profile";
 import {
   type ParsedXrayShareLink,
@@ -19,6 +21,14 @@ import {
   tryParseXrayShareLink,
   proxyNodeIdentity,
 } from "../../src/shared/xray";
+import {
+  type ImportedCredentialNotice,
+  type ProfileImportResult,
+  assertImportableProfile,
+  keepStoredProxySecrets,
+  stripMaskedSecrets,
+} from "../../src/shared/profileImport";
+import type { ProxyRemoval } from "../../src/shared/proxyRemoval";
 import type {
   BrowserEnvironment,
   EntityStatus,
@@ -45,6 +55,7 @@ import {
   type StorageInfo,
   DEFAULT_APP_SETTINGS,
   mergeSettings,
+  migrateStoredSettings,
   normalizeSettings,
 } from "../../src/shared/settings";
 import {
@@ -62,6 +73,8 @@ import type {
   EnvironmentPackageImportResult,
   ExtensionAcquisitionDatabaseCommitInput,
   PanelRepository,
+  ProxySubscriptionPlan,
+  ProxySubscriptionPlanResult,
 } from "./types";
 
 type SqliteStoreOptions = {
@@ -219,7 +232,11 @@ export class SqlitePanelRepository implements PanelRepository {
 
   async initialize(): Promise<void> {
     if (!this.initialization) {
-      this.initialization = this.initializeOnce();
+      this.initialization = this.initializeOnce().catch((error: unknown) => {
+        // Not kept: whatever stopped it, such as a full disk, may be gone by the next call.
+        this.close();
+        throw error;
+      });
     }
     await this.initialization;
   }
@@ -248,20 +265,28 @@ export class SqlitePanelRepository implements PanelRepository {
 
   async createProfile(profile: Partial<BrowserProfile>): Promise<BrowserProfile> {
     await this.initialize();
-    const normalized = normalizeProfile(defaultProfile(profile));
+    const normalized = normalizeProfile(defaultProfile(stripMaskedSecrets(profile).profile));
     this.assertUnusedId("profiles", normalized.id);
     this.assertUniqueProfileName(normalized.name, normalized.id);
-    this.insertProfile(normalized);
-    return normalized;
+    return this.insertProfile(normalized);
   }
 
   async updateProfile(id: string, patch: Partial<BrowserProfile>): Promise<BrowserProfile> {
     await this.initialize();
     const existing = await this.getProfile(id);
     if (!existing) throw Object.assign(new Error("配置不存在"), { status: 404 });
-    const updated = normalizeProfile({ ...existing, ...patch, id: existing.id, createdAt: existing.createdAt });
+    const updated = normalizeProfile({
+      ...existing,
+      ...patch,
+      ...(patch.proxy ? { proxy: keepStoredProxySecrets(existing.proxy, patch.proxy) } : {}),
+      id: existing.id,
+      createdAt: existing.createdAt,
+    });
     this.assertUniqueProfileName(updated.name, updated.id);
-    this.upsertProfile(updated);
+    this.transaction(() => {
+      if (patch.proxy) this.unbindReplacedProxy(id, updated.proxy);
+      this.upsertProfile(updated);
+    });
     return updated;
   }
 
@@ -276,8 +301,7 @@ export class SqlitePanelRepository implements PanelRepository {
       createdAt: undefined,
       updatedAt: undefined,
     });
-    this.insertProfile(copy);
-    return copy;
+    return this.insertProfile(copy);
   }
 
   async deleteProfile(id: string): Promise<void> {
@@ -292,22 +316,20 @@ export class SqlitePanelRepository implements PanelRepository {
     if (Number(result.changes) === 0) throw Object.assign(new Error("配置不存在"), { status: 404 });
   }
 
-  async importProfiles(profiles: unknown[]): Promise<{ imported: number; profiles: BrowserProfile[] }> {
+  async importProfiles(profiles: unknown[]): Promise<ProfileImportResult> {
     await this.initialize();
-    const db = this.database();
-    db.exec("BEGIN IMMEDIATE");
-    try {
-      for (const profile of profiles) {
-        const normalized = normalizeProfile({ ...(profile as Partial<BrowserProfile>), id: undefined });
+    const credentialsRequired: ImportedCredentialNotice[] = [];
+    this.transaction(() => {
+      for (const input of profiles) {
+        assertImportableProfile(input);
+        const { profile, stripped } = stripMaskedSecrets(input);
+        const normalized = normalizeProfile({ ...profile, id: undefined });
         this.assertUniqueProfileName(normalized.name, normalized.id);
         this.insertProfile(normalized);
+        if (stripped) credentialsRequired.push({ id: normalized.id, name: normalized.name });
       }
-        db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
-    return { imported: profiles.length, profiles: this.readProfiles() };
+    });
+    return { imported: profiles.length, profiles: this.readProfiles(), credentialsRequired };
   }
 
   async exportProfiles(): Promise<{ profiles: BrowserProfile[] }> {
@@ -328,6 +350,14 @@ export class SqlitePanelRepository implements PanelRepository {
   async updateEnvironment(id: string, patch: Partial<BrowserProfile> & { proxyId?: string | null }): Promise<BrowserEnvironment> {
     await this.initialize();
     const { proxyId, ...profilePatch } = patch;
+    // Checked before the profile is written: a binding to a proxy that is gone must change nothing.
+    if (proxyId) {
+      const proxy = this.getProxyOrThrow(proxyId, { includeSecrets: false });
+      // An environment that is already bound and direct stays editable; one that asks for the proxy does not
+      // get a direct connection instead.
+      const bound = (await this.getEnvironment(id))?.proxyId === proxyId;
+      if (!bound || profilePatch.proxy?.enabled) assertProxyUsable(proxy);
+    }
     const updated = await this.updateProfile(id, profilePatch);
     if (Object.prototype.hasOwnProperty.call(patch, "proxyId")) {
       this.setEnvironmentProxyReference(id, proxyId);
@@ -385,12 +415,20 @@ export class SqlitePanelRepository implements PanelRepository {
     await this.initialize();
     const existing = await this.getEnvironment(id);
     if (!existing) throw Object.assign(new Error("环境不存在"), { status: 404 });
-    const restoredProfile = normalizeProfile({ ...existing.runtimeProfile, updatedAt: nowIso() });
-    this.upsertProfile(restoredProfile);
-    this.database()
-      .prepare("UPDATE browser_environments SET deleted_at = NULL, delete_reason = NULL, updated_at = ? WHERE id = ?")
-      .run(restoredProfile.updatedAt, id);
-    return this.environmentFromProfile(restoredProfile);
+    // From the relations, not from the stored profile alone: the group, the tags or the library proxy
+    // may have changed while the environment was in the trash.
+    return this.transaction(() => {
+      const proxy = existing.proxyId ? this.getProxyOrThrow(existing.proxyId, { includeSecrets: false }) : undefined;
+      // Nobody was asked about this environment when its proxy was disabled, so it is blocked, not direct.
+      const blocked = existing.deletedAt && proxy?.status === "disabled" && existing.runtimeProfile.proxy.enabled;
+      if (blocked) this.markEnvironmentProxyRemoved([id], proxy.id, { disabled: true });
+      const restoredProfile = this.profileFromEnvironment(blocked ? this.getEnvironmentOrThrow(id) : existing);
+      this.upsertProfile(restoredProfile);
+      this.database()
+        .prepare("UPDATE browser_environments SET deleted_at = NULL, delete_reason = NULL, updated_at = ? WHERE id = ?")
+        .run(restoredProfile.updatedAt, id);
+      return this.environmentFromProfile(restoredProfile);
+    });
   }
 
   async permanentlyDeleteEnvironment(id: string): Promise<void> {
@@ -544,7 +582,12 @@ export class SqlitePanelRepository implements PanelRepository {
       isDefault: existing.isDefault,
       updatedAt: nowIso(),
     };
-    this.insertGroup(updated);
+    this.transaction(() => {
+      this.insertGroup(updated);
+      if (updated.name !== existing.name) {
+        this.refreshProfilesFromEnvironments(rowsToIds(this.database(), "browser_environments", "group_id", id));
+      }
+    });
     return updated;
   }
 
@@ -616,7 +659,12 @@ export class SqlitePanelRepository implements PanelRepository {
       status: patch.status === "enabled" || patch.status === "disabled" ? patch.status : existing.status,
       updatedAt: nowIso(),
     };
-    this.insertTag(updated);
+    this.transaction(() => {
+      this.insertTag(updated);
+      if (updated.name !== existing.name) {
+        this.refreshProfilesFromEnvironments(rowsToIds(this.database(), "environment_tags", "tag_id", id, "environment_id"));
+      }
+    });
     return updated;
   }
 
@@ -664,7 +712,7 @@ export class SqlitePanelRepository implements PanelRepository {
         for (const tagId of cleanTagIds) {
           db.prepare("INSERT OR IGNORE INTO environment_tags (environment_id, tag_id) VALUES (?, ?)").run(environmentId, tagId);
         }
-        this.syncProfileTagsFromEnvironment(environmentId);
+        this.refreshProfilesFromEnvironments([environmentId]);
       }
       db.exec("COMMIT");
     } catch (error) {
@@ -686,7 +734,7 @@ export class SqlitePanelRepository implements PanelRepository {
         for (const tagId of cleanTagIds) {
           db.prepare("DELETE FROM environment_tags WHERE environment_id = ? AND tag_id = ?").run(environmentId, tagId);
         }
-        this.syncProfileTagsFromEnvironment(environmentId);
+        this.refreshProfilesFromEnvironments([environmentId]);
       }
       db.exec("COMMIT");
     } catch (error) {
@@ -739,9 +787,12 @@ export class SqlitePanelRepository implements PanelRepository {
     // subscription, or the next refresh would throw the edit away as a node the address no longer lists.
     const detached = Boolean(existing.subscriptionId) && proxyIdentityKey(existing) !== proxyIdentityKey(candidate);
     const updated = detached ? { ...candidate, subscriptionId: "" } : candidate;
-    this.insertProxy(updated);
-    this.syncProfilesForProxy(id);
-    this.syncProfilesForPreProxy(id);
+    this.transaction(() => {
+      this.insertProxy(updated);
+      if (updated.status === "disabled" && existing.status !== "disabled") this.makeProxyEnvironmentsDirect(id);
+      this.syncProfilesForProxy(id);
+      this.syncProfilesForPreProxy(id);
+    });
     return updated;
   }
 
@@ -765,41 +816,31 @@ export class SqlitePanelRepository implements PanelRepository {
     await this.initialize();
     this.getProxyOrThrow(id, { includeSecrets: false });
     this.throwIfReferenced("proxy", id);
-    this.database().prepare("DELETE FROM proxies WHERE id = ?").run(id);
-    this.clearPreProxyReferences(id);
+    this.transaction(() => this.removeProxies([id]));
   }
 
   /**
-   * A deleted proxy may still be named as the front proxy of a chain — by other library entries and
-   * by environments that keep their own proxy settings. Those chains are unwound rather than left
-   * dangling, so the next launch runs the target proxy directly instead of failing on a missing id.
+   * Deletes proxies whatever still names them; the caller owns the transaction. Environments bound to
+   * one keep a record of the removal that blocks their launch. Returns how many of the proxies were
+   * used by an environment, as its proxy or as the front proxy of its chain.
+   *
+   * A chain that ran through a deleted front proxy, in the library or in an environment's own settings,
+   * keeps the id that no longer resolves. That blocks the launch until the user picks another front proxy
+   * or none; unwinding the chain would reach the target proxy from this machine's own address.
    */
-  private clearPreProxyReferences(proxyId: string): void {
-    const timestamp = nowIso();
-    const chainedProxies = this.database()
-      .prepare("SELECT id FROM proxies WHERE pre_proxy_id = ?")
-      .all(proxyId)
-      .map((row) => (row as IdRow).id);
-    if (chainedProxies.length > 0) {
-      this.database().prepare("UPDATE proxies SET pre_proxy_id = '', updated_at = ? WHERE pre_proxy_id = ?").run(timestamp, proxyId);
-      for (const chainedProxyId of chainedProxies) this.syncProfilesForProxy(chainedProxyId);
+  private removeProxies(ids: string[]): number {
+    const db = this.database();
+    const removed = new Set(ids);
+    if (removed.size === 0) return 0;
+    // One pass over the environments for the whole set: a refresh can drop hundreds of nodes at once.
+    const used = new Set<string>();
+    for (const { proxyId, runtimeProfile: { proxy } } of this.readEnvironments({ includeDeleted: true })) {
+      if (proxyId) used.add(proxyId);
+      if (proxy.enabled && proxy.preProxyId) used.add(proxy.preProxyId);
     }
-    const environments = this.database()
-      .prepare("SELECT * FROM browser_environments WHERE deleted_at IS NULL")
-      .all()
-      .map((row) => this.environmentFromRow(row as EnvironmentRow))
-      .filter((environment) => environment.runtimeProfile.proxy.preProxyId === proxyId);
-    for (const environment of environments) {
-      const runtimeProfile = normalizeProfile({
-        ...environment.runtimeProfile,
-        proxy: { ...environment.runtimeProfile.proxy, preProxyId: "" },
-        updatedAt: timestamp,
-      });
-      this.database()
-        .prepare("UPDATE browser_environments SET runtime_profile_json = ?, updated_at = ? WHERE id = ?")
-        .run(JSON.stringify(runtimeProfile), timestamp, environment.id);
-      this.upsertProfileRow(this.profileFromEnvironment(this.getEnvironmentOrThrow(environment.id)));
-    }
+    for (const id of removed) this.markEnvironmentProxyRemoved(rowsToIds(db, "browser_environments", "proxy_id", id), id);
+    for (const id of removed) db.prepare("DELETE FROM proxies WHERE id = ?").run(id);
+    return [...removed].filter((id) => used.has(id)).length;
   }
 
   /** Environments whose library proxy chains through `proxyId` see the chain in their runtime profile. */
@@ -811,15 +852,24 @@ export class SqlitePanelRepository implements PanelRepository {
     for (const chainedProxyId of chainedProxies) this.syncProfilesForProxy(chainedProxyId);
   }
 
-  async replaceProxyReferences(id: string, targetId?: string): Promise<BrowserEnvironment[]> {
+  /**
+   * Moves every environment off a proxy: onto `targetId`, onto a direct connection when the user asked
+   * for one, or onto nothing, which blocks the launch until they decide. An environment in the trash
+   * is never switched to direct, because no dialog counted or named it.
+   */
+  async replaceProxyReferences(id: string, targetId?: string, options: { direct?: boolean } = {}): Promise<BrowserEnvironment[]> {
     await this.initialize();
     this.getProxyOrThrow(id, { includeSecrets: false });
-    if (targetId) this.getProxyOrThrow(targetId, { includeSecrets: false });
+    if (targetId) assertProxyUsable(this.getProxyOrThrow(targetId, { includeSecrets: false }));
     const affected = rowsToIds(this.database(), "browser_environments", "proxy_id", id);
-    for (const environmentId of affected) {
-      if (targetId) this.setEnvironmentProxyReference(environmentId, targetId);
-      else this.clearEnvironmentProxyReference(environmentId);
-    }
+    this.transaction(() => {
+      for (const environmentId of affected) {
+        const environment = this.getEnvironmentOrThrow(environmentId);
+        if (targetId) this.setEnvironmentProxyReference(environmentId, targetId);
+        else if (options.direct && !environment.deletedAt) this.writeEnvironmentProxy(environment, null, { ...defaultProfile().proxy });
+        else this.markEnvironmentProxyRemoved([environmentId], id);
+      }
+    });
     return affected.map((environmentId) => this.getEnvironmentOrThrow(environmentId));
   }
 
@@ -835,8 +885,8 @@ export class SqlitePanelRepository implements PanelRepository {
   }
 
   /**
-   * Which proxies are in use: named by an environment (live or in the trash, the same rows that
-   * block a delete) or chained as another proxy's front. A refresh unbinds stale nodes, while
+   * Which proxies are in use: named by an environment (live or in the trash), as its library proxy or as
+   * the front of its own proxy, or chained as another proxy's front. A refresh unbinds stale nodes, while
    * deleting the subscription itself keeps these proxies as standalone entries.
    */
   async listProxyUsage(): Promise<Map<string, { environmentIds: string[]; chainedProxyIds: string[] }>> {
@@ -850,9 +900,10 @@ export class SqlitePanelRepository implements PanelRepository {
       }
       return current;
     };
-    for (const row of this.database().prepare("SELECT id, proxy_id FROM browser_environments WHERE proxy_id IS NOT NULL AND proxy_id != ''").all()) {
-      const { id, proxy_id: proxyId } = row as { id: string; proxy_id: string };
-      entry(proxyId).environmentIds.push(id);
+    for (const { id, proxyId, runtimeProfile: { proxy } } of this.readEnvironments({ includeDeleted: true })) {
+      // A library proxy's chain is counted once, below.
+      const usedId = proxyId || (proxy.enabled ? proxy.preProxyId : "");
+      if (usedId) entry(usedId).environmentIds.push(id);
     }
     for (const row of this.database().prepare("SELECT id, pre_proxy_id FROM proxies WHERE pre_proxy_id != ''").all()) {
       const { id, pre_proxy_id: preProxyId } = row as { id: string; pre_proxy_id: string };
@@ -947,26 +998,62 @@ export class SqlitePanelRepository implements PanelRepository {
     const usage = await this.listProxyUsage();
     const outcome = { detached: [] as string[], deleted: [] as string[] };
     const db = this.database();
-    db.exec("BEGIN IMMEDIATE");
-    try {
+    this.transaction(() => {
       for (const member of members) {
-        const used = usage.has(member.id);
-        if (options.proxies === "delete" && !used) {
-          db.prepare("DELETE FROM proxies WHERE id = ?").run(member.id);
+        if (options.proxies === "delete" && !usage.has(member.id)) {
           outcome.deleted.push(member.id);
         } else {
           db.prepare("UPDATE proxies SET subscription_id = '' WHERE id = ?").run(member.id);
           outcome.detached.push(member.id);
         }
       }
+      this.removeProxies(outcome.deleted);
       db.prepare("DELETE FROM proxy_subscriptions WHERE id = ?").run(id);
-      db.exec("COMMIT");
-    } catch (error) {
-      db.exec("ROLLBACK");
-      throw error;
-    }
-    for (const deletedId of outcome.deleted) this.clearPreProxyReferences(deletedId);
+    });
     return outcome;
+  }
+
+  /**
+   * Applies one reading of a subscription as a whole. The subscription is checked again inside the
+   * transaction: the reading came from a download, and one that was deleted or pointed at another
+   * address meanwhile must not get its nodes back.
+   */
+  async applyProxySubscriptionPlan(id: string, plan: ProxySubscriptionPlan): Promise<ProxySubscriptionPlanResult> {
+    await this.initialize();
+    const timestamp = nowIso();
+    return this.transaction(() => {
+      const subscription = this.getProxySubscriptionOrThrow(id, { includeSecrets: true });
+      if (subscription.url !== plan.url) {
+        throw Object.assign(new Error("订阅地址在刷新期间已更改，请重新刷新。"), { status: 409, code: "PROXY_SUBSCRIPTION_CHANGED" });
+      }
+      for (const { id: proxyId, patch } of plan.updates) {
+        const existing = this.getProxyOrThrow(proxyId, { includeSecrets: true });
+        this.insertProxy(normalizeProxyEntity({ ...existing, ...patch, id: existing.id, updatedAt: timestamp }));
+        this.syncProfilesForProxy(proxyId);
+        this.syncProfilesForPreProxy(proxyId);
+      }
+      const created = plan.creates.map((input): ProxyEntity | Error => {
+        let proxy: ProxyEntity;
+        try {
+          proxy = normalizeProxyEntity({
+            ...input,
+            id: createEntityId(input.id, "proxy"),
+            subscriptionId: id,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          });
+        } catch (error) {
+          return error as Error;
+        }
+        this.assertUnusedId("proxies", proxy.id);
+        this.insertProxy(proxy);
+        return proxy;
+      });
+      // A node that could not be stored makes the reading incomplete, like a line that did not parse.
+      const removals = created.some((item) => item instanceof Error) ? [] : plan.removals;
+      const detached = this.removeProxies(removals);
+      return { created, removed: removals.length, detached };
+    });
   }
 
   async listExtensions(): Promise<ExtensionEntity[]> {
@@ -1015,8 +1102,8 @@ export class SqlitePanelRepository implements PanelRepository {
       createdAt: existing.createdAt,
       updatedAt: nowIso(),
     });
+    // Extension metadata is read at launch. Checking it must not mark every bound profile as edited.
     this.insertExtension(updated);
-    this.refreshProfilesFromEnvironments(rowsToIds(this.database(), "environment_extensions", "extension_id", id, "environment_id"));
     return updated;
   }
 
@@ -1028,6 +1115,7 @@ export class SqlitePanelRepository implements PanelRepository {
       throw new TypeError("Extension acquisition bindings must name the target.");
     }
     const environmentIds = uniqueStrings(environmentBindings.map((binding) => binding.environmentId));
+    const newlyBoundIds: string[] = [];
     const db = this.database();
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -1085,19 +1173,18 @@ export class SqlitePanelRepository implements PanelRepository {
       for (const environmentId of environmentIds) this.getActiveEnvironmentOrThrow(environmentId);
       this.insertExtension(extension);
       for (const binding of environmentBindings) {
-        db.prepare(`
+        const result = db.prepare(`
           INSERT OR IGNORE INTO environment_extensions (environment_id, extension_id, lifecycle_revision)
           VALUES (?, ?, ?)
         `).run(binding.environmentId, extension.id, binding.lifecycleRevision as string);
+        if (result.changes) newlyBoundIds.push(binding.environmentId);
       }
       db.exec("COMMIT");
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;
     }
-    this.refreshProfilesFromEnvironments([
-      ...rowsToIds(db, "environment_extensions", "extension_id", extension.id, "environment_id"),
-    ]);
+    this.refreshProfilesFromEnvironments(newlyBoundIds);
     return extension;
   }
 
@@ -1262,6 +1349,8 @@ export class SqlitePanelRepository implements PanelRepository {
     await this.initialize();
     const normalized = normalizeFullBackupData(data, this.dataDir);
     const db = this.database();
+    // Rows still waiting in the WAL file would keep it from being removed on a full disk; see the catch below.
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     db.exec("BEGIN IMMEDIATE");
     try {
       this.clearUserDataTables();
@@ -1275,12 +1364,65 @@ export class SqlitePanelRepository implements PanelRepository {
       for (const extension of normalized.extensions) this.insertExtensionExact(extension);
       for (const profile of normalized.profiles) this.upsertProfileRow(profile);
       for (const environment of normalized.environments) this.insertEnvironmentExact(environment);
+      this.syncRegistryFromProfiles();
       this.restoreBindingRevisions(normalized.environmentExtensionBindings);
       this.writeSettings(normalized.settings);
       db.exec("COMMIT");
     } catch (error) {
-      db.exec("ROLLBACK");
+      // SQLite has already rolled back when the disk is full.
+      if (db.isTransaction) db.exec("ROLLBACK");
+      // Closing removes the grown WAL file, whose space the rollback of the restore needs. The next call reopens.
+      this.close();
       throw error;
+    }
+  }
+
+  async writeSnapshot(targetPath: string): Promise<void> {
+    await this.initialize();
+    const db = this.database();
+    // Moving waiting rows out of the WAL file can fill the disk. The restore steps need them moved, and
+    // here a failure still stops a restore before it has changed anything.
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.prepare("VACUUM INTO ?").run(targetPath);
+  }
+
+  async restoreSnapshot(sourcePath: string): Promise<void> {
+    await this.initialize();
+    // ATTACH would create a missing file and leave nothing to restore.
+    await fs.access(sourcePath);
+    const db = this.database();
+    db.prepare("ATTACH DATABASE ? AS snapshot").run(sourcePath);
+    try {
+      const names = db.prepare("SELECT name FROM snapshot.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'").all();
+      if (names.length === 0) throw new Error(`The database snapshot ${sourcePath} is empty.`);
+      const tables = names.map(({ name }) => ({
+        name: `"${name}"`,
+        // Named, because a newer version may have added columns to the live table since.
+        columns: db.prepare("SELECT name FROM pragma_table_info(?, 'snapshot')").all(name).map((column) => `"${column.name}"`).join(", "),
+      }));
+      const differs = tables.some(({ name, columns }) => [["main", "snapshot"], ["snapshot", "main"]].some(([left, right]) => (
+        db.prepare(`SELECT ${columns} FROM ${left}.${name} EXCEPT SELECT ${columns} FROM ${right}.${name} LIMIT 1`).get()
+      )));
+      // A restore that failed before its commit changed nothing, and whatever stopped it may still be there.
+      if (!differs) return;
+      // The rows go back as they were, in any order, including references that were already broken.
+      db.exec("PRAGMA foreign_keys = OFF");
+      db.exec("PRAGMA main.wal_checkpoint(TRUNCATE)");
+      this.transaction(() => {
+        for (const { name } of tables) db.exec(`DELETE FROM main.${name}`);
+        for (const { name, columns } of tables) {
+          db.exec(`INSERT INTO main.${name} (${columns}) SELECT ${columns} FROM snapshot.${name}`);
+        }
+      });
+    } catch (error) {
+      // As in restoreFullBackupData: the next attempt needs the space of the WAL file.
+      this.close();
+      throw error;
+    } finally {
+      if (this.db) {
+        db.exec("PRAGMA foreign_keys = ON");
+        db.exec("DETACH DATABASE snapshot");
+      }
     }
   }
 
@@ -1296,7 +1438,7 @@ export class SqlitePanelRepository implements PanelRepository {
     this.db.exec("PRAGMA journal_mode = WAL");
     this.db.exec("PRAGMA foreign_keys = ON");
     this.applySchema();
-    this.syncRegistryFromProfiles();
+    this.transaction(() => this.syncRegistryFromProfiles());
     if (!this.getSettingsRow()) this.writeSettings(DEFAULT_APP_SETTINGS);
   }
 
@@ -1495,8 +1637,20 @@ export class SqlitePanelRepository implements PanelRepository {
     `);
   }
 
-  private insertProfile(profile: BrowserProfile): void {
-    this.upsertProfile(normalizeProfile(profile));
+  private insertProfile(profile: BrowserProfile): BrowserProfile {
+    const normalized = normalizeProfile(profile);
+    const stored = { ...normalized, group: this.groupNameForNewProfile(normalized.group) };
+    this.upsertProfile(stored);
+    return stored;
+  }
+
+  /** The built-in name only means "the default group", which the user may have renamed. */
+  private groupNameForNewProfile(name: string): string {
+    if (name !== defaultProfile().group) return name;
+    const db = this.database();
+    if (db.prepare("SELECT 1 FROM groups WHERE name = ?").get(name)) return name;
+    const renamed = db.prepare("SELECT name FROM groups WHERE is_default = 1").get() as { name: string } | undefined;
+    return renamed?.name ?? name;
   }
 
   private upsertProfile(profile: BrowserProfile): void {
@@ -1540,9 +1694,37 @@ export class SqlitePanelRepository implements PanelRepository {
       );
   }
 
+  /**
+   * Gives every profile its environment row. One from before the registry existed gets its group and
+   * tags from the profile. For the rest the relations are the authority: up to 1.0.24 a rename changed
+   * only the group or tag row, so a stored profile may still carry the old name, and reading that name
+   * back would recreate the old group and move the environment into it. The same goes for a bound
+   * environment's endpoint: that version could restore an outdated one from the trash.
+   */
   private syncRegistryFromProfiles(): void {
+    // The same version could also end up with a second default group, which can never be deleted.
+    this.database().exec(`
+      UPDATE groups SET is_default = 0
+      WHERE is_default = 1 AND rowid != (SELECT MIN(rowid) FROM groups WHERE is_default = 1)
+    `);
+    const comparable = (profile: BrowserProfile): string => JSON.stringify({ ...profile, updatedAt: "" });
     for (const profile of this.readAllProfileRows()) {
-      this.upsertEnvironmentFromProfile(profile);
+      const environment = this.database()
+        .prepare("SELECT * FROM browser_environments WHERE id = ?")
+        .get(profile.id) as EnvironmentRow | undefined;
+      if (!environment) {
+        this.upsertEnvironmentFromProfile(profile);
+        continue;
+      }
+      const row = this.environmentFromRow(environment);
+      const bound = row.proxyId && this.database().prepare("SELECT 1 FROM proxies WHERE id = ?").get(row.proxyId);
+      const relations = this.withEnvironmentRelations(profile, bound ? row : { ...row, proxyId: undefined });
+      // Opening the database corrects a stale endpoint; it never decides whether a proxy is used.
+      // Up to 1.0.24, disabling a proxy left its mark only on the profile of an environment in the trash.
+      const enabled = profile.proxy.enabled || Boolean(bound && row.deletedAt && row.runtimeProfile.proxy.enabled);
+      const projected = { ...relations, proxy: { ...relations.proxy, enabled } };
+      if (comparable(projected) !== comparable(profile)) this.upsertProfileRow(projected);
+      if (comparable(projected) !== comparable(row.runtimeProfile)) this.writeRuntimeProfile(projected);
     }
   }
 
@@ -1849,12 +2031,14 @@ export class SqlitePanelRepository implements PanelRepository {
 
     const id = createId("group");
     const sortOrder = this.nextSortOrder("groups");
+    // The default group can be renamed, and a second one could never be deleted.
+    const isDefault = cleanName === "默认" && !this.database().prepare("SELECT 1 FROM groups WHERE is_default = 1").get();
     this.database()
       .prepare(`
         INSERT INTO groups (id, name, color, description, sort_order, status, is_default, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, 'enabled', ?, ?, ?)
       `)
-      .run(id, cleanName, colorForName(cleanName), "", sortOrder, cleanName === "默认" ? 1 : 0, timestamp, timestamp);
+      .run(id, cleanName, colorForName(cleanName), "", sortOrder, isDefault ? 1 : 0, timestamp, timestamp);
     return {
       id,
       name: cleanName,
@@ -1862,7 +2046,7 @@ export class SqlitePanelRepository implements PanelRepository {
       description: "",
       order: sortOrder,
       status: "enabled",
-      isDefault: cleanName === "默认",
+      isDefault,
       createdAt: timestamp,
       updatedAt: timestamp,
     };
@@ -2274,69 +2458,99 @@ export class SqlitePanelRepository implements PanelRepository {
     };
   }
 
-  private syncProfileTagsFromEnvironment(environmentId: string): void {
-    const environment = this.getEnvironmentOrThrow(environmentId);
-    const tagNames = this.database()
-      .prepare(`
-        SELECT tags.name AS name
-        FROM tags
-        JOIN environment_tags ON environment_tags.tag_id = tags.id
-        WHERE environment_tags.environment_id = ?
-        ORDER BY tags.sort_order ASC, tags.name ASC
-      `)
-      .all(environmentId)
-      .map((row) => (row as { name: string }).name);
-    const profile = normalizeProfile({
-      ...environment.runtimeProfile,
-      tags: tagNames,
-      updatedAt: nowIso(),
-    });
-    this.upsertProfileRow(profile);
-  }
-
   private syncProfilesForProxy(proxyId: string): void {
     this.refreshProfilesFromEnvironments(rowsToIds(this.database(), "browser_environments", "proxy_id", proxyId));
   }
 
-  private setEnvironmentProxyReference(environmentId: string, proxyId: string | null | undefined): void {
-    const timestamp = nowIso();
-    const proxy = proxyId ? this.getProxyOrThrow(proxyId, { includeSecrets: true }) : undefined;
-    const environment = this.getEnvironmentOrThrow(environmentId);
-    const runtimeProfile = normalizeProfile({
-      ...environment.runtimeProfile,
-      proxy: proxy ? proxyToProfileSettings(proxy) : environment.runtimeProfile.proxy,
-      updatedAt: timestamp,
-    });
-    this.database()
-      .prepare("UPDATE browser_environments SET proxy_id = ?, runtime_profile_json = ?, updated_at = ? WHERE id = ?")
-      .run(proxy?.id ?? null, JSON.stringify(runtimeProfile), timestamp, environmentId);
-    this.upsertProfileRow(this.profileFromEnvironment(this.getEnvironmentOrThrow(environmentId)));
-  }
-
-  /** An unbound environment stops routing through the library proxy regardless of the launch path. */
-  private clearEnvironmentProxyReference(environmentId: string): void {
-    const timestamp = nowIso();
-    const environment = this.getEnvironmentOrThrow(environmentId);
-    const runtimeProfile = normalizeProfile({
-      ...environment.runtimeProfile,
-      proxy: { ...defaultProfile().proxy },
-      updatedAt: timestamp,
-    });
-    this.database()
-      .prepare("UPDATE browser_environments SET proxy_id = NULL, runtime_profile_json = ?, updated_at = ? WHERE id = ?")
-      .run(JSON.stringify(runtimeProfile), timestamp, environmentId);
-    this.upsertProfileRow(this.profileFromEnvironment(this.getEnvironmentOrThrow(environmentId)));
-  }
-
-  private refreshProfilesFromEnvironments(environmentIds: string[]): void {
-    for (const environmentId of uniqueStrings(environmentIds)) {
-      const environment = this.getEnvironmentOrThrow(environmentId);
-      const profile = this.profileFromEnvironment(environment);
-      this.upsertProfileRow(profile);
+  /** Disabling a proxy makes its environments direct, except those in the trash: no dialog counted them. */
+  private makeProxyEnvironmentsDirect(proxyId: string): void {
+    for (const environmentId of rowsToIds(this.database(), "browser_environments", "proxy_id", proxyId)) {
+      if (!this.getEnvironmentOrThrow(environmentId).deletedAt) this.setEnvironmentProxyReference(environmentId, proxyId);
     }
   }
 
+  private setEnvironmentProxyReference(environmentId: string, proxyId: string | null | undefined): void {
+    const proxy = proxyId ? this.getProxyOrThrow(proxyId, { includeSecrets: true }) : undefined;
+    const environment = this.getEnvironmentOrThrow(environmentId);
+    this.writeEnvironmentProxy(environment, proxy?.id ?? null, proxy ? proxyToProfileSettings(proxy) : environment.runtimeProfile.proxy);
+  }
+
+  /**
+   * Unbinds environments from a proxy the user did not replace. They keep no endpoint, but they are
+   * not switched to a direct connection either: the recorded removal blocks the launch.
+   */
+  private markEnvironmentProxyRemoved(environmentIds: string[], proxyId: string, reason: Pick<ProxyRemoval, "disabled"> = {}): void {
+    if (environmentIds.length === 0) return;
+    const proxy = this.getProxyOrThrow(proxyId, { includeSecrets: false });
+    const subscription = proxy.subscriptionId
+      ? this.database().prepare("SELECT name FROM proxy_subscriptions WHERE id = ?").get(proxy.subscriptionId) as { name: string } | undefined
+      : undefined;
+    const removed: ProxyRemoval = {
+      proxyName: proxy.name,
+      subscriptionName: subscription?.name ?? "",
+      removedAt: nowIso(),
+      ...reason,
+    };
+    for (const environmentId of environmentIds) {
+      this.writeEnvironmentProxy(this.getEnvironmentOrThrow(environmentId), null, { ...defaultProfile().proxy, enabled: true, removed });
+    }
+  }
+
+  /**
+   * An environment given a proxy or a front proxy that is not its library proxy's leaves the library proxy.
+   * Still bound, it would launch with its own only until the library proxy is written over it again. One
+   * that turns on a disabled library proxy keeps that endpoint as its own.
+   */
+  private unbindReplacedProxy(environmentId: string, proxy: BrowserProfile["proxy"]): void {
+    const boundId = this.getEnvironmentOrThrow(environmentId).proxyId;
+    if (!boundId || !proxy.enabled) return;
+    const bound = proxyToProfileSettings(this.getProxyOrThrow(boundId, { includeSecrets: true }));
+    const endpoint = (settings: BrowserProfile["proxy"]): string =>
+      proxyNodeIdentity({ ...settings, ...parseProxyUrlInput(settings.scheme === "xray" ? "" : settings.raw || proxyUrlFromParts(settings)) });
+    if (bound.enabled && endpoint(proxy) === endpoint(bound) && proxy.preProxyId === bound.preProxyId) return;
+    this.database().prepare("UPDATE browser_environments SET proxy_id = NULL WHERE id = ?").run(environmentId);
+  }
+
+  private writeEnvironmentProxy(environment: BrowserEnvironment, proxyId: string | null, proxy: BrowserProfile["proxy"]): void {
+    const timestamp = nowIso();
+    const runtimeProfile = normalizeProfile({ ...environment.runtimeProfile, proxy, updatedAt: timestamp });
+    this.database()
+      .prepare("UPDATE browser_environments SET proxy_id = ?, runtime_profile_json = ?, updated_at = ? WHERE id = ?")
+      .run(proxyId, JSON.stringify(runtimeProfile), timestamp, environment.id);
+    this.refreshProfilesFromEnvironments([environment.id]);
+  }
+
+  /** Rewrites both stored copies of the profile, so neither can bring back what the relations no longer say. */
+  private refreshProfilesFromEnvironments(environmentIds: string[]): void {
+    for (const environmentId of uniqueStrings(environmentIds)) {
+      const profile = this.profileFromEnvironment(this.getEnvironmentOrThrow(environmentId));
+      this.upsertProfileRow(profile);
+      this.writeRuntimeProfile(profile);
+    }
+  }
+
+  private writeRuntimeProfile(profile: BrowserProfile): void {
+    this.database()
+      .prepare("UPDATE browser_environments SET runtime_profile_json = ? WHERE id = ?")
+      .run(JSON.stringify(normalizeProfile(profile)), profile.id);
+  }
+
   private profileFromEnvironment(environment: BrowserEnvironment): BrowserProfile {
+    return this.withEnvironmentRelations({
+      ...environment.runtimeProfile,
+      name: environment.name,
+      notes: environment.notes,
+      mode: environment.mode,
+      startUrl: environment.startUrl,
+      updatedAt: nowIso(),
+    }, environment);
+  }
+
+  /**
+   * The profile with its group, tags and library proxy taken from the environment's relations. A disabled
+   * library proxy does not turn the proxy off here: only disabling it does, see `makeProxyEnvironmentsDirect`.
+   */
+  private withEnvironmentRelations(profile: BrowserProfile, environment: BrowserEnvironment): BrowserProfile {
     const group = this.database().prepare("SELECT name FROM groups WHERE id = ?").get(environment.groupId) as { name: string } | undefined;
     const tagNames = this.database()
       .prepare(`
@@ -2349,21 +2563,17 @@ export class SqlitePanelRepository implements PanelRepository {
       .all(environment.id)
       .map((row) => (row as { name: string }).name);
     const proxy = environment.proxyId
-      ? this.getProxyOrThrow(environment.proxyId, { includeSecrets: true })
+      ? proxyToProfileSettings(this.getProxyOrThrow(environment.proxyId, { includeSecrets: true }))
       : undefined;
     // Extension directories are deliberately not projected here: they are a launch input the extension
     // service resolves from this environment's bindings, and writing them onto the profile row would put
     // a second, staler copy of the same fact back into storage.
     return normalizeProfile({
-      ...environment.runtimeProfile,
-      name: environment.name,
-      notes: environment.notes,
-      mode: environment.mode,
-      startUrl: environment.startUrl,
-      group: group?.name ?? environment.runtimeProfile.group,
-      tags: tagNames,
-      proxy: proxy ? proxyToProfileSettings(proxy) : environment.runtimeProfile.proxy,
-      updatedAt: nowIso(),
+      ...profile,
+      group: group?.name ?? profile.group,
+      // The relation has no order of its own, so an unchanged set keeps the order the user gave it.
+      tags: sameStrings(tagNames, profile.tags) ? profile.tags : tagNames,
+      proxy: proxy ? { ...proxy, enabled: proxy.enabled || profile.proxy.enabled } : profile.proxy,
     });
   }
 
@@ -2492,6 +2702,21 @@ export class SqlitePanelRepository implements PanelRepository {
     };
   }
 
+  /** Runs synchronous writes as one transaction; a caller that already opened one is joined. */
+  private transaction<T>(run: () => T): T {
+    const db = this.database();
+    if (db.isTransaction) return run();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = run();
+      db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (db.isTransaction) db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   private database(): DatabaseSync {
     if (!this.db) throw new Error("SQLite store is not initialized");
     return this.db;
@@ -2503,7 +2728,7 @@ function parseProfile(raw: string): BrowserProfile {
 }
 
 function parseSettings(raw: string): AppSettings {
-  return normalizeSettings(JSON.parse(raw) as Partial<AppSettings>);
+  return migrateStoredSettings(JSON.parse(raw) as Partial<AppSettings>);
 }
 
 function normalizeFullBackupData(data: AppBackupData, receivingDataDir: string): AppBackupData {
@@ -2528,7 +2753,7 @@ function normalizeFullBackupData(data: AppBackupData, receivingDataDir: string):
 
   return {
     schemaVersion: APP_BACKUP_SCHEMA_VERSION,
-    settings: normalizeSettings(decoded.settings),
+    settings: migrateStoredSettings(decoded.settings),
     profiles: decoded.profiles.map((profile) => normalizeProfile(profile)),
     environments: decoded.environments.map((environment) => ({
       ...environment,
@@ -2818,6 +3043,16 @@ function normalizeExtensionEntity(input: Partial<ExtensionEntity>): ExtensionEnt
   };
 }
 
+/** Disabling a library proxy makes its environments direct, so none may be moved onto a disabled one. */
+function assertProxyUsable(proxy: ProxyEntity): void {
+  if (proxy.status !== "disabled") return;
+  throw Object.assign(new Error(`代理「${proxy.name}」已停用，绑定后环境会直连。请先启用它，或选择其他代理。`), {
+    status: 409,
+    code: "PROXY_DISABLED",
+    params: { proxy: proxy.name },
+  });
+}
+
 function proxyToProfileSettings(proxy: ProxyEntity): BrowserProfile["proxy"] {
   return {
     enabled: proxy.status === "enabled",
@@ -2888,6 +3123,10 @@ function cleanColor(value: unknown, fallback: string): string {
 
 function uniqueStrings(values: unknown[]): string[] {
   return [...new Set(values.filter((value): value is string => typeof value === "string" && value.trim().length > 0).map((value) => value.trim()))];
+}
+
+function sameStrings(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value) => right.includes(value));
 }
 
 function rowsToIds(

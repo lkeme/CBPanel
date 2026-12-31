@@ -12,7 +12,7 @@ import {
   describeXrayNode,
   detectXrayShareLinkProtocol,
   extractXrayShareLinks,
-  hasInsecureParam,
+  xrayInsecureIgnored,
   isMaskedXrayShareLink,
   maskXrayShareLink,
   parseXrayShareLink,
@@ -20,6 +20,7 @@ import {
   tryParseXrayShareLink,
   xrayOutboundFromProxy,
   xrayShareLinkRemark,
+  xrayUnsupportedReason,
 } from "./xray";
 
 const UUID = "b831381d-6324-4d53-ad4f-8cda48b30811";
@@ -118,20 +119,34 @@ test("parseXrayShareLink builds a VLESS REALITY + XHTTP outbound with flow and f
   assert.equal(describeXrayNode(parsed.summary), "vless · xhttp+reality · xhttp packet-up · reality www.microsoft.com");
 });
 
-test("parseXrayShareLink covers mKCP, HTTP/2, HTTPUpgrade and QUIC transports", () => {
-  const kcp = parseXrayShareLink(`vless://${UUID}@kcp.example.com:2000?type=kcp&headerType=wechat-video&seed=secret`);
-  assert.deepEqual(kcp.outbound.streamSettings?.kcpSettings, { header: { type: "wechat-video" }, seed: "secret" });
-  assert.equal(kcp.summary.transportDetail, "mkcp wechat-video");
+test("parseXrayShareLink covers mKCP, HTTPUpgrade and TCP header transports and marks HTTP/2 and QUIC as unsupported", () => {
+  // The engine reads mKCP's seed and header from finalmask only; the fields in kcpSettings are ignored.
+  const kcp = parseXrayShareLink(`vless://${UUID}@kcp.example.com:2000?type=kcp&headerType=wechat-video&seed=secret&mtu=1200`);
+  assert.deepEqual(kcp.outbound.streamSettings?.kcpSettings, { mtu: 1200 });
+  assert.deepEqual(kcp.outbound.streamSettings?.finalmask, {
+    udp: [
+      { type: "mkcp-legacy", settings: { value: "secret" } },
+      { type: "mkcp-legacy", settings: { header: "wechat" } },
+    ],
+  });
+  assert.equal(kcp.summary.transportDetail, "mkcp wechat");
+  assert.deepEqual(kcp.summary.warnings, []);
+  const plainKcp = parseXrayShareLink(`vless://${UUID}@kcp.example.com:2000?type=kcp`);
+  assert.deepEqual(plainKcp.outbound.streamSettings?.finalmask, { udp: [{ type: "mkcp-legacy", settings: {} }] });
+  assert.match(parseXrayShareLink(`vless://${UUID}@kcp.example.com:2000?type=kcp&headerType=nope`).summary.warnings.join(), /nope/);
 
   const h2 = parseXrayShareLink(`vless://${UUID}@h2.example.com:443?type=h2&host=a.example.com,b.example.com&path=/h2&security=tls`);
   assert.deepEqual(h2.outbound.streamSettings?.httpSettings, { path: "/h2", host: ["a.example.com", "b.example.com"] });
   assert.equal(h2.outbound.streamSettings?.tlsSettings?.serverName, "a.example.com");
+  assert.equal(h2.summary.unsupported, "transport-h2");
 
   const upgrade = parseXrayShareLink(`vless://${UUID}@up.example.com:80?type=httpupgrade&path=/up&host=up.example.com`);
   assert.deepEqual(upgrade.outbound.streamSettings?.httpupgradeSettings, { path: "/up", host: "up.example.com" });
 
   const quic = parseXrayShareLink(`vless://${UUID}@quic.example.com:443?type=quic&quicSecurity=aes-128-gcm&key=k&headerType=srtp`);
   assert.deepEqual(quic.outbound.streamSettings?.quicSettings, { security: "aes-128-gcm", key: "k", header: { type: "srtp" } });
+  assert.equal(quic.summary.unsupported, "transport-quic");
+  assert.equal(upgrade.summary.unsupported, undefined);
 
   const tcpHttp = parseXrayShareLink(`vless://${UUID}@tcp.example.com:80?type=tcp&headerType=http&host=camouflage.example.com&path=/index`);
   const header = tcpHttp.outbound.streamSettings?.tcpSettings?.header as { type: string; request: { path: string[]; headers: { Host: string[] } } };
@@ -231,14 +246,118 @@ test("parseXrayShareLink rejects malformed input with a coded error", () => {
   assert.equal(tryParseXrayShareLink("nonsense"), undefined);
 });
 
-test("insecure parameters map to allowInsecure and are reported as a warning", () => {
+test("a node that asks to skip certificate verification runs with a notice, and allowInsecure never reaches the engine", () => {
   const link = `vless://${UUID}@host.example.com:443?security=tls&allowInsecure=1`;
-  assert.equal(hasInsecureParam(link), true);
-  assert.equal(hasInsecureParam(`vless://${UUID}@host.example.com:443?security=tls&allowInsecure=0`), false);
-  assert.equal(hasInsecureParam("vmess://abc"), false);
-  const parsed = parseXrayShareLink(link);
-  assert.equal(parsed.summary.warnings.length, 1);
-  assert.equal(parsed.outbound.streamSettings?.tlsSettings?.allowInsecure, true);
+  assert.equal(parseXrayShareLink(`vless://${UUID}@host.example.com:443?security=tls&allowInsecure=0`).summary.unsupported, undefined);
+  const insecure = [
+    link,
+    "trojan://p@h.example.com:443?insecure=1",
+    "hysteria2://p@h.example.com:443?insecure=1",
+    "https://h.example.com:443?allowInsecure=1",
+    vmessLink({ add: "h.example.com", port: 443, id: UUID, net: "tcp", tls: "tls", insecure: "1" }),
+    `vmess://${Buffer.from(`auto:${UUID}@h.example.com:443`).toString("base64")}?tls=1&allowInsecure=1`,
+    `ss://${Buffer.from("aes-128-gcm:x").toString("base64")}@h.example.com:443?plugin=${encodeURIComponent("v2ray-plugin;tls;host=h;allowInsecure=1")}`,
+    // A pin that is not a digest cannot stand in for the verification.
+    `${link}&pcs=nope`,
+    `vless://${UUID}@h.example.com:443?security=tls&type=xhttp&extra=${encodeURIComponent('{"downloadSettings":{"security":"tls","tlsSettings":{"allowInsecure":true}}}')}`,
+  ];
+  for (const candidate of insecure) {
+    const parsed = parseXrayShareLink(candidate);
+    assert.equal(parsed.summary.unsupported, undefined, candidate);
+    assert.equal(parsed.summary.insecureIgnored, true, candidate);
+    assert.doesNotMatch(JSON.stringify(buildXrayConfig({ localPort: 1, main: parsed.outbound })), /allowInsecure/, candidate);
+  }
+  assert.equal(xrayUnsupportedReason({ scheme: "xray", shareLink: link }), undefined);
+  assert.equal(xrayInsecureIgnored({ scheme: "xray", shareLink: link }), true);
+
+  const pin = "ab".repeat(32);
+  const pinned = [
+    `${link}&pcs=${pin}`,
+    `hysteria2://p@h.example.com:443?insecure=1&pinSHA256=${pin}`,
+    vmessLink({ add: "h.example.com", port: 443, id: UUID, net: "tcp", tls: "tls", insecure: "1", pcs: pin }),
+  ];
+  for (const candidate of pinned) {
+    const parsed = parseXrayShareLink(candidate);
+    assert.equal(parsed.summary.insecureIgnored, undefined, candidate);
+    assert.equal(parsed.outbound.streamSettings?.tlsSettings?.pinnedPeerCertSha256, pin, candidate);
+    assert.equal("allowInsecure" in (parsed.outbound.streamSettings?.tlsSettings ?? {}), false);
+  }
+  // REALITY and plain connections verify no certificate, so there is nothing to skip.
+  assert.equal(parseXrayShareLink(`vless://${UUID}@h.example.com:443?security=none&allowInsecure=1`).summary.insecureIgnored, undefined);
+});
+
+test("obfs=gecko gets the packet size range that makes the engine use it", () => {
+  const mask = (query: string) => {
+    const { summary, outbound } = parseXrayShareLink(`hysteria2://p@h.example.com:443?obfs-password=o&${query}`);
+    return { settings: outbound.streamSettings?.finalmask?.udp?.[0].settings, warnings: summary.warnings.length, detail: summary.transportDetail };
+  };
+  const detail = "hysteria2 · gecko · tls h.example.com";
+  assert.deepEqual(mask("obfs=gecko"), { settings: { password: "o", packetSize: "512-1200" }, warnings: 0, detail });
+  assert.deepEqual(mask("obfs=gecko&minPacketSize=600&maxPacketSize=1000"), { settings: { password: "o", packetSize: "600-1000" }, warnings: 0, detail });
+  assert.deepEqual(mask("obfs=gecko&maxPacketSize=9000"), { settings: { password: "o", packetSize: "512-1200" }, warnings: 1, detail });
+  assert.deepEqual(mask("obfs=salamander&minPacketSize=600").settings, { password: "o" });
+});
+
+test("hysteria2 port hopping is left out behind a front proxy, which the engine cannot hop through", () => {
+  const main = parseXrayShareLink("hysteria2://p@h.example.com:443?mport=20000-30000&obfs=salamander&obfs-password=o").outbound;
+  const plain = parseXrayShareLink("hysteria2://p@h.example.com:443?mport=20000-30000").outbound;
+  const pre = parseXrayShareLink("socks5://front.example.com:1080").outbound;
+  const masks = (options: Pick<Parameters<typeof buildXrayConfig>[0], "main" | "pre">, index = 0) =>
+    (buildXrayConfig({ localPort: 1, ...options }).outbounds[index] as typeof main).streamSettings?.finalmask?.udp?.map((mask) => mask.type);
+  assert.deepEqual(masks({ main }), ["salamander", "udphop"]);
+  assert.deepEqual(masks({ main, pre }), ["salamander"]);
+  assert.equal(masks({ main: plain, pre }), undefined);
+  assert.deepEqual(masks({ main: pre, pre: plain }, 1), ["udphop"], "the front proxy itself dials directly");
+  assert.deepEqual(masks({ main }), ["salamander", "udphop"], "the parsed node is not changed");
+});
+
+test("certificate pins are read as hex, colon-separated hex and base64, also where v1.0.24 put them", () => {
+  const digest = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 37 + 251) % 256));
+  const hex = digest.toString("hex");
+  const colons = hex.toUpperCase().match(/../g)!.join(":");
+  const pinOf = (link: string) => parseXrayShareLink(link).outbound.streamSettings?.tlsSettings;
+  for (const form of [hex, colons, encodeURIComponent(digest.toString("base64")), digest.toString("base64"), digest.toString("base64url")]) {
+    assert.equal(pinOf(`hysteria2://p@h.example.com:443?pinSHA256=${form}`)?.pinnedPeerCertSha256, hex, form);
+  }
+  assert.equal(pinOf(`trojan://p@h.example.com:443?pcs=${colons},${"cd".repeat(32)}`)?.pinnedPeerCertSha256, `${hex},${"cd".repeat(32)}`);
+  // Clash imports used to store the certificate digest as the uTLS fingerprint.
+  const stored = pinOf(`trojan://p@h.example.com:443?fp=${encodeURIComponent(colons)}`);
+  assert.equal(stored?.fingerprint, undefined);
+  assert.equal(stored?.pinnedPeerCertSha256, hex);
+});
+
+test("share links carry vcn, ech, pqv and XHTTP extra, and unknown parameters are named", () => {
+  const extra = { xPaddingBytes: "100-1000", headers: { "X-A": "b" } };
+  const link = parseXrayShareLink(
+    `vless://${UUID}@h.example.com:443?security=tls&type=xhttp&path=%2Fx&vcn=a.example.com%2Cb.example.com&ech=AEX%2B&extra=${encodeURIComponent(JSON.stringify(extra))}`,
+  );
+  assert.equal(link.outbound.streamSettings?.tlsSettings?.verifyPeerCertByName, "a.example.com,b.example.com");
+  assert.equal(link.outbound.streamSettings?.tlsSettings?.echConfigList, "AEX+");
+  assert.deepEqual(link.outbound.streamSettings?.xhttpSettings, { path: "/x", mode: "auto", extra });
+  assert.deepEqual(link.summary.warnings, []);
+
+  const reality = `vless://${UUID}@h.example.com:443?security=reality&pbk=SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc&sni=s`;
+  const verifyKey = "A".repeat(2603);
+  assert.equal(parseXrayShareLink(`${reality}&pqv=${verifyKey}`).outbound.streamSettings?.realitySettings?.mldsa65Verify, verifyKey);
+  const badKey = parseXrayShareLink(`${reality}&pqv=short`);
+  assert.equal(badKey.outbound.streamSettings?.realitySettings?.mldsa65Verify, undefined);
+  assert.match(badKey.summary.warnings.join(), /pqv/);
+
+  const odd = parseXrayShareLink(`vless://${UUID}@h.example.com:443?type=xhttp&extra=%7Bbroken&fm=%7B%7D&packetEncoding=xudp`);
+  assert.equal(odd.summary.warnings.length, 2);
+  assert.match(odd.summary.warnings.join(), /fm/);
+  assert.doesNotMatch(odd.summary.warnings.join(), /packetEncoding/);
+});
+
+test("padded base64 credentials survive URL escaping in socks and ss links", () => {
+  const user = Buffer.from("alice:s3cr").toString("base64");
+  assert.ok(user.endsWith("=="));
+  assert.deepEqual(parseXrayShareLink(`socks://${user}@h.example.com:1080`).outbound.settings, { address: "h.example.com", port: 1080, user: "alice", pass: "s3cr" });
+  const method = Buffer.from("aes-128-gcm:pw12").toString("base64");
+  assert.ok(method.endsWith("="));
+  const ss = parseXrayShareLink(`ss://${encodeURIComponent(method)}@h.example.com:8388`);
+  assert.equal(ss.outbound.settings.method, "aes-128-gcm");
+  assert.equal(ss.outbound.settings.password, "pw12");
 });
 
 test("maskXrayShareLink hides everything that authenticates and is idempotent", () => {
@@ -282,7 +401,10 @@ test("xrayOutboundFromProxy wraps the native schemes and delegates share links",
 test("buildXrayConfig exposes one loopback SOCKS inbound routed to the main outbound", () => {
   const main = parseXrayShareLink(`vless://${UUID}@main.example.com:443?security=tls&type=ws&path=/m&host=cdn.example.com`).outbound;
   const config = buildXrayConfig({ localPort: 34567, main, logLevel: "error" });
-  assert.deepEqual(config.log, { loglevel: "error" });
+  // Without `access` the engine prints every destination host to its output.
+  assert.deepEqual(config.log, { loglevel: "error", access: "none" });
+  assert.deepEqual(buildXrayConfig({ localPort: 1, main }).log, { loglevel: "warning", access: "none" });
+  assert.deepEqual(buildXrayConfig({ localPort: 1, main, logLevel: "debug" }).log, { loglevel: "debug" });
   assert.equal(config.inbounds.length, 1);
   assert.equal(config.inbounds[0].listen, "127.0.0.1");
   assert.equal(config.inbounds[0].port, 34567);
@@ -387,14 +509,17 @@ test("parseXrayShareLink maps a hysteria2 link onto Xray's Hysteria2 outbound", 
   assert.equal(stream?.security, "tls");
   assert.deepEqual(stream?.tlsSettings?.alpn, ["h3"]);
   assert.equal(stream?.tlsSettings?.serverName, "cdn.example.com");
-  assert.equal(stream?.tlsSettings?.allowInsecure, true);
+  assert.equal(parsed.summary.unsupported, undefined);
   assert.equal(stream?.tlsSettings?.pinnedPeerCertSha256, "ab".repeat(32));
   assert.deepEqual(stream?.hysteriaSettings, { version: 2, auth: "user:pass" });
-  assert.deepEqual(stream?.finalmask?.udp, [{ type: "salamander", settings: { password: "obfs-secret" } }]);
+  assert.deepEqual(stream?.finalmask?.udp, [
+    { type: "salamander", settings: { password: "obfs-secret" } },
+    { type: "udphop", settings: { mode: "intervallocal,intervalremote", interval: 30, remotePorts: "20000-50000" } },
+  ]);
   const quicParams = stream?.finalmask?.quicParams as Record<string, unknown>;
   assert.equal(quicParams.brutalUp, "100 mbps");
   assert.equal(quicParams.brutalDown, "200 mbps");
-  assert.deepEqual(quicParams.udpHop, { ports: "20000-50000", interval: 30 });
+  assert.equal("udpHop" in quicParams, false);
 
   const alias = parseXrayShareLink("hy2://secret@hy.example.com#Alias");
   assert.equal(alias.summary.protocol, "hysteria");

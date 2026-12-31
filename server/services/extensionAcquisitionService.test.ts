@@ -173,6 +173,16 @@ test("search deduplicates canonical ids and keeps provider continuation opaque",
   assert.equal(calls.length, 2);
 });
 
+test("search results keep their banners and the observed catalog version", async () => {
+  const service = createService(catalogProvider(async () => ({
+    ...emptyPage(),
+    items: [{ ...catalogItem(STORE_ID), version: "9.9", bannerUrls: ["https://lhimg.crxsoso.com/banner"] }],
+  })), () => acquisitionSettings());
+  const [item] = (await service.search({ query: "banner" })).items;
+  assert.deepEqual(item?.bannerUrls, ["https://lhimg.crxsoso.com/banner"]);
+  assert.equal(service.catalogObservation(item!.observationId!, STORE_ID)?.version, "9.9");
+});
+
 test("catalog cursors are bound to their normalized query and expire distinctly", async () => {
   let now = Date.parse("2026-08-27T00:00:00.000Z");
   let calls = 0;
@@ -414,11 +424,21 @@ test("detail enrichment re-normalizes provider metadata and rejects non-canonica
         manifestVersion: 3,
         developer: "Jan Biniok",
         iconUrl: "https://lhimg.crxsoso.com/detail-icon",
+        bannerUrls: [
+          "https://lhimg.crxsoso.com/banner-1",
+          "https://lhimg.crxsoso.com/banner-1",
+          "https://attacker.test/banner",
+          ...Array.from({ length: 8 }, (_, index) => `https://lhimg.crxsoso.com/extra-${index}`),
+        ],
       }),
     },
   });
 
   const item = await service.detail(STORE_ID);
+  assert.deepEqual(item?.bannerUrls, [
+    "https://lhimg.crxsoso.com/banner-1",
+    ...Array.from({ length: 5 }, (_, index) => `https://lhimg.crxsoso.com/extra-${index}`),
+  ]);
   assert.equal(item?.name, "Enriched extension");
   assert.equal(item?.version, "5.5.0");
   assert.equal(item?.overview, "Full extension overview");

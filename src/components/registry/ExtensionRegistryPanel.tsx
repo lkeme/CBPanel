@@ -11,8 +11,6 @@ import type {
   ExtensionSourceKind,
   ExtensionUpdatePolicy,
 } from "../../shared/entities";
-import type { AppSettings } from "../../shared/settings";
-import { DEFAULT_APP_SETTINGS } from "../../shared/settings";
 import type {
   ExtensionArtifactProviderId,
   ExtensionCatalogItem,
@@ -29,7 +27,7 @@ import {
   type ExtensionAcquisitionSessionState,
   type ExtensionUpdateProviderTransitionState,
 } from "../../hooks/extensionAcquisitionState";
-import { useExtensionAcquisition } from "../../hooks/useExtensionAcquisition";
+import { useExtensionAcquisition, type ExtensionAcquisitionController } from "../../hooks/useExtensionAcquisition";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../ui/dropdown-menu";
 import { Switch } from "../ui/switch";
 import type { ExtensionModuleStat } from "./registryStats";
@@ -84,10 +82,11 @@ type ExtensionActions = {
 };
 
 type ExtensionRegistryPanelProps = ExtensionActions & {
+  /** Owned above this view, so an install survives leaving the page. */
+  acquisitionController: ExtensionAcquisitionController;
   busy: string;
   extensions: ExtensionEntity[];
   extensionStats: ExtensionModuleStat[];
-  settings?: AppSettings;
   locale: string;
   t: Translate;
   toast: Notify;
@@ -385,11 +384,25 @@ function ExtensionAcquisitionContentLoading({ t }: { t: Translate }) {
   );
 }
 
+/** Where the page opens when an acquisition is still waiting for the user, or finished without them. */
+export function resumedExtensionAcquisitionView(
+  session: ExtensionAcquisitionSessionState,
+  extensions: ExtensionEntity[],
+): { workspaceView: "library" | "get"; checking?: ExtensionEntity } {
+  const { lastRequest, view, error, operation } = session;
+  const settled = operation === "idle" && (view ? view.status === "cancelled" : !error);
+  if (!lastRequest || settled) return { workspaceView: "library" };
+  const checking = lastRequest.purpose === "update"
+    ? extensions.find((extension) => extension.id === lastRequest.targetExtensionId)
+    : undefined;
+  return checking ? { workspaceView: "library", checking } : { workspaceView: "get" };
+}
+
 export function ExtensionRegistryPanel({
+  acquisitionController,
   busy,
   extensions,
   extensionStats,
-  settings,
   locale,
   t,
   toast,
@@ -408,24 +421,24 @@ export function ExtensionRegistryPanel({
   updateExtension,
 }: ExtensionRegistryPanelProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
-  const [workspaceView, setWorkspaceView] = useState<"library" | "get">("library");
-  const [checking, setChecking] = useState<ExtensionEntity>();
+  const acquisition = useExtensionAcquisition(acquisitionController);
+  const [resumed] = useState(() => resumedExtensionAcquisitionView(acquisition.state.session, extensions));
+  const [workspaceView, setWorkspaceView] = useState<"library" | "get">(resumed.workspaceView);
+  const [checking, setChecking] = useState<ExtensionEntity | undefined>(resumed.checking);
   // State updates are asynchronous: a double click in one tick would otherwise let both calls pass
   // the guard before React re-renders. This ref is the synchronous reentrancy lock.
-  const checkingRef = useRef(false);
+  const checkingRef = useRef(Boolean(resumed.checking));
   const [libraryQuery, setLibraryQuery] = useState("");
   const [sourceSettingsOpen, setSourceSettingsOpen] = useState(false);
   const [savingCapabilityId, setSavingCapabilityId] = useState<ExtensionArtifactProviderId | undefined>();
   const [catalogViewMode, setCatalogViewMode] = useState<"two" | "four">("two");
-  const [catalogDetail, setCatalogDetail] = useState<ExtensionCatalogItem | undefined>();
+  const [catalogDetail, setCatalogDetail] = useState<ExtensionCatalogItem | undefined>(() => (
+    resumed.workspaceView === "get" ? acquisition.state.selection?.catalogItem : undefined
+  ));
   const catalogDetailRequestRef = useRef(0);
   const acquisitionWorkspaceRef = useRef<HTMLDivElement>(null);
   const catalogScrollContainerRef = useRef<HTMLElement | null>(null);
   const catalogScrollTopRef = useRef(0);
-  const acquisition = useExtensionAcquisition({
-    settings: settings?.extensionAcquisition ?? DEFAULT_APP_SETTINGS.extensionAcquisition,
-    reloadState,
-  });
   const acquisitionT: ExtensionAcquisitionUiTranslator = (key, params) => t(key as TranslationKey, params);
   const browserRuntimeIdentities = useBrowserRuntimeIdentities(extensions);
   const installedStoreIds = useMemo(() => new Set(

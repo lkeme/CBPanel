@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { unzipSync, zipSync } from "fflate";
 import { SqlitePanelRepository } from "../storage/sqliteStore";
-import { ExtensionService, extractCrxPublicKey } from "./extensionService";
+import { analyzePermissionRisks, ExtensionService, extractCrxPublicKey } from "./extensionService";
 
 const PRESET_MANIFEST_KEY = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAcbpanelTestManifestKey";
 
@@ -239,19 +239,53 @@ test("ensureExtensionsInstalled returns only valid unpacked paths", async () => 
   repository.close();
 });
 
-test("ensureExtensionsInstalled reports disabled bound extensions instead of dropping them silently", async () => {
+test("checking a shared extension at launch preserves proxy edit order across restarts", async (t) => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  t.after(async () => {
+    repository.close();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const service = new ExtensionService({ repository, extensionCacheDir: path.join(directory, "extensions") });
+  const a = await repository.createProfile({ name: "A" });
+  const b = await repository.createProfile({ name: "B" });
+  const extension = await service.importDirectory(await writeExtensionDirectory(directory, "shared"), "reference");
+  await service.bindToEnvironments(extension.id, [b.id, a.id]);
+  await repository.updateProfile(b.id, { updatedAt: "2025-01-01T00:00:00.000Z" });
+  await repository.updateProfile(a.id, { updatedAt: "2025-01-02T00:00:00.000Z" });
+  assert.deepEqual((await repository.listProfiles()).map((profile) => profile.name), ["A", "B"]);
+
+  const proxy = await repository.createProxy({ name: "Exit", scheme: "http", host: "proxy.test", port: "8080" });
+  await repository.updateEnvironment(b.id, { proxyId: proxy.id });
+  const saved = await repository.listProfiles();
+  assert.deepEqual(saved.map((profile) => profile.name), ["B", "A"]);
+  assert.equal(saved[0].proxy.host, proxy.host);
+
+  assert.deepEqual((await service.ensureExtensionsInstalled(b.id)).paths, [extension.localPath]);
+  repository.close();
+  await repository.initialize();
+  assert.deepEqual(await repository.listProfiles(), saved);
+  for (const profile of saved) {
+    assert.equal((await repository.getEnvironment(profile.id))?.runtimeProfile.updatedAt, profile.updatedAt);
+  }
+});
+
+test("disabling an extension skips it on launch across environments and re-enabling preserves both bindings", async () => {
   const directory = await makeTempDir();
   const repository = new SqlitePanelRepository({ dataDir: directory });
   const service = new ExtensionService({ repository, extensionCacheDir: path.join(directory, "extensions") });
   const profile = await repository.createProfile({ name: "Disabled Extension Runtime" });
+  const second = await repository.createProfile({ name: "Second Runtime" });
   const enabled = await service.importDirectory(await writeExtensionDirectory(directory, "enabled-extension"), "reference");
   const disabled = await service.importDirectory(
     await writeExtensionDirectory(directory, "disabled-extension", { name: "Disabled Extension" }),
     "reference",
   );
-  await repository.updateExtension(disabled.id, { status: "disabled" });
-  await repository.bindExtensionToEnvironments(enabled.id, [profile.id]);
-  await repository.bindExtensionToEnvironments(disabled.id, [profile.id]);
+  await service.bindToEnvironments(enabled.id, [profile.id]);
+  await service.bindToEnvironments(disabled.id, [profile.id, second.id]);
+  const bindings = () => Promise.all([profile, second].map(({ id }) => repository.listEnvironmentExtensionBindings(id)));
+  const original = await bindings();
+  await service.updatePreferences(disabled.id, { status: "disabled" });
 
   const ensured = await service.ensureExtensionsInstalled(profile.id);
 
@@ -260,6 +294,13 @@ test("ensureExtensionsInstalled reports disabled bound extensions instead of dro
   const disabledWarning = ensured.warnings.find((warning) => warning.name === "Disabled Extension");
   assert.match(disabledWarning?.reason ?? "", /扩展已停用/);
   assert.match(disabledWarning?.reason ?? "", /浏览器可能回收未加载扩展的本地数据/);
+  assert.deepEqual((await service.ensureExtensionsInstalled(second.id)).paths, []);
+  assert.deepEqual(await bindings(), original);
+
+  await service.updatePreferences(disabled.id, { status: "enabled" });
+  assert.ok((await service.ensureExtensionsInstalled(profile.id)).paths.includes(disabled.localPath!));
+  assert.deepEqual((await service.ensureExtensionsInstalled(second.id)).paths, [disabled.localPath]);
+  assert.deepEqual(await bindings(), original);
 
   repository.close();
 });
@@ -703,6 +744,16 @@ test("permission risk analysis covers all-urls patterns, optional permissions an
   repository.close();
 });
 
+test("an all-sites pattern stays a high risk when it names a port", () => {
+  const risks = analyzePermissionRisks({
+    hostPermissions: ["*://*:*/*", "https://*:8443/*", "http://localhost:3000/*"],
+  });
+  assert.deepEqual(risks.map((risk) => [risk.permission, risk.level]), [
+    ["*://*:*/*", "high"],
+    ["https://*:8443/*", "high"],
+  ]);
+});
+
 test("file mutating extension operations are blocked while a bound environment runs", async () => {
   const directory = await makeTempDir();
   const repository = new SqlitePanelRepository({ dataDir: directory });
@@ -795,7 +846,7 @@ test("migrateIdentity rolls back the pinned key when the reinstall fails", async
   repository.close();
 });
 
-test("migrateIdentity keeps the pinned key when the failed reinstall already injected it", async () => {
+test("migrateIdentity puts the unpinned package back when the reinstall fails after injecting the key", async () => {
   const directory = await makeTempDir();
   const repository = new SqlitePanelRepository({ dataDir: directory });
   const service = new ExtensionService({ repository, extensionCacheDir: path.join(directory, "extensions") });
@@ -810,8 +861,9 @@ test("migrateIdentity keeps the pinned key when the failed reinstall already inj
   await assert.rejects(service.migrateIdentity(imported.id), assertBadRequest(/must include name, version/));
   const after = await repository.getExtension(imported.id);
 
-  assert.ok(after?.manifestKey);
-  assert.equal(await readManifestKeyFromDirectory(after!.localPath!), after?.manifestKey);
+  assert.equal(after?.manifestKey, undefined);
+  assert.equal(await readManifestKeyFromDirectory(after!.localPath!), undefined);
+  assert.equal((await service.check(imported.id)).version, imported.version, "the previous package is loadable again");
 
   repository.close();
 });
@@ -1266,6 +1318,65 @@ test("import overwrite keeps id and manifestKey while updating package body", as
   assert.deepEqual((await repository.getEnvironment(profile.id))?.extensionIds, [first.id]);
   assert.equal((await repository.listExtensions()).length, 1);
 
+  repository.close();
+});
+
+test("a refused or failed upload overwrite keeps the stored archive and the unpacked package", async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const active = new Set<string>();
+  const service = new ExtensionService({
+    repository,
+    extensionCacheDir: path.join(directory, "extensions"),
+    activeEnvironmentIds: () => active,
+  });
+  const environment = await repository.createProfile({ name: "Upload Overwrite" });
+  const first = makeExtensionZip({ name: "Upload", version: "1.0.0" });
+  const next = makeExtensionZip({ name: "Upload", version: "1.1.0" });
+  const imported = await service.importUploadedArchive(first, "zip");
+  await service.bindToEnvironments(imported.id, [environment.id]);
+  const overwrite = { conflictDisposition: "overwrite", conflictExtensionId: imported.id } as const;
+  const assertUntouched = async () => {
+    assert.deepEqual(await fs.readFile(imported.sourceUrl), Buffer.from(first));
+    assert.deepEqual(await listDirectoryNames(path.dirname(imported.sourceUrl)), [path.basename(imported.sourceUrl)]);
+    assert.deepEqual(await listDirectoryNames(path.join(directory, "extensions")), [imported.id]);
+    assert.equal((await service.reinstall(imported.id)).version, "1.0.0");
+  };
+
+  active.add(environment.id);
+  await assert.rejects(service.importUploadedArchive(next, "zip", overwrite), assertCode("EXTENSION_IN_USE"));
+  active.clear();
+  await assertUntouched();
+
+  await assert.rejects(service.importUploadedArchive(makeManifestZip("{"), "zip", overwrite));
+  await assertUntouched();
+
+  const updateExtension = repository.updateExtension.bind(repository);
+  repository.updateExtension = async () => { throw new Error("database is locked"); };
+  await assert.rejects(service.importUploadedArchive(next, "zip", overwrite), /database is locked/);
+  repository.updateExtension = updateExtension;
+  await assertUntouched();
+
+  const updated = await service.importUploadedArchive(next, "zip", overwrite);
+  assert.equal(updated.version, "1.1.0");
+  assert.deepEqual(await fs.readFile(updated.sourceUrl), Buffer.from(next));
+  assert.equal((await service.reinstall(imported.id)).version, "1.1.0");
+  repository.close();
+});
+
+test("startup settles an upload overwrite that was interrupted between the archive and the row", async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const service = new ExtensionService({ repository, extensionCacheDir: path.join(directory, "extensions") });
+  const original = makeExtensionZip({ name: "Interrupted", version: "1.0.0" });
+  const imported = await service.importUploadedArchive(original, "zip");
+  await fs.writeFile(imported.sourceUrl, makeExtensionZip({ name: "Interrupted", version: "1.1.0" }));
+  await fs.writeFile(`${imported.sourceUrl}.old-1`, original);
+  await fs.writeFile(`${imported.sourceUrl}.tmp-2`, "partial");
+
+  await service.initialize();
+  assert.deepEqual(await fs.readFile(imported.sourceUrl), Buffer.from(original));
+  assert.deepEqual(await listDirectoryNames(path.dirname(imported.sourceUrl)), [path.basename(imported.sourceUrl)]);
   repository.close();
 });
 
@@ -1847,6 +1958,40 @@ test("install and reinstall still refuse an unapproved permission increase", asy
   repository.close();
 });
 
+test("a copied folder that gained permissions needs approval in every install state", async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const service = new ExtensionService({ repository, extensionCacheDir: path.join(directory, "extensions") });
+  const environment = await repository.createProfile({ name: "Folder Permissions" });
+  const source = await writeExtensionDirectory(directory, "folder-permissions");
+  const imported = await service.importDirectory(source);
+  await service.bindToEnvironments(imported.id, [environment.id]);
+  await fs.writeFile(
+    path.join(source, "manifest.json"),
+    JSON.stringify({ ...extensionManifest(), version: "2.0.0", permissions: ["storage", "debugger"] }),
+  );
+
+  await assert.rejects(service.reinstall(imported.id), assertCode("EXTENSION_UPDATE_PERMISSIONS"));
+  assert.deepEqual((await repository.getExtension(imported.id))?.permissions, ["storage"]);
+
+  await repository.updateExtension(imported.id, { installState: "installed" });
+  await fs.rm(imported.localPath!, { recursive: true });
+  await assert.rejects(service.ensureExtensionsInstalled(environment.id), assertConflict(/is not installed/));
+  for (let launch = 0; launch < 2; launch += 1) {
+    await assert.rejects(service.ensureExtensionsInstalled(environment.id), (error: unknown) => {
+      assert.equal((error as { code?: string }).code, "EXTENSION_UPDATE_PERMISSIONS");
+      assert.match((error as Error).message, /debugger.*Extensions page/);
+      return true;
+    });
+    assert.equal((await repository.getExtension(imported.id))?.installState, "update-available");
+  }
+
+  const approved = await service.update(imported.id, { approveAddedPermissions: ["debugger"] });
+  assert.equal(approved.version, "2.0.0");
+  await service.ensureExtensionsInstalled(environment.id);
+  repository.close();
+});
+
 test("checkUpdate marks local directory copy update-available when source version changes", async () => {
   const directory = await makeTempDir();
   const repository = new SqlitePanelRepository({ dataDir: directory });
@@ -2002,6 +2147,32 @@ test("readIconAsset accepts package-root icon paths and falls back to action.def
   assert.deepEqual([...Buffer.from(actionOnlyAsset.data, "base64")], [0x01, 0x02]);
 
   repository.close();
+});
+
+test("readIconAsset reports files it cannot read right now as temporary", {
+  skip: process.platform === "win32" || process.getuid?.() === 0 ? "needs POSIX permissions" : false,
+}, async (t) => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const service = new ExtensionService({ repository, extensionCacheDir: path.join(directory, "extensions") });
+  const source = await writeExtensionDirectory(directory, "locked-extension", { icons: { "128": "icons/128.png" } });
+  await fs.mkdir(path.join(source, "icons"));
+  await fs.writeFile(path.join(source, "icons", "128.png"), "png");
+  const { id, localPath } = await service.importDirectory(source);
+  t.after(() => repository.close());
+
+  // The directory without search permission makes the stat itself fail.
+  for (const [name, mode] of [["manifest.json", 0o644], ["icons/128.png", 0o644], ["icons", 0o755]] as const) {
+    await fs.chmod(path.join(localPath!, name), 0);
+    await assert.rejects(service.readIconAsset(id), { status: 503 }, name);
+    await fs.chmod(path.join(localPath!, name), mode);
+  }
+  assert.ok((await service.readIconAsset(id))?.data);
+
+  await fs.rm(path.join(localPath!, "icons"), { recursive: true });
+  await assert.rejects(service.readIconAsset(id), { status: 404 });
+  await fs.writeFile(path.join(localPath!, "manifest.json"), "{");
+  await assert.rejects(service.readIconAsset(id), { status: 400 });
 });
 
 test("readIconAsset refuses an oversized manifest icon instead of buffering it", async () => {

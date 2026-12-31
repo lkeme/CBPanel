@@ -16,12 +16,14 @@ import {
   type NetworkTraceSettings,
   type XrayNativeProxyRouting,
   type XraySettings,
+  normalizeNetworkTraceSettings,
 } from "../../shared/settings";
 import { downloadProgressDetail } from "../../shared/downloadProgress";
 import type { XrayEngineOperationPhase } from "../../shared/entities";
 import { XRAY_LOG_LEVELS, XRAY_UTLS_FINGERPRINTS, type XrayLogLevel, type XrayUtlsFingerprint } from "../../shared/xray";
 import { NetworkTraceProviderIcon } from "./networkTraceProviderIcons";
-import { ChoiceList, ChoiceOption, clampChoiceIndex, closeOnFocusLeave, nextChoiceIndex } from "../ui/choice-list";
+import { ChoiceList, ChoiceOption, clampChoiceIndex, closeOnFocusLeave, focusChoiceTrigger, nextChoiceIndex } from "../ui/choice-list";
+import { DraftInput } from "../ui/DraftInput";
 import { Field, InfoTip, NumberField, Segmented, ToggleField } from "../ui/form-controls";
 import { SelectMenu } from "../ui/SelectMenu";
 
@@ -67,6 +69,11 @@ export function NetworkSettingsPanel({
     void saveSettings({ networkTrace: { ...trace, ...patch } });
   }
 
+  // Storage drops an address it cannot parse, so an empty result for non-empty text is the rejection.
+  function urlIssue(text: string, stored: string): string | undefined {
+    return text.trim() && !stored ? t("settings.httpUrlInvalid") : undefined;
+  }
+
   function saveXray(patch: Partial<XraySettings>) {
     void saveSettings({ xray: { ...settings.xray, ...patch } });
   }
@@ -89,10 +96,16 @@ export function NetworkSettingsPanel({
           />
         </Field>
         {trace.providerId === "custom" && (
-          <Field label={t("networkTrace.customUrl")} wide help={t("networkTrace.customUrlHelp")}>
-            <input
+          <Field
+            label={t("networkTrace.customUrl")}
+            wide
+            help={t("networkTrace.customUrlHelp")}
+            error={trace.customProviderUrl ? undefined : t("networkTrace.customUrlMissing")}
+          >
+            <DraftInput
               value={trace.customProviderUrl}
-              onChange={(event) => saveTrace({ customProviderUrl: event.target.value })}
+              validate={(url) => urlIssue(url, normalizeNetworkTraceSettings({ customProviderUrl: url }).customProviderUrl)}
+              onCommit={(customProviderUrl) => saveTrace({ customProviderUrl })}
               placeholder="https://example.com/cdn-cgi/trace"
             />
           </Field>
@@ -124,9 +137,10 @@ export function NetworkSettingsPanel({
         </Field>
         {trace.githubMirrorProviderId === "custom" && (
           <Field label={t("githubMirror.customPrefix")} wide>
-            <input
+            <DraftInput
               value={trace.customGithubMirrorPrefix}
-              onChange={(event) => saveTrace({ customGithubMirrorPrefix: event.target.value })}
+              validate={(url) => urlIssue(url, normalizeNetworkTraceSettings({ customGithubMirrorPrefix: url }).customGithubMirrorPrefix)}
+              onCommit={(customGithubMirrorPrefix) => saveTrace({ customGithubMirrorPrefix })}
               placeholder="https://gh-proxy.com/"
             />
           </Field>
@@ -258,9 +272,9 @@ function XrayEngineSection({
         </div>
       )}
       <Field label={t("xray.customBinaryPath")} wide>
-        <input
+        <DraftInput
           value={settings.customBinaryPath}
-          onChange={(event) => saveXray({ customBinaryPath: event.target.value })}
+          onCommit={(customBinaryPath) => saveXray({ customBinaryPath })}
           placeholder={t("xray.customBinaryPathPlaceholder")}
         />
       </Field>
@@ -387,6 +401,7 @@ function NetworkTraceProviderSelect({
         aria-label={t("networkTrace.provider")}
         aria-expanded={open}
         className="network-trace-trigger"
+        onMouseDown={focusChoiceTrigger}
         onClick={() => {
           if (!open) openAt(selectedIndex);
           else setOpen(false);
@@ -600,6 +615,7 @@ function GithubMirrorSelect({
         aria-label={t("githubMirror.provider")}
         aria-expanded={open}
         className="github-mirror-trigger"
+        onMouseDown={focusChoiceTrigger}
         onClick={() => {
           if (!open) openAt(selectedIndex);
           else setOpen(false);

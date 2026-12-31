@@ -7,19 +7,28 @@ const LOOPBACK_HOST = "127.0.0.1";
  * A loopback port that is free for both TCP and UDP at once. Xray's SOCKS inbound binds both
  * (UDP for `udp: true`), and a port that only the TCP side can take makes the engine fail to start
  * with a bind error that looks like a random crash. Adapted from GeekezBrowser's local-proxy-port.js.
+ *
+ * Nothing holds the port once this returns. `reserved` is the caller's record of the ports it has
+ * handed out: they are never given twice, and the new one is added before anyone else can draw it.
  */
-export async function allocateLocalProxyPort(options: { host?: string; maxAttempts?: number } = {}): Promise<number> {
+export async function allocateLocalProxyPort(
+  options: { host?: string; maxAttempts?: number; reserved?: Set<number> } = {},
+): Promise<number> {
   const host = options.host ?? LOOPBACK_HOST;
   const maxAttempts = options.maxAttempts ?? 20;
   let lastError: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
       const port = await listenTcpOnFreePort(host);
+      if (options.reserved?.has(port)) continue;
+      options.reserved?.add(port);
       try {
+        // The TCP listener was released by listenTcpOnFreePort before the UDP probe; nothing to close.
         await bindUdp(host, port);
         return port;
-      } finally {
-        // The TCP listener was released by listenTcpOnFreePort before the UDP probe; nothing to close.
+      } catch (error) {
+        options.reserved?.delete(port);
+        throw error;
       }
     } catch (error) {
       lastError = error;

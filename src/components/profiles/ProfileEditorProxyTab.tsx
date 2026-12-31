@@ -1,20 +1,20 @@
-import { useEffect, useRef, useState } from "react";
-
 import type { Locale, TranslationKey } from "../../i18n";
 import {
   type BrowserProfile,
   type ProxySettings,
   buildProxyUrl,
-  parseProxyUrlInput,
   proxyUrlFromParts,
 } from "../../shared/profile";
+import { parseProxyUrlText } from "../../shared/proxyUrlText";
 import type { BrowserEnvironment, ProxyEntity, XrayEngineStatus } from "../../shared/entities";
 import type { XrayNativeProxyRouting } from "../../shared/settings";
+import { pendingProxyRemoval, proxyRemovalText } from "../../shared/proxyRemoval";
 import { detectXrayShareLinkProtocol, type XrayUtlsFingerprint } from "../../shared/xray";
 import { Field, Segmented } from "../ui/form-controls";
 import { Switch } from "../ui/switch";
 import { EnhancedProxyRow } from "./ProfileEditorAdvancedPanels";
 import { ManagedProxyPicker, ManualProxyFields, ProxyCheckPanel, type ProxySourceMode } from "./ProfileEditorProxyFields";
+import { type ProxyUrlInput, proxyUrlFieldError, proxyUrlFieldText, proxyUrlKey } from "./proxyEditorState";
 
 export function ProfileEditorProxyTab({
   copyManagedProxyToLocal,
@@ -23,6 +23,7 @@ export function ProfileEditorProxyTab({
   setDraft,
   setDraftProxyLibraryId,
   setDraftProxyLocal,
+  setProxyUrlInput,
   busy,
   globalUtlsFingerprint,
   localProxyDraftIds,
@@ -30,6 +31,7 @@ export function ProfileEditorProxyTab({
   proxies,
   proxyLibraryDraftIds,
   proxyCheck,
+  proxyUrlInput,
   checkProxy,
   installXray,
   nativeProxyRouting,
@@ -48,6 +50,7 @@ export function ProfileEditorProxyTab({
   setDraft: (draft: BrowserProfile) => void;
   setDraftProxyLibraryId: (draftId: string, proxyId: string) => void;
   setDraftProxyLocal: (draftId: string) => void;
+  setProxyUrlInput: (input: ProxyUrlInput) => void;
   busy: string;
   localProxyDraftIds: Set<string>;
   /** The display locale, so a library check summary matches the proxy table's column. */
@@ -55,6 +58,7 @@ export function ProfileEditorProxyTab({
   proxies: ProxyEntity[];
   proxyLibraryDraftIds: Record<string, string>;
   proxyCheck: string;
+  proxyUrlInput: ProxyUrlInput;
   checkProxy: () => Promise<void>;
   resolveProxyGeoip: () => Promise<void>;
   saveDraftProxyToLibrary: () => Promise<void>;
@@ -64,29 +68,17 @@ export function ProfileEditorProxyTab({
   const forcedLocal = localProxyDraftIds.has(draft.id);
   const selectedLibraryProxyId = forcedLocal ? "" : proxyLibraryDraftIds[draft.id] || environmentProxyId;
   const proxyMode: ProxySourceMode = selectedLibraryProxyId ? "managed" : "local";
-  const [proxyUrlError, setProxyUrlError] = useState("");
-  // The raw URL field is typed text, not a projection of the proxy: `updateProxyRaw` already writes the
-  // parsed fields and the raw string back onto the draft, and syncing the input from `draft.proxy` on
-  // every change would overwrite anything the parser could not represent (a half-typed host, a scheme
-  // the parser rejects) and move the caret. Only a different profile or an external change to the
-  // stored proxy resets it.
-  const [proxyUrlText, setProxyUrlText] = useState(() => draft.proxy.raw || proxyUrlFromParts(draft.proxy));
-  const syncKey = `${draft.id}\u0000${draft.proxy.raw}\u0000${draft.proxy.scheme}\u0000${draft.proxy.host}\u0000${draft.proxy.port}`;
-  const lastSyncKey = useRef(syncKey);
-
-  useEffect(() => {
-    if (lastSyncKey.current === syncKey) return;
-    lastSyncKey.current = syncKey;
-    setProxyUrlError("");
-    setProxyUrlText(draft.proxy.raw || proxyUrlFromParts(draft.proxy));
-  }, [draft.proxy, syncKey]);
+  // The raw URL field is typed text, not a projection of the proxy: rebuilding it from the draft would
+  // overwrite anything the parser could not represent (a half-typed host, a scheme it rejects) and move
+  // the caret. `proxyUrlInput` carries such text for as long as the proxy it was typed over stays put.
+  const proxyUrlError = proxyUrlFieldError(draft, proxyUrlInput, t);
+  const proxyUrlText = proxyUrlFieldText(draft, proxyUrlInput);
 
   const applyManagedProxy = (proxyId: string) => {
     const proxy = proxies.find((item) => item.id === proxyId);
-    if (!proxy) return;
+    if (!proxy || proxy.status === "disabled") return;
     setDraftProxyLibraryId(draft.id, proxyId);
-    setProxyUrlText("");
-    setProxyUrlError("");
+    setProxyUrlInput(null);
     setDraft({
       ...draft,
       proxy: {
@@ -107,14 +99,19 @@ export function ProfileEditorProxyTab({
     });
   };
   const proxyEnabled = draft.proxy.enabled;
+  const removal = pendingProxyRemoval(draft.proxy);
+  const removalText = removal && proxyRemovalText(removal);
+  const setProxyEnabled = (enabled: boolean) => {
+    if (!enabled) setDraftProxyLocal(draft.id);
+    setDraft({ ...draft, proxy: { ...draft.proxy, enabled } });
+  };
   const usingManagedProxy = proxyEnabled && proxyMode === "managed";
   const currentProxyUrl = buildProxyUrl(draft.proxy) ?? "";
   const canSaveProxyToLibrary = proxyEnabled && !usingManagedProxy && !proxyUrlError && Boolean(currentProxyUrl);
   const updateProxyParts = (patch: Partial<ProxySettings>) => {
     const nextProxy = { ...draft.proxy, ...patch, raw: "" };
     const nextRaw = proxyUrlFromParts(nextProxy);
-    setProxyUrlError("");
-    setProxyUrlText(nextRaw);
+    setProxyUrlInput(null);
     setDraft({
       ...draft,
       proxy: {
@@ -128,18 +125,15 @@ export function ProfileEditorProxyTab({
     // scheme instead of rejecting it as an invalid proxy URL.
     const shareProtocol = detectXrayShareLinkProtocol(value);
     if (shareProtocol && shareProtocol !== "socks" && shareProtocol !== "http") {
-      setProxyUrlText("");
-      setProxyUrlError("");
+      setProxyUrlInput(null);
       setDraft({
         ...draft,
         proxy: { ...draft.proxy, scheme: "xray", shareLink: value.trim(), raw: "", host: "", port: "", username: "", password: "" },
       });
       return;
     }
-    const parsed = parseProxyUrlInput(value);
-    setProxyUrlText(value);
-    setProxyUrlError(value.trim() && !parsed ? t("error.proxyUrlInvalid") : "");
     if (!value.trim()) {
+      setProxyUrlInput(null);
       setDraft({
         ...draft,
         proxy: {
@@ -153,15 +147,10 @@ export function ProfileEditorProxyTab({
       });
       return;
     }
-    if (!parsed) return;
-    setDraft({
-      ...draft,
-      proxy: {
-        ...draft.proxy,
-        ...parsed,
-        raw: value,
-      },
-    });
+    const parsed = parseProxyUrlText(value, draft.proxy.scheme);
+    const next = parsed ? { ...draft, proxy: { ...draft.proxy, ...parsed.parts, raw: parsed.raw } } : draft;
+    setProxyUrlInput({ key: proxyUrlKey(next), text: value });
+    if (parsed) setDraft(next);
   };
 
   return (
@@ -180,7 +169,7 @@ export function ProfileEditorProxyTab({
                 setDraftProxyLocal(draft.id);
                 return;
               }
-              const nextProxyId = selectedLibraryProxyId || proxies[0]?.id;
+              const nextProxyId = selectedLibraryProxyId || proxies.find((proxy) => proxy.status !== "disabled")?.id;
               if (nextProxyId) applyManagedProxy(nextProxyId);
             }}
           />
@@ -190,13 +179,18 @@ export function ProfileEditorProxyTab({
             aria-label={t("form.proxyEnabled")}
             checked={proxyEnabled}
             className="toggle-switch"
-            onCheckedChange={(enabled) => {
-              if (!enabled) setDraftProxyLocal(draft.id);
-              setDraft({ ...draft, proxy: { ...draft.proxy, enabled } });
-            }}
+            onCheckedChange={setProxyEnabled}
           />
         </span>
       </div>
+      {removalText && (
+        <div className="proxy-engine-line wide" role="alert">
+          <small>{t(removalText.key, removalText.params)}</small>
+          <button className="command subtle" onClick={() => setProxyEnabled(false)} type="button">
+            {t("proxy.removed.useDirect")}
+          </button>
+        </div>
+      )}
       {proxyMode === "managed" && (
         <ManagedProxyPicker
           applyManagedProxy={applyManagedProxy}

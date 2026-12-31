@@ -42,9 +42,9 @@ for (const artifact of requiredReleaseArtifacts({
 
 await prepareSmokePortableDir();
 
-// The shell's own stderr is the only diagnostic a failed start leaves behind: the window stays hidden
-// during the handshake and Tauri spawns the sidecar with null stdio, so nothing else reaches this
-// process. Keep a bounded tail so a failure report can quote the reason without retaining megabytes.
+// The window stays hidden during the handshake, so a failed start only leaves the shell's own stderr and
+// the log the shell keeps of the sidecar's. Keep a bounded tail of the former so a failure report can
+// quote the reason without retaining megabytes.
 const smokeLogHandle = await fs.open(smokeLogPath, "w").then((handle) => handle.createWriteStream());
 const smokeLogTail = [];
 
@@ -134,7 +134,7 @@ async function waitForReady(inputPort, inputToken, inputChild) {
     if (inputChild.exitCode !== null || inputChild.signalCode !== null) {
       throw new Error(
         `Packaged app exited before the sidecar was ready (exitCode=${inputChild.exitCode}, signal=${inputChild.signalCode}). ` +
-          `Last probe: ${lastError?.message ?? "none"}.${stderrTailSuffix()}`,
+          `Last probe: ${lastError?.message ?? "none"}.${await stderrTailSuffix()}`,
       );
     }
     try {
@@ -146,14 +146,20 @@ async function waitForReady(inputPort, inputToken, inputChild) {
     }
   }
   throw new Error(
-    `Sidecar did not become ready within 90 s (last probe: ${lastError?.message ?? "timeout"}).${stderrTailSuffix()}`,
+    `Sidecar did not become ready within 90 s (last probe: ${lastError?.message ?? "timeout"}).${await stderrTailSuffix()}`,
   );
 }
 
-function stderrTailSuffix() {
+async function stderrTailSuffix() {
+  const sidecarLog = await fs.readFile(path.join(smokeDataDir, "logs", "sidecar.log"), "utf8").catch(() => "");
+  const sidecar = sidecarLog.trim() ? ` Sidecar stderr (last lines):\n${lastLines(sidecarLog)}` : "";
   const tail = smokeLogTail.join("").trim();
-  if (!tail) return ` Shell stderr log: ${smokeLogPath}`;
-  return ` Shell stderr (last lines):\n${tail.split(/\r?\n/).slice(-20).join("\n")}`;
+  if (!tail) return `${sidecar} Shell stderr log: ${smokeLogPath}`;
+  return `${sidecar} Shell stderr (last lines):\n${lastLines(tail)}`;
+}
+
+function lastLines(text) {
+  return text.trim().split(/\r?\n/).slice(-20).join("\n");
 }
 
 async function fetchJson(url, inputToken, init = {}) {

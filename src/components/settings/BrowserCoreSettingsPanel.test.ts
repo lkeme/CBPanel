@@ -15,7 +15,7 @@ import type {
 } from "../../shared/browserCore";
 import { DEFAULT_APP_SETTINGS, type AppSettings } from "../../shared/settings";
 import { TooltipProvider } from "../ui/tooltip";
-import { BrowserCoreSettingsPanel, officialLicenseUsable } from "./BrowserCoreSettingsPanel";
+import { BrowserCoreSettingsPanel, officialLicenseRejected, officialLicenseUsable } from "./BrowserCoreSettingsPanel";
 
 // The SDK's raw error is replaced with a localized validation status in the indicator.
 const SERVER_SENTENCE = "CloakBrowser license validation is unavailable right now.";
@@ -641,6 +641,19 @@ test("a rejected official key disables the official install", () => {
   });
   const install = [...html.matchAll(/<button[^>]*>[\s\S]*?<\/button>/g)].map((match) => match[0]).find((markup) => stripTags(markup) === t("actions.install"));
   assert.match(install ?? "", /disabled=""/);
+});
+
+// Checking is the only control that asks the server about the key again, so a renewed key would stay
+// rejected on screen without it.
+test("a rejected official key leaves the update check available, an absent one does not", () => {
+  for (const [license, disabled] of [[{ configured: true, active: true, valid: false }, false], [{ configured: false, active: false }, true]] as const) {
+    const html = renderPanel({ channel: "official", license, installed: true });
+    const check = [...html.matchAll(/<button[^>]*>[\s\S]*?<\/button>/g)].map((match) => match[0]).find((markup) => stripTags(markup) === t("actions.checkUpdate"));
+    assert.ok(check);
+    assert.equal(/disabled=""/.test(check), disabled);
+  }
+  assert.equal(officialLicenseRejected({ displayIsActive: false, officialLicense: { configured: true, valid: false } }), true);
+  assert.equal(officialLicenseRejected({ displayIsActive: false, officialLicense: { configured: false } }), false);
 });
 
 test("offline mode replaces the target version with the stored hint and keeps cache management available", () => {

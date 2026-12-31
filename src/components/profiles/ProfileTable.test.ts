@@ -4,7 +4,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { translate, type TranslationKey } from "../../i18n";
-import { defaultProfile, type SessionSummary } from "../../shared/profile";
+import { defaultProfile, type BrowserProfile, type SessionSummary } from "../../shared/profile";
 import { DEFAULT_PROFILE_COLUMNS } from "../../shared/settings";
 import { ProfileTable } from "./ProfileTable";
 
@@ -62,20 +62,47 @@ test("an empty row selection does not highlight the first profile", () => {
   assert.equal(html.includes("profile-table-row active"), false);
 });
 
+test("a removed proxy is named as such and never shown as a direct connection", () => {
+  const base = defaultProfile().proxy;
+  const removed = renderTable({
+    columnIds: ["proxy", "ip"],
+    proxy: { ...base, enabled: true, removed: { proxyName: "Node A", subscriptionName: "Provider", removedAt: "" } },
+  });
+  assert.ok(removed.includes(t("table.proxyRemoved")));
+  assert.ok(removed.includes("Node A"));
+  assert.doesNotMatch(removed, /(?:proxy|ip)-cell direct/);
+  const disabled = renderTable({
+    columnIds: ["proxy", "ip"],
+    proxy: { ...base, enabled: true, removed: { proxyName: "Node A", subscriptionName: "", removedAt: "", disabled: true } },
+  });
+  assert.ok(disabled.includes(t("table.proxyDisabled")));
+  assert.doesNotMatch(disabled, /(?:proxy|ip)-cell direct/);
+
+  const incomplete = renderTable({ columnIds: ["proxy", "ip"], proxy: { ...base, enabled: true } });
+  assert.ok(incomplete.includes(t("table.proxyIncomplete")));
+  assert.doesNotMatch(incomplete, /(?:proxy|ip)-cell direct/);
+  const direct = renderTable({ columnIds: ["proxy", "ip"] });
+  assert.match(direct, /proxy-cell direct/);
+  assert.match(direct, /ip-cell direct/);
+});
+
 function renderTable(options: {
+  columnIds?: string[];
+  proxy?: BrowserProfile["proxy"];
   pendingLaunch?: boolean;
   pendingStop?: boolean;
   session?: SessionSummary;
   empty?: boolean;
   filtered?: boolean;
 }): string {
-  const actionsColumn = DEFAULT_PROFILE_COLUMNS.find((column) => column.id === "actions");
-  assert.ok(actionsColumn);
+  const columnIds = options.columnIds ?? ["actions"];
+  const columns = DEFAULT_PROFILE_COLUMNS.filter((column) => columnIds.includes(column.id));
+  assert.equal(columns.length, columnIds.length);
   return renderToStaticMarkup(
     React.createElement(ProfileTable, {
       allPageSelected: false,
       browserCoreMissing: false,
-      columns: [actionsColumn],
+      columns,
       createProfile: () => undefined,
       environments: [],
       hasActiveFilters: Boolean(options.filtered),
@@ -83,7 +110,7 @@ function renderTable(options: {
       locale: "zh-CN",
       pendingLaunchIds: options.pendingLaunch ? new Set([PROFILE_ID]) : new Set<string>(),
       pendingStopIds: options.pendingStop ? new Set([PROFILE_ID]) : new Set<string>(),
-      profiles: options.empty ? [] : [defaultProfile({ id: PROFILE_ID, name: "Action Test" })],
+      profiles: options.empty ? [] : [defaultProfile({ id: PROFILE_ID, name: "Action Test", proxy: options.proxy })],
       proxies: [],
       selectProfile: () => undefined,
       resetFilters: () => undefined,

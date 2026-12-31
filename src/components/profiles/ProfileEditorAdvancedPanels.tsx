@@ -14,10 +14,10 @@ import {
   isRuntimeQuickArgEnabled,
   setEnhancedProxy,
   setRuntimeQuickArg,
-  textFromLines,
 } from "../../shared/profile";
 import type { ExtensionEntity } from "../../shared/entities";
 import { Field, ToggleField } from "../ui/form-controls";
+import { LinesTextarea } from "../ui/LinesTextarea";
 import { extensionInstallStateLabel, localPathBaseName } from "../../shared/extensionDisplay";
 
 /** Copies a path and reports it on the button itself — the editor has no toast channel of its own. */
@@ -99,23 +99,12 @@ export function QuickArgsPanel({
         shows where they land, instead of putting "what you see" one card away from "what is written".
       */}
       <Field help={t("tips.chromiumArgs")} label={t("form.chromiumArgs")} wide>
-        <textarea
+        <LinesTextarea
           rows={4}
           placeholder={t("placeholder.chromiumArgs")}
           spellCheck={false}
-          value={textFromLines(draft.runtime.extraArgs)}
-          onChange={(event) =>
-            setDraft({
-              ...draft,
-              runtime: {
-                ...draft.runtime,
-                extraArgs: event.target.value
-                  .split(/\r?\n/)
-                  .map((line) => line.trim())
-                  .filter(Boolean),
-              },
-            })
-          }
+          lines={draft.runtime.extraArgs}
+          onLinesChange={(extraArgs) => setDraft({ ...draft, runtime: { ...draft.runtime, extraArgs } })}
         />
       </Field>
     </section>
@@ -169,6 +158,9 @@ export function ExtensionBindingPanel({
   // A real user data dir is what the extension loader needs; an ephemeral context has none, so the
   // binding action would only fail later, at launch.
   const ephemeral = draft.mode === "ephemeral";
+  const boundIds = new Set(boundExtensionIds);
+  // Disabling an extension skips it at launch but keeps its existing bindings.
+  const visibleExtensions = extensions.filter((extension) => extension.status === "enabled" || boundIds.has(extension.id));
   async function openLocalDirectory(path: string) {
     try {
       // Rust command, not the shell plugin's JS `open`: that one validates against a scope regex that
@@ -189,34 +181,33 @@ export function ExtensionBindingPanel({
       {error && <div className="inline-error" role="alert">{error}</div>}
       {/* The unsaved-draft mask is owned by the surrounding extension surface, which covers this panel
           and the manual path list together — one reason, one frame, both halves of "extensions". */}
-      {extensions.length === 0 ? (
+      {visibleExtensions.length === 0 ? (
         <div className="module-empty compact">
-          <strong>{t("module.extensionsEmptyTitle")}</strong>
+          <strong>{t(extensions.length ? "editor.noEnabledExtensions" : "module.extensionsEmptyTitle")}</strong>
         </div>
       ) : (
         <div className="extension-binding-list">
-          {extensions.map((extension) => {
-            const bound = boundExtensionIds.includes(extension.id);
-            const installable = extension.status === "enabled" && extension.installState === "installed" && Boolean(extension.localPath);
-            const disabledReason = extension.sourceKind === "chrome-web-store"
-              ? t("module.webStoreMetadataOnly")
-              : draftIsNew
-                ? t("editor.saveBeforeExtensionBinding")
-                : t(extension.status === "disabled" ? "status.disabled" : "module.extensionNotInstalled");
+          {visibleExtensions.map((extension) => {
+            const bound = boundIds.has(extension.id);
+            const disabled = extension.status === "disabled";
+            const canBind = !ephemeral && !disabled && extension.installState === "installed" && Boolean(extension.localPath);
+            const note = disabled ? "" : extensionBindingNote(extension, t);
+            const saving = busy === `extension-bind-draft:${extension.id}`;
+            const action = t(bound ? "actions.unbind" : "actions.bind");
+            const bindReason = ephemeral ? t("editor.extensionNeedsPersistentMode") : note;
             const highRiskCount = extension.permissionRisks.filter((risk) => risk.level === "high").length;
             const mediumRiskCount = extension.permissionRisks.filter((risk) => risk.level === "medium").length;
-            const stateLabel = extensionInstallStateLabel(extension.installState, t);
             // The folder controls only exist while there is a directory to point at: a metadata-only
             // store entry names a listing, not a path.
             const localPath = extension.localPath;
             return (
-              <div className={`extension-binding-row${bound ? " is-bound" : ""}`} key={extension.id}>
+              <div className={`extension-binding-row${disabled ? " is-disabled" : bound ? " is-bound" : ""}`} key={extension.id}>
                 <ExtensionRowIcon extension={extension} />
                 <div className="extension-binding-main">
                   <span className="extension-binding-title">
                     <strong>{extension.name}</strong>
                     <small>{extension.version}</small>
-                    <span className="entity-badge">{stateLabel}</span>
+                    {disabled && <span className="entity-badge">{t("status.disabled")}</span>}
                   </span>
                   <span className="extension-binding-meta">
                     {localPath ? (
@@ -258,8 +249,8 @@ export function ExtensionBindingPanel({
                         {mediumRiskCount > 0 && <span className="risk-badge risk-medium">{t("module.extensionRiskMedium", { count: mediumRiskCount })}</span>}
                       </span>
                     )}
-                    {!installable && <small className="extension-binding-note">{disabledReason}</small>}
-                    {busy === `extension-bind-draft:${extension.id}` && <small className="extension-binding-note">{t("status.saving")}</small>}
+                    {note && <small className="extension-binding-note">{note}</small>}
+                    {saving && <small className="extension-binding-note">{t("status.saving")}</small>}
                   </span>
                 </div>
                 {/*
@@ -268,12 +259,12 @@ export function ExtensionBindingPanel({
                   and the colour still separates the two states.
                 */}
                 <button
-                  aria-label={bound ? t("actions.unbind") : t("actions.bind")}
+                  aria-label={action}
                   aria-pressed={bound}
-                  className={`icon-button compact binding-toggle ${bound ? "is-bound-action" : ""}`}
-                  disabled={draftIsNew || ephemeral || (!installable && !bound) || busy === `extension-bind-draft:${extension.id}`}
+                  className="icon-button compact binding-toggle"
+                  disabled={draftIsNew || saving || (!bound && !canBind)}
                   onClick={() => void setDraftExtensionBinding(extension, !bound)}
-                  title={ephemeral && !bound ? t("editor.extensionNeedsPersistentMode") : !installable && !bound ? disabledReason : bound ? t("actions.unbind") : t("actions.bind")}
+                  title={!bound && bindReason ? bindReason : action}
                   type="button"
                 >
                   {bound ? <Unlink2 size={16} aria-hidden="true" /> : <Link2 size={16} aria-hidden="true" />}
@@ -285,4 +276,12 @@ export function ExtensionBindingPanel({
       )}
     </section>
   );
+}
+
+function extensionBindingNote(extension: ExtensionEntity, t: (key: TranslationKey) => string): string {
+  if (extension.installState === "installed") return extension.localPath ? "" : t("module.extensionNotInstalled");
+  if (extension.sourceKind === "chrome-web-store" && extension.installState === "metadata-only") {
+    return t("module.webStoreMetadataOnly");
+  }
+  return extensionInstallStateLabel(extension.installState, t);
 }

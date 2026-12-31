@@ -28,16 +28,26 @@ import { createId, nowIso } from "../../src/shared/profile";
 import { normalizeSettings, type AppSettings } from "../../src/shared/settings";
 import type { PanelRepository } from "../storage/types";
 import { fingerprintStagedExtensionTree } from "./boundedZipAnalyzer";
-import { verifyChromeWebStoreCrx3File } from "./crx3Verifier";
+import { verifyChromeWebStoreCrx3File, type Crx3VerificationFacts } from "./crx3Verifier";
 import { ExtensionRuntimeService, browserExtensionIdFromManifestKey, type ExtensionRuntimeMaterializeResult } from "./extensionRuntimeService";
 import type { ExtensionProfileDataService } from "./extensionProfileDataService";
 import { validateTransferredExtensionArtifact } from "./extensionArtifactTransferVerifier";
-import { preflightExtensionPackage } from "./extensionPackagePreflight";
+import {
+  packageRowFields,
+  preflightExtensionPackage,
+  readStagedExtensionPackageFields,
+} from "./extensionPackagePreflight";
+import { removeTree } from "./extensionFileOps";
+import { renameWithRetry } from "./renameWithRetry";
+import { sameExtensionPermissionDeclaration } from "./extensionMatchPatterns";
 import { extensionPermissionIncreases } from "./extensionPermissionDiff";
 import { DataMutationCoordinator } from "./dataMutationCoordinator";
 import {
   ExtensionAcquisitionCommitJournal,
   ExtensionCommitJournalCreateError,
+  extensionCommitJournalDir,
+  type ExtensionCommitDatabaseState,
+  type ExtensionCommitJournalFailure,
   type ExtensionCommitJournalRecord,
   type ExtensionCommitPublication,
 } from "./extensionAcquisitionCommitJournal";
@@ -125,6 +135,8 @@ export type EnsureExtensionsResult = {
 export type EnsureExtensionsOptions = {
   /** False when an older browser close was not confirmed and may still hold the published runtime. */
   allowRuntimeReplacement?: boolean;
+  /** For a check, not a launch: a copy that may not be replaced now is a warning, not an error. */
+  keepExistingRuntime?: boolean;
 };
 
 type InUseGuardOptions = {
@@ -238,7 +250,7 @@ export class ExtensionService {
     this.verifyStoreCrxFile = options.verifyStoreCrxFileForTesting ?? verifyChromeWebStoreCrx3File;
     const dataDir = path.dirname(path.resolve(options.extensionCacheDir));
     this.commitJournal = new ExtensionAcquisitionCommitJournal({
-      journalRoot: path.join(dataDir, "extension-acquisition-journal"),
+      journalRoot: extensionCommitJournalDir(options.extensionCacheDir),
       allowedRoots: [
         path.resolve(options.extensionCacheDir),
         path.resolve(this.extensionArtifactDir),
@@ -257,17 +269,50 @@ export class ExtensionService {
     for (const probe of this.activeProviderProbes) probe.controller.abort();
     this.activeProviderProbes.clear();
     await this.commitJournal.initialize();
-    await this.commitJournal.reconcileAll({
-      databaseState: (record) => this.commitDatabaseState(record),
-      rollbackFiles: (record) => this.rollbackCommitFiles(record),
-      finalizeFiles: (record) => this.finalizeCommitFiles(record),
-      cleanupSession: (record) => fs.rm(path.join(this.extensionAcquisitionDir, record.sessionId), {
-        recursive: true,
-        force: true,
-      }),
+    const failures = await this.commitJournal.reconcileAll({
+      ...this.commitReconciler(),
+      // The session service sweeps whatever a locked file keeps here.
+      cleanupSession: (record) => removeTree(path.join(this.extensionAcquisitionDir, record.sessionId)).catch(() => undefined),
     });
+    for (const failure of failures) await this.reportReconciliationFailure(failure);
     this.providerProbeReservations = 0;
     await this.sweepCacheArtifacts();
+  }
+
+  /** Sessions whose staged files an unresolved commit journal still needs for its next recovery attempt. */
+  async pendingCommitSessionIds(): Promise<ReadonlySet<string>> {
+    return (await this.commitJournal.pending()).sessionIds;
+  }
+
+  private commitReconciler() {
+    return {
+      databaseState: (record: ExtensionCommitJournalRecord) => this.commitDatabaseState(record),
+      rollbackFiles: (record: ExtensionCommitJournalRecord) => this.rollbackCommitFiles(record),
+      finalizeFiles: (record: ExtensionCommitJournalRecord) => this.finalizeCommitFiles(record),
+      discardFiles: (record: ExtensionCommitJournalRecord) => this.discardCommitFiles(record),
+    };
+  }
+
+  /**
+   * The journal stays on disk and is tried again at the next start. Until then the live files cannot be
+   * trusted to be either version, so the row must go through a verified reinstall before it loads.
+   */
+  private async reportReconciliationFailure({ fileName, record, error }: ExtensionCommitJournalFailure): Promise<void> {
+    console.error(
+      `Extension commit journal ${fileName} could not be reconciled${record ? ` for ${record.targetExtensionId}` : ""}; it is kept for the next start.`,
+      error,
+    );
+    if (!record) return;
+    try {
+      const extension = await this.options.repository.getExtension(record.targetExtensionId);
+      if (!extension) return;
+      await this.options.repository.updateExtension(extension.id, {
+        installState: extension.installState === "metadata-only" ? "metadata-only" : "local-missing",
+        lastError: "An interrupted installation of this extension could not be completed. Reinstall it.",
+      });
+    } catch (updateError) {
+      console.error(`Extension ${record.targetExtensionId} could not be marked for reinstallation.`, updateError);
+    }
   }
 
   settingsChanged(settingsInput: AppSettings): void {
@@ -337,19 +382,20 @@ export class ExtensionService {
     }
 
     const extensionId = createId("extension");
-    const localPath = await this.copyDirectoryIntoCache(sourcePath, extensionId);
-    const manifestKey = await this.acquireManifestKey(localPath);
-    return this.options.repository.createExtension({
-      ...manifestFields,
-      id: extensionId,
-      sourceKind: "local-directory",
-      sourceUrl: sourcePath,
-      localPath,
-      manifestKey,
-      manifestSha256,
-      directoryMode: "copy",
-      installState: "installed",
-      lastInstalledAt: nowIso(),
+    return this.copyDirectoryIntoCache(sourcePath, extensionId, async (localPath) => {
+      const manifestKey = await this.acquireManifestKey(localPath);
+      return this.options.repository.createExtension({
+        ...manifestFields,
+        id: extensionId,
+        sourceKind: "local-directory",
+        sourceUrl: sourcePath,
+        localPath,
+        manifestKey,
+        manifestSha256,
+        directoryMode: "copy",
+        installState: "installed",
+        lastInstalledAt: nowIso(),
+      });
     });
   }
 
@@ -372,15 +418,50 @@ export class ExtensionService {
       );
     }
     await this.runtimeService.sweepBindings(bindings, this.options.activeEnvironmentIds?.());
-    let entries: import("node:fs").Dirent[];
-    try {
-      entries = await fs.readdir(this.options.extensionCacheDir, { withFileTypes: true });
-    } catch {
-      return;
+    const pending = await this.commitJournal.pending();
+    // An unresolved commit may still have to put its previous version back. An unreadable journal does
+    // not say which one, so then every previous version is kept.
+    const heldByJournal = (name: string): boolean => name.includes(".old-")
+      && (pending.unreadable || [...pending.sessionIds].some((sessionId) => name.endsWith(sessionId)));
+    for (const name of await readdirNames(this.options.extensionCacheDir)) {
+      if (!isCacheArtifactName(name) || heldByJournal(name)) continue;
+      await removeTree(path.join(this.options.extensionCacheDir, name)).catch(() => undefined);
     }
-    for (const entry of entries) {
-      if (!isCacheArtifactName(entry.name)) continue;
-      await fs.rm(path.join(this.options.extensionCacheDir, entry.name), { recursive: true, force: true }).catch(() => undefined);
+    for (const extensionId of await readdirNames(this.extensionArtifactDir)) {
+      const directory = path.join(this.extensionArtifactDir, extensionId);
+      const stats = await fs.lstat(directory).catch(() => undefined);
+      if (!stats?.isDirectory() || stats.isSymbolicLink()) continue;
+      for (const name of await readdirNames(directory)) {
+        if (!name.startsWith(".old-") || heldByJournal(name)) continue;
+        await removeTree(path.join(directory, name)).catch(() => undefined);
+      }
+    }
+    await this.sweepArchiveArtifacts();
+  }
+
+  /** Settles an uploaded-archive replacement that a crash interrupted between the file and the row. */
+  private async sweepArchiveArtifacts(): Promise<void> {
+    for (const name of await readdirNames(this.extensionArchiveDir)) {
+      const match = /^(.+)\.(?:zip|crx)\.(tmp|old)-[^/\\]+$/.exec(name);
+      if (!match) continue;
+      const debris = path.join(this.extensionArchiveDir, name);
+      try {
+        if (match[2] === "old") {
+          const archivePath = path.join(this.extensionArchiveDir, name.slice(0, name.lastIndexOf(".old-")));
+          const extension = await this.options.repository.getExtension(match[1]!);
+          if (
+            extension?.sourceUrl === archivePath
+            && extension.sha256
+            && sha256Hex(await fs.readFile(debris)) === extension.sha256.toLowerCase()
+          ) {
+            await renameWithRetry(debris, archivePath);
+            continue;
+          }
+        }
+        await fs.rm(debris, { force: true });
+      } catch {
+        // Kept for the next start; the live archive is untouched.
+      }
     }
   }
 
@@ -481,15 +562,26 @@ export class ExtensionService {
       `store:chrome-web-store:${acquisition.storeId}`,
       developerMutationKey,
       "extension-bindings",
-    ], () => (
-      this.commitPreparedAcquisitionInternal(acquisition, request, targetId)
-    ));
+    ], async () => {
+      const staged: { signedManifest?: Buffer } = {};
+      try {
+        return await this.commitPreparedAcquisitionInternal(acquisition, request, targetId, staged);
+      } catch (error) {
+        // A retry compares the staged tree with its preflight fingerprint again, so the developer key
+        // this attempt added has to come out. A pending journal still owns the keyed files.
+        if (staged.signedManifest && !(error as { reconciliationRequired?: unknown }).reconciliationRequired) {
+          await fs.writeFile(path.join(acquisition.stagedRoot, "manifest.json"), staged.signedManifest).catch(() => undefined);
+        }
+        throw error;
+      }
+    });
   }
 
   private async commitPreparedAcquisitionInternal(
     acquisition: PreparedExtensionAcquisition,
     request: ExtensionAcquisitionSessionConfirmRequest,
     targetId: string,
+    staged: { signedManifest?: Buffer },
   ): Promise<ExtensionEntity> {
     await assertPreparedAcquisitionPaths(acquisition, this.extensionAcquisitionDir);
     // The selected download channel is a single global choice. Reject a ready
@@ -549,14 +641,24 @@ export class ExtensionService {
         throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The extension changed after this update session was created.");
       }
       const replacing = request.disposition === "upgrade" || request.disposition === "reinstall";
+      const unprovenCopy = await isUnprovenLocalCopy(existing, acquisition.verification);
+      if (unprovenCopy && request.disposition === "reuse") {
+        throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The local copy only claims this developer key; it can be replaced, not reused.");
+      }
       if (acquisition.purpose === "update" || request.disposition === "reinstall") {
         const { kind } = compareExtensionPackage(existing, acquisition.package.version, acquisition.verification.crxSha256);
         if (acquisition.purpose !== "update" || request.disposition !== extensionUpdateDisposition(kind)) {
           throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The requested operation does not match the verified package version.");
         }
       } else if (replacing) {
+        // The same version is only worth writing when it repairs the row, or when it moves a copy that
+        // was imported by hand to the store identity its developer key names. A copy that cannot prove
+        // that key has no version worth comparing either: any number may stand in its Manifest.
         const order = compareExtensionVersions(acquisition.package.version, existing.version);
-        if (order < 0 || (order === 0 && isLoadableInstallState(existing.installState))) {
+        if (
+          (order < 0 || (order === 0 && isLoadableInstallState(existing.installState) && !canAdoptStoreIdentity(existing)))
+          && !unprovenCopy
+        ) {
           throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "An upgrade requires a newer package.");
         }
       }
@@ -587,13 +689,15 @@ export class ExtensionService {
       }
       if (
         existing.storeIdentity
-        && (existing.storeIdentity.namespace !== "chrome-web-store" || existing.storeIdentity.storeId !== acquisition.storeId)
+          ? existing.storeIdentity.namespace !== "chrome-web-store" || existing.storeIdentity.storeId !== acquisition.storeId
+          : existing.storeId !== undefined && existing.storeId !== acquisition.storeId
       ) {
         throw acquisitionError("ACQUISITION_IDENTITY_CONFLICT", "The selected extension has a different canonical store identity.");
       }
       if (
         replacing
         && !metadataOnlyWithoutIdentity
+        && !canAdoptStoreIdentity(existing)
         && (existing.updateProviderId !== acquisition.selectedProviderId || existing.storeIdentity?.storeId !== acquisition.storeId)
       ) {
         throw acquisitionError("ACQUISITION_UPDATE_PROVIDER_INVALID", "The update provider or canonical id changed.");
@@ -632,7 +736,8 @@ export class ExtensionService {
       throw acquisitionError("ACQUISITION_COMMIT_FAILED", "Staged extension files changed after preflight.");
     }
 
-    const addedPermissions = existing && existing.installState !== "metadata-only"
+    // Reuse keeps the installed package, so what the downloaded one asks for does not matter.
+    const addedPermissions = existing && existing.installState !== "metadata-only" && request.disposition !== "reuse"
       ? permissionsAdded(existing, {
           ...existing,
           permissions: acquisition.package.permissions,
@@ -658,7 +763,8 @@ export class ExtensionService {
       if (
         !existing?.localPath
         || !isLoadableInstallState(existing.installState)
-        || (existing.storeIdentity?.storeId ?? existing.storeId) !== acquisition.storeId
+        // Without a store id of its own, the row was matched by its developer key above.
+        || (existing.storeIdentity?.storeId ?? existing.storeId ?? acquisition.storeId) !== acquisition.storeId
       ) {
         throw acquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The reusable extension is not locally loadable.");
       }
@@ -676,7 +782,10 @@ export class ExtensionService {
     if (signedManifestKey && signedManifestKey !== verification.developerSpkiBase64) {
       throw acquisitionError("ACQUISITION_IDENTITY_CONFLICT", "The signed Manifest key conflicts with the verified developer identity.");
     }
-    if (!signedManifestKey) await applyManifestKey(acquisition.stagedRoot, verification.developerSpkiBase64);
+    if (!signedManifestKey) {
+      staged.signedManifest = await fs.readFile(path.join(acquisition.stagedRoot, "manifest.json"));
+      await applyManifestKey(acquisition.stagedRoot, verification.developerSpkiBase64);
+    }
     const publishedTreeFingerprint = await fingerprintStagedExtensionTree(acquisition.stagedRoot, {
       maxFiles: 20_000,
       maxExpandedBytes: 512 * 1024 * 1024,
@@ -692,8 +801,7 @@ export class ExtensionService {
         status: "enabled" as const,
       }),
       id: targetId,
-      name: acquisition.package.name,
-      description: acquisition.package.description,
+      ...packageRowFields(acquisition.package),
       sourceKind: "local-crx",
       sourceUrl: artifactLivePath,
       storeId: acquisition.storeId,
@@ -740,13 +848,6 @@ export class ExtensionService {
       artifactArchivePath: artifactLivePath,
       updateProviderId: acquisition.selectedProviderId,
       updateState: { status: "idle", checkedAt: timestamp },
-      version: acquisition.package.version,
-      manifestVersion: acquisition.package.manifestVersion,
-      permissions: [...acquisition.package.permissions],
-      hostPermissions: [...acquisition.package.hostPermissions],
-      optionalPermissions: [...acquisition.package.optionalPermissions],
-      optionalHostPermissions: [...acquisition.package.optionalHostPermissions],
-      permissionRisks: acquisition.package.permissionRisks.map((risk) => ({ ...risk })),
       installState: "installed",
       updatePolicy: existing?.updatePolicy
         ?? (acquisition.selectedProviderId === "chrome-web-store" ? "auto" : "notify"),
@@ -834,11 +935,7 @@ export class ExtensionService {
       if (!journal) throw error;
       const databaseState = await this.commitDatabaseState(journal).catch(() => undefined);
       try {
-        await this.commitJournal.reconcile(journal, {
-          databaseState: (record) => this.commitDatabaseState(record),
-          rollbackFiles: (record) => this.rollbackCommitFiles(record),
-          finalizeFiles: (record) => this.finalizeCommitFiles(record),
-        });
+        await this.commitJournal.reconcile(journal, this.commitReconciler());
       } catch (reconciliationError) {
         throw Object.assign(
           acquisitionError("ACQUISITION_RECONCILIATION_REQUIRED", "The extension commit is awaiting durable startup reconciliation."),
@@ -866,19 +963,10 @@ export class ExtensionService {
     }
     if (conflict?.disposition === "overwrite") {
       const existing = conflict.target;
-      await fs.mkdir(this.extensionArchiveDir, { recursive: true });
       const archivePath = path.join(this.extensionArchiveDir, `${existing.id}.${assetKind}`);
-      await fs.writeFile(archivePath, bytes);
-      try {
-        return await this.overwriteFromArchive(existing, bytes, assetKind, archivePath);
-      } catch (error) {
-        // Keep any previous archive for the same id; only remove a brand-new write when overwrite fails
-        // after the entity still points at a different sourceUrl.
-        if (existing.sourceUrl !== archivePath) {
-          await fs.rm(archivePath, { force: true }).catch(() => undefined);
-        }
-        throw error;
-      }
+      return this.overwriteFromArchive(existing, bytes, assetKind, archivePath, (updateRow) => (
+        this.replaceStoredArchive(archivePath, bytes, updateRow)
+      ));
     }
 
     const extensionId = createId("extension");
@@ -890,6 +978,39 @@ export class ExtensionService {
     } catch (error) {
       await fs.rm(archivePath, { force: true }).catch(() => undefined);
       throw error;
+    }
+  }
+
+  /**
+   * Swaps the stored upload for an extension together with its row. The previous archive is the only
+   * copy Reinstall has, so it comes back whenever the row could not be changed.
+   */
+  private async replaceStoredArchive<T>(
+    archivePath: string,
+    bytes: Uint8Array,
+    updateRow: () => Promise<T>,
+  ): Promise<T> {
+    const swapSuffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const incoming = `${archivePath}.tmp-${swapSuffix}`;
+    const previous = `${archivePath}.old-${swapSuffix}`;
+    await fs.mkdir(path.dirname(archivePath), { recursive: true });
+    try {
+      await fs.writeFile(incoming, bytes);
+      const hadPrevious = await pathExists(archivePath);
+      if (hadPrevious) await fs.copyFile(archivePath, previous);
+      try {
+        await renameWithRetry(incoming, archivePath);
+        const result = await updateRow();
+        await fs.rm(previous, { force: true }).catch(() => undefined);
+        return result;
+      } catch (error) {
+        // A copy that cannot be put back now is settled by the startup sweep.
+        if (hadPrevious) await renameWithRetry(previous, archivePath).catch(() => undefined);
+        else await fs.rm(archivePath, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    } finally {
+      await fs.rm(incoming, { force: true }).catch(() => undefined);
     }
   }
 
@@ -1014,7 +1135,16 @@ export class ExtensionService {
       // Defense-in-depth for B9/R3: launch and UI no longer auto-apply updates, but direct
       // install/reinstall API calls must still refuse silent permission increases. Inside the
       // try so candidate-manifest download failures still record lastError like other install errors.
-      if (extension.installState === "update-available") {
+      // A copied folder has no checksum, so its source can have changed in any state. One that cannot
+      // be read is left to refreshLocalDirectory, which keeps the snapshot instead.
+      if (
+        extension.installState === "update-available"
+        || (
+          extension.sourceKind === "local-directory"
+          && extension.directoryMode === "copy"
+          && await readManifestFromDirectory(extension.sourceUrl).then(() => true, () => false)
+        )
+      ) {
         await this.assertNoAddedPermissionsForUpdate(
           extension,
           options.approvedAddedPermissions
@@ -1092,6 +1222,9 @@ export class ExtensionService {
       if (extension.manifestKey && extension.directoryMode !== "reference" && manifest.key !== extension.manifestKey) {
         await applyManifestKey(extension.localPath, extension.manifestKey);
       }
+      if (extension.provenance?.verification.level === "cws-publisher-verified") {
+        return await this.checkVerifiedStoreTree(extension, extension.localPath);
+      }
       // `manifestSha256` means "the digest of the package currently installed at localPath", which is
       // exactly what this line reads. check() already rewrites the whole row (manifest fields plus
       // lastCheckedAt), so refreshing costs nothing extra, and refreshing rather than only filling a
@@ -1099,23 +1232,6 @@ export class ExtensionService {
       // points staying complete forever. Falling back to the stored value is a hard requirement: a
       // manifest that cannot be read must never blank an established digest.
       const manifestSha256 = (await readManifestFingerprint(extension.localPath)) ?? extension.manifestSha256;
-      if (
-        extension.provenance?.verification.level === "cws-publisher-verified"
-        && extension.provenance.verification.treeSha256
-      ) {
-        const treeFingerprint = await fingerprintStagedExtensionTree(extension.localPath, {
-          maxFiles: 20_000,
-          maxExpandedBytes: 512 * 1024 * 1024,
-        }).catch(() => undefined);
-        if (!treeFingerprint || treeFingerprint.sha256 !== extension.provenance.verification.treeSha256) {
-          const message = "Verified extension files no longer match the retained CRX evidence";
-          return this.options.repository.updateExtension(id, {
-            installState: "local-missing",
-            lastCheckedAt: nowIso(),
-            lastError: message,
-          });
-        }
-      }
       const diskManifestKey = !extension.manifestKey
         && manifestKey
         ? manifestKey
@@ -1144,6 +1260,33 @@ export class ExtensionService {
   }
 
   /**
+   * A verified row is evidence about its retained CRX, so it may only carry facts derived by the package
+   * preflight. The matching tree fingerprint proves the files; the facts are read back with the same
+   * rules, which also repairs rows that older versions rewrote with another locale's name or with MV2
+   * host patterns among the permissions.
+   */
+  private async checkVerifiedStoreTree(extension: ExtensionEntity, localPath: string): Promise<ExtensionEntity> {
+    const treeFingerprint = await fingerprintStagedExtensionTree(localPath, {
+      maxFiles: 20_000,
+      maxExpandedBytes: 512 * 1024 * 1024,
+    }).catch(() => undefined);
+    if (!treeFingerprint || treeFingerprint.sha256 !== extension.provenance?.verification.treeSha256) {
+      return this.options.repository.updateExtension(extension.id, {
+        installState: "local-missing",
+        lastCheckedAt: nowIso(),
+        lastError: "Verified extension files no longer match the retained CRX evidence",
+      });
+    }
+    const fields = await readStagedExtensionPackageFields(localPath).catch(() => undefined);
+    return this.options.repository.updateExtension(extension.id, {
+      ...(fields ? packageRowFields(fields) : {}),
+      installState: extension.installState === "update-available" ? "update-available" : "installed",
+      lastCheckedAt: nowIso(),
+      lastError: undefined,
+    });
+  }
+
+  /**
    * Reads the best icon declared by the extension's own manifest on demand.
    * Nothing is persisted: freshness is controlled by the caller keying on `updatedAt`.
    * Resolves to `undefined` when the manifest simply declares no icon — a normal state for many
@@ -1155,7 +1298,11 @@ export class ExtensionService {
       throw Object.assign(new Error("Extension has no local path"), { status: 404 });
     }
     const root = path.resolve(extension.localPath);
-    const manifest = await readManifestFromDirectory(root);
+    const manifest = await readManifestFromDirectory(root).catch((error: Error) => {
+      // The Manifest is there but could not be read just now, which says nothing about its icon.
+      if (isErrnoException(error.cause) && !isMissingManifestError(error.cause)) throw iconUnreadable(error.cause);
+      throw error;
+    });
     const iconRelPath = pickManifestIcon(manifest);
     if (!iconRelPath) return undefined;
     const iconPath = path.resolve(root, iconRelPath);
@@ -1172,8 +1319,10 @@ export class ExtensionService {
     if (!mime) {
       throw Object.assign(new Error(`Unsupported extension icon type: ${iconRelPath}`), { status: 400 });
     }
-    const stats = await fs.stat(iconPath).catch(() => undefined);
-    if (!stats?.isFile()) {
+    const stats = await fs.stat(iconPath).catch((error: unknown) => {
+      throw iconUnreadable(error);
+    });
+    if (!stats.isFile()) {
       throw Object.assign(new Error(`Extension icon is not a readable file: ${iconRelPath}`), { status: 404 });
     }
     // The manifest picks the file, so a crafted package could point at a huge asset; this ships
@@ -1181,12 +1330,9 @@ export class ExtensionService {
     if (stats.size > MAX_ICON_ASSET_BYTES) {
       throw Object.assign(new Error(`Extension icon is larger than ${MAX_ICON_ASSET_BYTES / 1024} KB: ${iconRelPath}`), { status: 400 });
     }
-    let bytes: Buffer;
-    try {
-      bytes = await fs.readFile(iconPath);
-    } catch (error) {
-      throw Object.assign(new Error(`Extension icon is not readable: ${(error as Error).message}`), { status: 404 });
-    }
+    const bytes = await fs.readFile(iconPath).catch((error: unknown) => {
+      throw iconUnreadable(error);
+    });
     return { mime, data: bytes.toString("base64") };
   }
 
@@ -1367,9 +1513,17 @@ export class ExtensionService {
       }
       // update-available must never auto-install here: update() owns the permission-diff gate,
       // and install() would apply added permissions without the 409 confirmation.
-      const installed = isLoadableInstallState(extension.installState)
+      let installed = isLoadableInstallState(extension.installState)
         ? await this.checkInternal(extension.id)
-        : await this.installInternal(extension.id, { exemptEnvironmentId: environmentId });
+        : await this.installForLaunch(extension, environmentId);
+      // Failing here with "not installed" would also hide the pending approval from the update action.
+      if (
+        extension.installState === "update-available"
+        && extension.directoryMode === "copy"
+        && !isLoadableInstallState(installed.installState)
+      ) {
+        installed = await this.installForLaunch(extension, environmentId);
+      }
       if (!isLoadableInstallState(installed.installState) || !installed.localPath) {
         throw Object.assign(new Error(`Extension ${installed.name} is not installed`), { status: 409 });
       }
@@ -1403,6 +1557,7 @@ export class ExtensionService {
             ? "preserve"
             : undefined,
           allowReplaceExisting: options.allowRuntimeReplacement,
+          keepExistingRuntime: options.keepExistingRuntime,
         });
         paths.push(runtime.path);
         if (runtime.registration) {
@@ -1423,6 +1578,20 @@ export class ExtensionService {
     }
     warnings.push(...duplicateIdentityWarnings(loaded));
     return { paths, warnings, registrations };
+  }
+
+  private async installForLaunch(extension: ExtensionEntity, environmentId: string): Promise<ExtensionEntity> {
+    try {
+      return await this.installInternal(extension.id, { exemptEnvironmentId: environmentId });
+    } catch (error) {
+      const { permissions } = error as { permissions?: string[] };
+      if (!isPermissionConfirmationError(error) || !permissions) throw error;
+      // The launch dialog shows this text as is and has no approval of its own.
+      throw Object.assign(new Error(
+        `Extension ${extension.name} needs an update that adds permissions (${permissions.join(", ")}). Approve it with Update on the Extensions page, then launch again.`,
+        { cause: error },
+      ), { status: 409, code: "EXTENSION_UPDATE_PERMISSIONS", permissions });
+    }
   }
 
   async transitionUpdateProvider(
@@ -1618,14 +1787,13 @@ export class ExtensionService {
     sourceUrl: string,
   ): Promise<ExtensionEntity> {
     const sha256 = sha256Hex(bytes);
-    const localPath = await this.extractAsset(bytes, assetKind, extensionId);
-    try {
+    return this.extractAsset(bytes, assetKind, extensionId, async (localPath) => {
       // Before acquireManifestKey so the digest comes from the package's untouched manifest.
       // (The algorithm drops `key` anyway, but reading first keeps the intent obvious.)
       const manifestSha256 = await readManifestFingerprint(localPath);
       const manifestKey = await this.acquireManifestKey(localPath, assetKind === "crx" ? bytes : undefined);
       const manifest = await readManifestFromDirectory(localPath);
-      return await this.options.repository.createExtension({
+      return this.options.repository.createExtension({
         ...extensionFieldsFromManifest(manifest),
         id: extensionId,
         sourceKind: assetKind === "zip" ? "local-zip" : "local-crx",
@@ -1637,10 +1805,7 @@ export class ExtensionService {
         installState: "installed",
         lastInstalledAt: nowIso(),
       });
-    } catch (error) {
-      await fs.rm(localPath, { recursive: true, force: true }).catch(() => undefined);
-      throw error;
-    }
+    });
   }
 
   private async identityFromArchiveBytes(
@@ -1748,6 +1913,16 @@ export class ExtensionService {
   ): Promise<{ disposition: "reuse" | "overwrite"; target: ExtensionEntity } | undefined> {
     const disposition = options.conflictDisposition;
     if (disposition === "create") return undefined;
+    const resolved = (target: ExtensionEntity) => {
+      // The row is evidence about its retained store package; other files cannot take its place.
+      if (disposition === "overwrite" && target.provenance?.verification.level === "cws-publisher-verified") {
+        throw Object.assign(new Error("A verified store extension cannot be overwritten with local files. Create a separate extension, or delete this one first."), {
+          status: 409,
+          code: "EXTENSION_OVERWRITE_VERIFIED",
+        });
+      }
+      return { disposition: disposition as "reuse" | "overwrite", target };
+    };
 
     if ((disposition === "reuse" || disposition === "overwrite") && options.conflictExtensionId) {
       const target = await this.options.repository.getExtension(options.conflictExtensionId);
@@ -1757,7 +1932,7 @@ export class ExtensionService {
           code: "EXTENSION_IMPORT_CONFLICT_TARGET",
         });
       }
-      return { disposition, target };
+      return resolved(target);
     }
 
     const conflict = await this.findImportConflict(identity);
@@ -1775,7 +1950,7 @@ export class ExtensionService {
           candidates: conflict.candidates,
         });
       }
-      return { disposition, target: conflict.candidates[0]! };
+      return resolved(conflict.candidates[0]!);
     }
 
     throw Object.assign(new Error("Extension already exists; choose reuse, overwrite, or create"), {
@@ -1813,21 +1988,22 @@ export class ExtensionService {
       });
     }
 
-    const localPath = await this.copyDirectoryIntoCache(sourcePath, existing.id);
-    const manifestKey = await this.resolveOverwriteManifestKey(existing, localPath);
-    return this.options.repository.updateExtension(existing.id, {
-      ...manifestFields,
-      sourceKind: "local-directory",
-      sourceUrl: sourcePath,
-      localPath,
-      manifestKey,
-      directoryMode: "copy",
-      sha256: undefined,
-      manifestSha256,
-      installState: "installed",
-      lastInstalledAt: nowIso(),
-      lastCheckedAt: nowIso(),
-      lastError: undefined,
+    return this.copyDirectoryIntoCache(sourcePath, existing.id, async (localPath) => {
+      const manifestKey = await this.resolveOverwriteManifestKey(existing, localPath);
+      return this.options.repository.updateExtension(existing.id, {
+        ...manifestFields,
+        sourceKind: "local-directory",
+        sourceUrl: sourcePath,
+        localPath,
+        manifestKey,
+        directoryMode: "copy",
+        sha256: undefined,
+        manifestSha256,
+        installState: "installed",
+        lastInstalledAt: nowIso(),
+        lastCheckedAt: nowIso(),
+        lastError: undefined,
+      });
     });
   }
 
@@ -1836,33 +2012,35 @@ export class ExtensionService {
     bytes: Uint8Array,
     assetKind: ExtensionAssetKind,
     sourceUrl: string,
+    storeArchive: (updateRow: () => Promise<ExtensionEntity>) => Promise<ExtensionEntity> = (updateRow) => updateRow(),
   ): Promise<ExtensionEntity> {
     await this.assertNotInUse(existing.id);
     const sha256 = sha256Hex(bytes);
-    const localPath = await this.extractAsset(bytes, assetKind, existing.id);
-    // Read before the key is forced back on: the record must carry the NEW package's fingerprint,
-    // because keeping the replaced package's digest would make the row answer for content it no
-    // longer holds.
-    const manifestSha256 = await readManifestFingerprint(localPath);
-    const manifestKey = await this.resolveOverwriteManifestKey(
-      existing,
-      localPath,
-      assetKind === "crx" ? bytes : undefined,
-    );
-    const manifest = await readManifestFromDirectory(localPath);
-    return this.options.repository.updateExtension(existing.id, {
-      ...extensionFieldsFromManifest(manifest),
-      sourceKind: assetKind === "zip" ? "local-zip" : "local-crx",
-      sourceUrl,
-      sha256,
-      manifestSha256,
-      localPath,
-      manifestKey,
-      directoryMode: undefined,
-      installState: "installed",
-      lastInstalledAt: nowIso(),
-      lastCheckedAt: nowIso(),
-      lastError: undefined,
+    return this.extractAsset(bytes, assetKind, existing.id, async (localPath) => {
+      // Read before the key is forced back on: the record must carry the NEW package's fingerprint,
+      // because keeping the replaced package's digest would make the row answer for content it no
+      // longer holds.
+      const manifestSha256 = await readManifestFingerprint(localPath);
+      const manifestKey = await this.resolveOverwriteManifestKey(
+        existing,
+        localPath,
+        assetKind === "crx" ? bytes : undefined,
+      );
+      const manifest = await readManifestFromDirectory(localPath);
+      return storeArchive(() => this.options.repository.updateExtension(existing.id, {
+        ...extensionFieldsFromManifest(manifest),
+        sourceKind: assetKind === "zip" ? "local-zip" : "local-crx",
+        sourceUrl,
+        sha256,
+        manifestSha256,
+        localPath,
+        manifestKey,
+        directoryMode: undefined,
+        installState: "installed",
+        lastInstalledAt: nowIso(),
+        lastCheckedAt: nowIso(),
+        lastError: undefined,
+      }));
     });
   }
 
@@ -2005,19 +2183,20 @@ export class ExtensionService {
       } catch (error) {
         return await this.keepCopySnapshot(extension, error as Error);
       }
-      const localPath = await this.copyDirectoryIntoCache(sourcePath, extension.id);
-      // Taken from the fresh snapshot after the copy and before the stored key is re-injected:
-      // that is the exact content this record now loads into the browser.
-      const manifestSha256 = await readManifestFingerprint(localPath);
-      if (extension.manifestKey) await applyManifestKey(localPath, extension.manifestKey);
-      return this.options.repository.updateExtension(extension.id, {
-        ...extensionFieldsFromManifest(manifest),
-        manifestSha256,
-        localPath,
-        installState: "installed",
-        lastInstalledAt: nowIso(),
-        lastCheckedAt: nowIso(),
-        lastError: undefined,
+      return this.copyDirectoryIntoCache(sourcePath, extension.id, async (localPath) => {
+        // Taken from the fresh snapshot after the copy and before the stored key is re-injected:
+        // that is the exact content this record now loads into the browser.
+        const manifestSha256 = await readManifestFingerprint(localPath);
+        if (extension.manifestKey) await applyManifestKey(localPath, extension.manifestKey);
+        return this.options.repository.updateExtension(extension.id, {
+          ...extensionFieldsFromManifest(manifest),
+          manifestSha256,
+          localPath,
+          installState: "installed",
+          lastInstalledAt: nowIso(),
+          lastCheckedAt: nowIso(),
+          lastError: undefined,
+        });
       });
     }
 
@@ -2067,21 +2246,23 @@ export class ExtensionService {
     ) {
       throw Object.assign(new Error("Extension checksum mismatch"), { status: 409 });
     }
-    const localPath = await this.extractAsset(bytes, extension.sourceKind === "local-crx" ? "crx" : "zip", extension.id);
-    // Before the stored key is forced back on. A local archive replaced in place lands here, so
-    // skipping the fingerprint would leave the row describing the package it no longer holds.
-    const manifestSha256 = await readManifestFingerprint(localPath);
-    if (extension.manifestKey) await applyManifestKey(localPath, extension.manifestKey);
-    const manifest = await readManifestFromDirectory(localPath);
-    return this.options.repository.updateExtension(extension.id, {
-      ...extensionFieldsFromManifest(manifest),
-      sha256: actualSha256,
-      manifestSha256,
-      localPath,
-      installState: "installed",
-      lastInstalledAt: nowIso(),
-      lastCheckedAt: nowIso(),
-      lastError: undefined,
+    const assetKind: ExtensionAssetKind = extension.sourceKind === "local-crx" ? "crx" : "zip";
+    return this.extractAsset(bytes, assetKind, extension.id, async (localPath) => {
+      // Before the stored key is forced back on. A local archive replaced in place lands here, so
+      // skipping the fingerprint would leave the row describing the package it no longer holds.
+      const manifestSha256 = await readManifestFingerprint(localPath);
+      if (extension.manifestKey) await applyManifestKey(localPath, extension.manifestKey);
+      const manifest = await readManifestFromDirectory(localPath);
+      return this.options.repository.updateExtension(extension.id, {
+        ...extensionFieldsFromManifest(manifest),
+        sha256: actualSha256,
+        manifestSha256,
+        localPath,
+        installState: "installed",
+        lastInstalledAt: nowIso(),
+        lastCheckedAt: nowIso(),
+        lastError: undefined,
+      });
     });
   }
 
@@ -2213,13 +2394,9 @@ export class ExtensionService {
         || verification.publisherTrustRootVersion !== extension.provenance.verification.publisherTrustRootVersion
         || verification.developerSpkiBase64 !== extension.manifestKey
         || packageFacts.manifestSha256 !== extension.manifestSha256
-        || packageFacts.name !== extension.name
         || packageFacts.version !== extension.version
         || packageFacts.manifestVersion !== extension.manifestVersion
-        || !sameStringSet(packageFacts.permissions, extension.permissions)
-        || !sameStringSet(packageFacts.hostPermissions, extension.hostPermissions)
-        || !sameStringSet(packageFacts.optionalPermissions, extension.optionalPermissions ?? [])
-        || !sameStringSet(packageFacts.optionalHostPermissions, extension.optionalHostPermissions ?? [])
+        || !sameExtensionPermissionDeclaration(packageFacts, extension)
         || publishedTreeFingerprint.sha256 !== extension.provenance.verification.treeSha256
       ) {
         throw acquisitionError("ACQUISITION_COMMIT_FAILED", "The retained extension package no longer matches its verified installed evidence.");
@@ -2233,6 +2410,7 @@ export class ExtensionService {
       const bindings = await this.options.repository.listExtensionEnvironmentBindings(extension.id);
       const restoredEntity: ExtensionEntity = {
         ...extension,
+        ...packageRowFields(packageFacts),
         provenance: { ...extension.provenance, previousVersion: extension.version },
         localPath: path.resolve(this.options.extensionCacheDir, extension.id),
         installState: "installed",
@@ -2302,11 +2480,7 @@ export class ExtensionService {
         if (!journal) throw error;
         const databaseState = await this.commitDatabaseState(journal).catch(() => undefined);
         try {
-          await this.commitJournal.reconcile(journal, {
-            databaseState: (record) => this.commitDatabaseState(record),
-            rollbackFiles: (record) => this.rollbackCommitFiles(record),
-            finalizeFiles: (record) => this.finalizeCommitFiles(record),
-          });
+          await this.commitJournal.reconcile(journal, this.commitReconciler());
           journalPending = false;
         } catch (reconciliationError) {
           throw Object.assign(
@@ -2329,57 +2503,65 @@ export class ExtensionService {
     }
   }
 
-  private async copyDirectoryIntoCache(sourcePath: string, extensionId: string): Promise<string> {
-    const outputDir = path.join(this.options.extensionCacheDir, extensionId);
-    const swapSuffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    const tempDir = `${outputDir}.tmp-${swapSuffix}`;
-    const asideDir = `${outputDir}.old-${swapSuffix}`;
-    await fs.rm(tempDir, { recursive: true, force: true });
-    await fs.mkdir(path.dirname(outputDir), { recursive: true });
-    let movedAside = false;
-    try {
-      await fs.cp(sourcePath, tempDir, { recursive: true });
-      movedAside = await renameIfExists(outputDir, asideDir);
-      await fs.rename(tempDir, outputDir);
-      await fs.rm(asideDir, { recursive: true, force: true }).catch(() => undefined);
-      return outputDir;
-    } catch (error) {
-      if (movedAside) await fs.rename(asideDir, outputDir).catch(() => undefined);
-      throw error;
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+  private async copyDirectoryIntoCache<T>(
+    sourcePath: string,
+    extensionId: string,
+    publish: (localPath: string) => Promise<T>,
+  ): Promise<T> {
+    return this.swapIntoCache(extensionId, (tempDir) => fs.cp(sourcePath, tempDir, { recursive: true }), publish);
   }
 
-  private async extractAsset(bytes: Uint8Array, assetKind: ExtensionAssetKind, extensionId: string): Promise<string> {
+  private async extractAsset<T>(
+    bytes: Uint8Array,
+    assetKind: ExtensionAssetKind,
+    extensionId: string,
+    publish: (localPath: string) => Promise<T>,
+  ): Promise<T> {
     const zipBytes = assetKind === "crx" ? stripCrxHeader(bytes) : bytes;
+    return this.swapIntoCache(extensionId, async (tempDir) => {
+      // Unpack into a throwaway tree first, then promote the manifest root into tempDir so
+      // the live swap renames one directory (mirrors copyDirectoryIntoCache).
+      const unpackDir = `${tempDir}-unpack`;
+      try {
+        await fs.mkdir(unpackDir, { recursive: true });
+        await writeZipEntries(zipBytes, unpackDir);
+        await renameWithRetry(await findManifestDirectory(unpackDir), tempDir);
+      } finally {
+        await fs.rm(unpackDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }, publish);
+  }
+
+  /**
+   * Swaps a prepared tree into the cache and lets `publish` write the row that describes it. The previous
+   * tree is kept until then and put back on failure, so files and row never describe different packages.
+   */
+  private async swapIntoCache<T>(
+    extensionId: string,
+    prepare: (tempDir: string) => Promise<void>,
+    publish: (localPath: string) => Promise<T>,
+  ): Promise<T> {
     const outputDir = path.join(this.options.extensionCacheDir, extensionId);
     const swapSuffix = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const tempDir = `${outputDir}.tmp-${swapSuffix}`;
     const asideDir = `${outputDir}.old-${swapSuffix}`;
-    const unpackDir = `${tempDir}-unpack`;
-    await fs.rm(tempDir, { recursive: true, force: true });
-    await fs.rm(unpackDir, { recursive: true, force: true });
     await fs.mkdir(path.dirname(outputDir), { recursive: true });
     let movedAside = false;
+    let swapped = false;
     try {
-      // Unpack into a throwaway tree first, then promote the manifest root into tempDir so
-      // the live swap renames one directory (mirrors copyDirectoryIntoCache).
-      await fs.mkdir(unpackDir, { recursive: true });
-      await writeZipEntries(zipBytes, unpackDir);
-      const manifestDir = await findManifestDirectory(unpackDir);
-      await fs.rename(manifestDir, tempDir);
-      await fs.rm(unpackDir, { recursive: true, force: true }).catch(() => undefined);
+      await prepare(tempDir);
       movedAside = await renameIfExists(outputDir, asideDir);
-      await fs.rename(tempDir, outputDir);
+      await renameWithRetry(tempDir, outputDir);
+      swapped = true;
+      const result = await publish(outputDir);
       await fs.rm(asideDir, { recursive: true, force: true }).catch(() => undefined);
-      return outputDir;
+      return result;
     } catch (error) {
-      if (movedAside) await fs.rename(asideDir, outputDir).catch(() => undefined);
+      if (swapped) await removeTree(outputDir).catch(() => undefined);
+      if (movedAside) await renameWithRetry(asideDir, outputDir).catch(() => undefined);
       throw error;
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-      await fs.rm(unpackDir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
@@ -2491,15 +2673,15 @@ export class ExtensionService {
   private async publishCommitFiles(record: ExtensionCommitJournalRecord): Promise<void> {
     for (const publication of record.publications) {
       await fs.mkdir(path.dirname(publication.livePath), { recursive: true });
-      await fs.rm(publication.asidePath, { recursive: true, force: true });
+      await removeTree(publication.asidePath);
       if (await pathExists(publication.livePath)) {
-        await fs.rename(publication.livePath, publication.asidePath);
+        await renameWithRetry(publication.livePath, publication.asidePath);
       }
       try {
-        await fs.rename(publication.stagedPath, publication.livePath);
+        await renameWithRetry(publication.stagedPath, publication.livePath);
       } catch (error) {
         if (await pathExists(publication.asidePath)) {
-          await fs.rename(publication.asidePath, publication.livePath).catch(() => undefined);
+          await renameWithRetry(publication.asidePath, publication.livePath).catch(() => undefined);
         }
         throw error;
       }
@@ -2532,14 +2714,20 @@ export class ExtensionService {
               ? publication.stagedPath
               : undefined;
           if (!recoveryPath) throw new Error("Could not recover the unchanged extension publication.");
-          await fs.rm(publication.livePath, { recursive: true, force: true });
+          await removeTree(publication.livePath);
           await fs.mkdir(path.dirname(publication.livePath), { recursive: true });
-          await fs.rename(recoveryPath, publication.livePath);
+          await renameWithRetry(recoveryPath, publication.livePath);
         }
-        await Promise.all([
-          fs.rm(publication.asidePath, { recursive: true, force: true }),
-          fs.rm(publication.stagedPath, { recursive: true, force: true }),
-        ]);
+        // Staging stays with its session, which may retry; a displaced copy has the same bytes and
+        // takes the place of a staged one that was already published.
+        if (
+          !(await pathExists(publication.stagedPath))
+          && await fingerprintPublishedPath(publication.kind, publication.asidePath) === publication.newFingerprint
+        ) {
+          await fs.mkdir(path.dirname(publication.stagedPath), { recursive: true });
+          await renameWithRetry(publication.asidePath, publication.stagedPath);
+        }
+        await removeCommitDebris(publication.asidePath);
         if (await fingerprintPublishedPath(publication.kind, publication.livePath) !== publication.oldFingerprint) {
           throw new Error("Could not restore the unchanged extension publication exactly.");
         }
@@ -2551,12 +2739,12 @@ export class ExtensionService {
       // source is gone (a crash immediately after the final rename for a new target).
       if (liveFingerprint === publication.newFingerprint && (asideExists || !stagedExists)) {
         await fs.mkdir(path.dirname(publication.stagedPath), { recursive: true });
-        if (stagedExists) await fs.rm(publication.stagedPath, { recursive: true, force: true });
-        await fs.rename(publication.livePath, publication.stagedPath);
+        if (stagedExists) await removeTree(publication.stagedPath);
+        await renameWithRetry(publication.livePath, publication.stagedPath);
       }
       if (asideExists) {
-        await fs.rm(publication.livePath, { recursive: true, force: true });
-        await fs.rename(publication.asidePath, publication.livePath);
+        await removeTree(publication.livePath);
+        await renameWithRetry(publication.asidePath, publication.livePath);
       }
       const restoredFingerprint = await fingerprintPublishedPath(publication.kind, publication.livePath);
       if (restoredFingerprint !== publication.oldFingerprint) {
@@ -2574,28 +2762,39 @@ export class ExtensionService {
         if (stagedFingerprint !== publication.newFingerprint) {
           throw new Error("Committed extension publication is missing its verified new bytes.");
         }
-        await fs.rm(publication.livePath, { recursive: true, force: true });
+        await removeTree(publication.livePath);
         await fs.mkdir(path.dirname(publication.livePath), { recursive: true });
-        await fs.rename(publication.stagedPath, publication.livePath);
+        await renameWithRetry(publication.stagedPath, publication.livePath);
         liveFingerprint = await fingerprintPublishedPath(publication.kind, publication.livePath);
       }
       if (liveFingerprint !== publication.newFingerprint) {
         throw new Error("Committed extension publication fingerprint is invalid.");
       }
+      // The commit is durable; a copy that is still locked is debris for the startup sweeps, not a failure.
       await Promise.all([
-        fs.rm(publication.asidePath, { recursive: true, force: true }),
-        fs.rm(publication.stagedPath, { recursive: true, force: true }),
+        removeCommitDebris(publication.asidePath),
+        removeCommitDebris(publication.stagedPath),
       ]);
       await syncNearestManagedDirectory(path.dirname(publication.livePath));
     }
   }
 
-  private async commitDatabaseState(record: ExtensionCommitJournalRecord): Promise<"old" | "new"> {
-    const extension = await this.options.repository.getExtension(record.targetExtensionId);
-    if (!extension) {
-      if (!record.oldEntityFingerprint) return "old";
-      throw new Error("Extension commit database state matches neither journal projection.");
+  private async discardCommitFiles(record: ExtensionCommitJournalRecord): Promise<void> {
+    const deleted = !(await this.options.repository.getExtension(record.targetExtensionId));
+    for (const publication of record.publications) {
+      if (deleted) await removeTree(publication.livePath);
+      await removeCommitDebris(publication.asidePath);
+      await removeCommitDebris(publication.stagedPath);
     }
+  }
+
+  /**
+   * An untouched row matches one side of the journal exactly. Any later launch, bind or check changes
+   * its timestamps, so the decision then rests on the package fingerprints, which only a commit changes.
+   */
+  private async commitDatabaseState(record: ExtensionCommitJournalRecord): Promise<ExtensionCommitDatabaseState> {
+    const extension = await this.options.repository.getExtension(record.targetExtensionId);
+    if (!extension) return record.oldEntityFingerprint ? "superseded" : "old";
     const bindings = await this.options.repository.listExtensionEnvironmentBindings(extension.id);
     const fingerprint = extensionDatabaseProjectionFingerprint(
       extension,
@@ -2603,7 +2802,19 @@ export class ExtensionService {
     );
     if (fingerprint === record.newEntityFingerprint) return "new";
     if (fingerprint === record.oldEntityFingerprint) return "old";
-    throw new Error("Extension commit database state matches neither journal projection.");
+    if (record.publications.every((publication) => (
+      publication.newFingerprint === (publication.kind === "artifact"
+        ? extension.provenance?.artifact.sha256
+        : extension.provenance?.verification.treeSha256)
+    ))) return "new";
+    // Rolling back is only safe while the live files are still the ones this commit knew about.
+    for (const publication of record.publications) {
+      const live = await fingerprintPublishedPath(publication.kind, publication.livePath);
+      if (live !== undefined && live !== publication.oldFingerprint && live !== publication.newFingerprint) {
+        return "superseded";
+      }
+    }
+    return "old";
   }
 
   private async withExtensionMutation<T>(
@@ -2629,7 +2840,7 @@ export async function readManifestFromDirectory(directory: string): Promise<Exte
     if (isMissingManifestError(error)) {
       throw Object.assign(new Error(`Extension directory must directly contain manifest.json: ${path.resolve(directory)}`), { status: 400 });
     }
-    throw Object.assign(new Error(`Invalid extension manifest: ${(error as Error).message}`), { status: 400 });
+    throw Object.assign(new Error(`Invalid extension manifest: ${(error as Error).message}`, { cause: error }), { status: 400 });
   }
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
     throw Object.assign(new Error("Invalid extension manifest"), { status: 400 });
@@ -2784,6 +2995,30 @@ function assertPathHasNoComma(sourcePath: string): void {
     new Error(`Extension directory path cannot contain a comma because the browser separates extension paths with commas: ${sourcePath}`),
     { status: 400 },
   );
+}
+
+/** A row without store authority; only its developer key links it to a store package. */
+export function canAdoptStoreIdentity(extension: ExtensionEntity): boolean {
+  return extension.updateProviderId === undefined
+    && extension.provenance?.verification.level !== "cws-publisher-verified";
+}
+
+/**
+ * Whether the row has nothing but the `key` in its Manifest to link it to the store package. Anyone can copy
+ * that into a ZIP or a folder, and a CRX may carry another key than the one that signed it. Only a CRX whose
+ * exact bytes are the verified ones, or whose developer signature still verifies, is what it claims to be.
+ */
+export async function isUnprovenLocalCopy(
+  extension: ExtensionEntity,
+  verified: Pick<Crx3VerificationFacts, "crxSha256" | "developerSpkiSha256">,
+): Promise<boolean> {
+  if (!canAdoptStoreIdentity(extension) || extension.installState === "metadata-only") return false;
+  if (extension.sourceKind !== "local-crx" || !extension.sha256) return true;
+  const importedSha256 = extension.sha256.toLowerCase();
+  if (importedSha256 === verified.crxSha256) return false;
+  const bytes = await fs.readFile(extension.sourceUrl).catch(() => undefined);
+  if (!bytes || sha256Hex(bytes) !== importedSha256) return true;
+  return manifestKeyFingerprint(extractCrxPublicKey(bytes)) !== verified.developerSpkiSha256;
 }
 
 function isLoadableInstallState(state: ExtensionEntity["installState"]): boolean {
@@ -3005,6 +3240,14 @@ async function syncNearestManagedDirectory(directory: string): Promise<void> {
   }
 }
 
+async function removeCommitDebris(target: string): Promise<void> {
+  await removeTree(target).catch(() => undefined);
+}
+
+async function readdirNames(directory: string): Promise<string[]> {
+  return fs.readdir(directory).catch(() => []);
+}
+
 async function pathExists(candidate: string): Promise<boolean> {
   try {
     await fs.access(candidate);
@@ -3139,15 +3382,25 @@ async function realpathPair(targetPath: string, parentDir: string): Promise<[str
   }
 }
 
+function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
+  return error instanceof Error && "code" in error;
+}
+
 function isMissingManifestError(error: unknown): boolean {
-  if (!(error instanceof Error) || !("code" in error)) return false;
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === "ENOENT" || code === "ENOTDIR";
+  return isErrnoException(error) && (error.code === "ENOENT" || error.code === "ENOTDIR");
+}
+
+/** Anything but a missing file is a passing condition; a 4xx would tell the client not to ask again. */
+function iconUnreadable(error: unknown): Error {
+  return Object.assign(
+    new Error(`Extension icon is not readable: ${(error as Error).message}`),
+    { status: isMissingManifestError(error) ? 404 : 503 },
+  );
 }
 
 async function renameIfExists(from: string, to: string): Promise<boolean> {
   try {
-    await fs.rename(from, to);
+    await renameWithRetry(from, to);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -3172,7 +3425,7 @@ export function analyzePermissionRisks(input: PermissionRiskInput): ExtensionPer
     if (risk) addRisk({ permission, ...risk });
   }
   for (const match of input.contentScriptMatches ?? []) {
-    if (!ALL_URLS_PATTERNS.has(match)) continue;
+    if (!matchesAllUrls(match)) continue;
     addRisk({ permission: match, level: "high", reason: "内容脚本注入所有网站", reasonKey: "content-script-all-urls" });
   }
   for (const permission of [...(input.optionalPermissions ?? []), ...(input.optionalHostPermissions ?? [])]) {
@@ -3183,10 +3436,15 @@ export function analyzePermissionRisks(input: PermissionRiskInput): ExtensionPer
   return [...risks.values()];
 }
 
+/** A port narrows an all-hosts pattern to one service, not to one site. */
+function matchesAllUrls(pattern: string): boolean {
+  return ALL_URLS_PATTERNS.has(pattern.replace(/^([a-z*]+:\/\/\*):(?:\*|\d+)\//i, "$1/"));
+}
+
 function classifyPermission(
   permission: string,
 ): { level: ExtensionPermissionRiskLevel; reason: string; reasonKey: ExtensionPermissionRiskReasonKey } | undefined {
-  if (ALL_URLS_PATTERNS.has(permission)) return { level: "high", reason: "可访问所有网站", reasonKey: "all-urls" };
+  if (matchesAllUrls(permission)) return { level: "high", reason: "可访问所有网站", reasonKey: "all-urls" };
   if (HIGH_RISK_PERMISSIONS.has(permission)) {
     return { level: "high", reason: "High-privilege browser extension permission", reasonKey: "high-privilege" };
   }

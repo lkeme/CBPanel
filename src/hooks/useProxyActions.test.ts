@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+import type { ConfirmDialogState } from "../components/ui/ConfirmDialog";
 import type { TranslationKey } from "../i18n";
-import { runProxyBatchCheck, type ProxyBatchProgress } from "./useProxyActions";
+import type { BrowserEnvironment, ProxyEntity } from "../shared/entities";
+import type { PanelState } from "../shared/profile";
+import { runProxyBatchCheck, type ProxyBatchProgress, useProxyActions } from "./useProxyActions";
 
 const t = (key: TranslationKey, params?: Record<string, string | number>) => (
   params ? `${key}:${Object.entries(params).map(([name, value]) => `${name}=${value}`).join(",")}` : key
@@ -180,5 +186,115 @@ test("aborting mid-stream returns a cancelled summary with the completed count",
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+test("disabling a proxy in use names how many environments go direct and waits for the confirmation", async () => {
+  await withBrowserGlobals(async () => {
+    const originalFetch = globalThis.fetch;
+    const requests: string[] = [];
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      requests.push(String(init?.body));
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const proxy = { id: "used", name: "Used", status: "enabled" } as ProxyEntity;
+    const environments = [{ proxyId: "used" }, { proxyId: "used" }, { proxyId: "other" }] as BrowserEnvironment[];
+    const dialogs: ConfirmDialogState[] = [];
+    let actions!: ReturnType<typeof useProxyActions>;
+    renderToStaticMarkup(createElement(() => {
+      actions = useProxyActions({
+        loadState: async () => undefined,
+        setBusy: () => undefined,
+        setConfirmDialog: (next) => { dialogs.push(next as ConfirmDialogState); },
+        setProxyEditor: () => undefined,
+        setProxyReference: () => undefined,
+        state: { environments } as PanelState,
+        t,
+        toast: () => undefined,
+      });
+      return null;
+    }));
+    try {
+      // The power button, then the status switch in the proxy editor.
+      for (const disable of [
+        () => actions.updateProxy(proxy, { status: "disabled" }),
+        () => actions.saveProxyDraft("edit", { ...proxy, status: "disabled" }, proxy),
+      ]) {
+        requests.length = dialogs.length = 0;
+        await disable();
+        assert.deepEqual(requests, []);
+        assert.equal(dialogs.length, 1);
+        assert.equal(dialogs[0]?.body, "proxy.disable.body:count=2");
+        await dialogs[0]?.onConfirm({});
+        assert.equal(requests.length, 1);
+        assert.equal(JSON.parse(requests[0]).status, "disabled");
+        assert.equal(dialogs.at(-1), null);
+      }
+
+      requests.length = dialogs.length = 0;
+      await actions.updateProxy({ ...proxy, id: "unused" }, { status: "disabled" });
+      await actions.updateProxy({ ...proxy, status: "disabled" }, { status: "enabled" });
+      assert.equal(await actions.saveProxyDraft("edit", { ...proxy, name: "Renamed" }, proxy), true);
+      assert.equal(requests.length, 3);
+      assert.deepEqual(dialogs, []);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+test("deleting a front proxy names the proxies and environments whose chain it breaks", async () => {
+  await withBrowserGlobals(async () => {
+    const environment = (proxyId: string | undefined, preProxyId: string, extra: object = {}) =>
+      ({ proxyId, runtimeProfile: { proxy: { enabled: true, preProxyId } }, ...extra }) as BrowserEnvironment;
+    const proxies = [
+      { id: "front", preProxyId: "" }, { id: "bound", preProxyId: "" }, { id: "trash-bound", preProxyId: "" }, { id: "idle", preProxyId: "" },
+      { id: "exit-a", preProxyId: "front" }, { id: "exit-b", preProxyId: "front" }, { id: "exit-c", preProxyId: "bound" },
+      { id: "exit-d", preProxyId: "trash-bound" },
+    ] as ProxyEntity[];
+    const environments = [
+      environment("exit-a", "front"),
+      environment(undefined, "front"),
+      environment("exit-a", "front", { deletedAt: "2026-12-01T00:00:00.000Z" }),
+      { runtimeProfile: { proxy: { enabled: false, preProxyId: "front" } } } as BrowserEnvironment,
+      environment("bound", ""),
+    ];
+    const trash = [{ environment: environment("trash-bound", ""), deletedAt: "" }];
+    const dialogs: ConfirmDialogState[] = [];
+    const references: string[] = [];
+    let actions!: ReturnType<typeof useProxyActions>;
+    renderToStaticMarkup(createElement(() => {
+      actions = useProxyActions({
+        loadState: async () => undefined,
+        setBusy: () => undefined,
+        setConfirmDialog: (next) => { dialogs.push(next as ConfirmDialogState); },
+        setProxyEditor: () => undefined,
+        setProxyReference: (next) => { references.push((next as { proxy: ProxyEntity }).proxy.id); },
+        state: { environments, proxies, trash } as unknown as PanelState,
+        t,
+        toast: () => undefined,
+      });
+      return null;
+    }));
+    const body = () => String(dialogs.at(-1)?.body);
+    actions.requestProxyDelete(proxies[0]);
+    assert.equal(body(), "proxy.delete.body proxy.delete.brokenChains:proxies=2,environments=2");
+    actions.requestProxyDelete(proxies[3]);
+    assert.equal(body(), "proxy.delete.body");
+
+    actions.requestProxyDelete(proxies[1]);
+    assert.deepEqual(references, ["bound"]);
+    assert.equal(actions.brokenChainText(["bound"]), "proxy.delete.brokenChains:proxies=1,environments=0");
+
+    // "exit-b" goes too, and the bound proxies stay, so none of those three chains is broken by the deletion.
+    actions.requestBatchProxyDelete(["front", "exit-b", "bound", "trash-bound"]);
+    assert.equal(body(), "proxy.batch.deleteBody proxy.delete.brokenChains:proxies=1,environments=2");
+    actions.requestBatchProxyDelete(["idle", "bound", "trash-bound"]);
+    assert.equal(body(), "proxy.batch.deleteBody");
+
+    // Giving a front proxy one of its own blocks the same chains, so it asks first as well.
+    assert.equal(await actions.saveProxyDraft("edit", { preProxyId: "idle" }, proxies[0]), false);
+    assert.equal(dialogs.at(-1)?.title, "proxy.edit.blockedChainsTitle:name=undefined");
+    assert.equal(body(), "proxy.edit.blockedChains:proxies=2,environments=2");
   });
 });

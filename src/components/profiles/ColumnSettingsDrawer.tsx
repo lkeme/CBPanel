@@ -3,6 +3,7 @@ import { Check, GripVertical, RotateCcw } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
 import { DEFAULT_PROFILE_COLUMNS, type AppSettings, type AppSettingsPatch, type ProfileColumnConfig } from "../../shared/settings";
+import { DraftNumberInput } from "../ui/DraftInput";
 import { Drawer } from "../ui/form-controls";
 import { columnLabels, type ProfileColumnId } from "./columns";
 
@@ -213,16 +214,15 @@ export function ColumnSettingsDrawer({
                       <span>
                         {t("table.columnWidth", { column: label })}
                       </span>
-                      <input
+                      <DraftNumberInput
                         aria-label={t("table.columnWidth", { column: label })}
                         min={64}
                         max={360}
-                        type="number"
                         value={column.width ?? 120}
-                        onChange={(event) =>
+                        onCommit={(width) =>
                           saveColumns(
                             settings.table.columns.map((item) =>
-                              item.id === column.id ? { ...item, width: Number(event.target.value) } : item,
+                              item.id === column.id ? { ...item, width } : item,
                             ),
                           )
                         }

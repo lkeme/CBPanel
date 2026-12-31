@@ -814,13 +814,6 @@ function parseCentralDirectory(
     };
     entries.push(entry);
     if (!directory && normalized.segments.at(-1) === "manifest.json") {
-      const manifestDepth = normalized.segments.length - 1;
-      if (manifestDepth > limits.maxManifestSearchDepth) {
-        throw archiveLimitError("Extension Manifest is nested beyond the configured search depth.");
-      }
-      if (entryExpandedSize > limits.maxManifestBytes) {
-        throw archiveLimitError("Extension Manifest exceeds the metadata-file limit.");
-      }
       manifestEntries.push(entry);
     }
     if (!directory && isLocaleMessagesPath(normalized.segments) && entryExpandedSize > limits.maxLocaleMessagesBytes) {
@@ -832,18 +825,7 @@ function parseCentralDirectory(
   if (cursor !== bytes.byteLength) {
     throw archiveInvalidError("Extension archive central directory contains trailing or unreferenced data.");
   }
-  if (manifestEntries.length === 0) {
-    throw new ExtensionArchiveAnalysisError(
-      "EXTENSION_ARCHIVE_MANIFEST_MISSING",
-      "Extension archive does not contain an exact manifest.json file within the allowed depth.",
-    );
-  }
-  if (manifestEntries.length !== 1) {
-    throw new ExtensionArchiveAnalysisError(
-      "EXTENSION_ARCHIVE_MANIFEST_AMBIGUOUS",
-      "Extension archive contains multiple manifest.json files.",
-    );
-  }
+  const manifestEntry = selectManifestEntry(manifestEntries, limits);
   const filesystemNodeCount = pathKinds.size;
   if (filesystemNodeCount !== pathBudget.filesystemNodeCount) throw archiveInvalidError("Archive path budget is inconsistent.");
   const estimatedTemporaryBytes = expandedBytes + (filesystemNodeCount * limits.temporaryEntryOverheadBytes);
@@ -853,13 +835,43 @@ function parseCentralDirectory(
 
   return {
     entries,
-    manifestEntry: manifestEntries[0]!,
+    manifestEntry,
     centralDirectoryOffset,
     compressedBytes,
     expandedBytes,
     fileCount,
     filesystemNodeCount,
   };
+}
+
+/**
+ * A manifest.json at the archive root is the extension's own; nested ones are ordinary package files
+ * (`.vite/manifest.json`, a bundled web app). Without a root manifest the choice must be unambiguous.
+ */
+function selectManifestEntry(entries: readonly ZipEntry[], limits: ExtensionArchiveLimits): ZipEntry {
+  const root = entries.find((entry) => entry.segments.length === 1);
+  const candidates = root ? [root] : entries;
+  for (const entry of candidates) {
+    if (entry.segments.length - 1 > limits.maxManifestSearchDepth) {
+      throw archiveLimitError("Extension Manifest is nested beyond the configured search depth.");
+    }
+    if (entry.expandedSize > limits.maxManifestBytes) {
+      throw archiveLimitError("Extension Manifest exceeds the metadata-file limit.");
+    }
+  }
+  if (candidates.length === 0) {
+    throw new ExtensionArchiveAnalysisError(
+      "EXTENSION_ARCHIVE_MANIFEST_MISSING",
+      "Extension archive does not contain an exact manifest.json file within the allowed depth.",
+    );
+  }
+  if (candidates.length !== 1) {
+    throw new ExtensionArchiveAnalysisError(
+      "EXTENSION_ARCHIVE_MANIFEST_AMBIGUOUS",
+      "Extension archive contains multiple manifest.json files.",
+    );
+  }
+  return candidates[0]!;
 }
 
 function validateGeneralPurposeFlags(flags: number, compressionMethod: number): void {

@@ -142,6 +142,11 @@ export function ProxySubscriptionPanel({
                         {t("subscription.removalSkipped")}
                       </small>
                     )}
+                    {last?.ok && (last.insecureIgnored ?? 0) > 0 && (
+                      <small className="subscription-warning" title={t("proxy.import.insecureIgnored", { count: last.insecureIgnored ?? 0 })}>
+                        {t("subscription.insecureIgnored", { count: last.insecureIgnored ?? 0 })}
+                      </small>
+                    )}
                     {last && !last.ok && (
                       <small className="subscription-error" title={last.error}>
                         {t("subscription.refreshFailed", { error: last.error ?? "" })}

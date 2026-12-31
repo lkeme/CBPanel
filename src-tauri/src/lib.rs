@@ -1,3 +1,7 @@
+mod close_gate;
+mod sidecar_log;
+
+use close_gate::{CloseDecision, CloseGate};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -11,12 +15,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+use tauri::menu::{Menu, MenuItem};
 use tauri::{
     menu::MenuBuilder,
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, Position, RunEvent, Size as WindowSize, WindowEvent,
 };
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_shell::ShellExt;
 
 #[cfg(target_os = "windows")]
@@ -60,6 +66,11 @@ const TRAY_OPEN_ID: &str = "tray-open";
 const TRAY_SETTINGS_ID: &str = "tray-settings";
 const TRAY_QUIT_ID: &str = "tray-quit";
 const TRAY_ACTION_EVENT: &str = "cbpanel-tray-action";
+#[cfg(target_os = "macos")]
+const APP_MENU_QUIT_ID: &str = "app-menu-quit";
+/// How long the page may take to confirm that it received a close request. It answers before it asks the
+/// user anything, so only a page that is stuck takes this long.
+const CLOSE_ACKNOWLEDGEMENT_WAIT: Duration = Duration::from_secs(5);
 const JSON_EXPORT_EXTENSIONS: &[&str] = &["json"];
 const MARKDOWN_EXPORT_EXTENSIONS: &[&str] = &["md", "markdown"];
 const TEXT_EXPORT_EXTENSIONS: &[&str] = &["txt"];
@@ -308,37 +319,29 @@ impl WindowStatePersistence {
     }
 }
 
-impl RuntimeState {
-    fn stop_sidecar(&mut self) {
-        if let Some(mut child) = self.sidecar.take() {
-            let shutdown_requested = match (self.sidecar_port, self.sidecar_token.as_deref()) {
-                (Some(port), Some(token)) => request_sidecar_shutdown(port, token).is_ok(),
-                _ => false,
-            };
-            let exited = if shutdown_requested {
-                wait_for_child_exit(&mut child, Duration::from_secs(8))
-            } else {
-                false
-            };
-            if !exited {
-                let _ = child.kill();
-                // TerminateProcess/kill can fail, and Child::wait has no deadline. Never let one
-                // uncontrollable sidecar keep the ExitRequested gate in RUNNING forever.
-                let _ = wait_for_child_exit(&mut child, SIDECAR_FORCED_EXIT_WAIT);
-            }
-            self.config.sidecar = SidecarStatus {
-                status: "stopped",
-                detail: "Node sidecar was stopped by the desktop shell.".into(),
-            };
-        }
-        self.sidecar_port = None;
-        self.sidecar_token = None;
+fn stop_sidecar(child: &mut Child, port: Option<u16>, token: Option<&str>) {
+    let requested_wait = match (port, token) {
+        (Some(port), Some(token)) => request_sidecar_shutdown(port, token).ok(),
+        _ => None,
+    };
+    let exited = match requested_wait {
+        Some(extra_wait) => wait_for_child_exit(child, SIDECAR_EXIT_WAIT + extra_wait),
+        None => false,
+    };
+    if !exited {
+        let _ = child.kill();
+        // TerminateProcess/kill can fail, and Child::wait has no deadline. Never let one
+        // uncontrollable sidecar keep the ExitRequested gate in RUNNING forever.
+        let _ = wait_for_child_exit(child, SIDECAR_FORCED_EXIT_WAIT);
     }
 }
 
 const SIDECAR_SHUTDOWN_IDLE: u8 = 0;
 const SIDECAR_SHUTDOWN_RUNNING: u8 = 1;
 const SIDECAR_SHUTDOWN_COMPLETE: u8 = 2;
+const SIDECAR_EXIT_WAIT: Duration = Duration::from_secs(8);
+/// Ceiling for the extra time the sidecar may ask for while a backup, restore or package runs.
+const SIDECAR_MAX_EXTRA_EXIT_WAIT: Duration = Duration::from_secs(900);
 const SIDECAR_FORCED_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,10 +368,23 @@ fn sidecar_shutdown_action(state: &AtomicU8) -> SidecarShutdownAction {
 }
 
 fn stop_sidecar_for_exit(runtime_state: &Mutex<RuntimeState>) {
-    let mut runtime = runtime_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    runtime.stop_sidecar();
+    let lock = || {
+        runtime_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let (child, port, token) = {
+        let mut runtime = lock();
+        (runtime.sidecar.take(), runtime.sidecar_port.take(), runtime.sidecar_token.take())
+    };
+    let Some(mut child) = child else { return };
+    // Waited for without the lock: window commands take it on the event thread, and a running data
+    // operation can keep the sidecar alive for minutes.
+    stop_sidecar(&mut child, port, token.as_deref());
+    lock().config.sidecar = SidecarStatus {
+        status: "stopped",
+        detail: "Node sidecar was stopped by the desktop shell.".into(),
+    };
 }
 
 fn complete_sidecar_shutdown(
@@ -393,7 +409,10 @@ fn cbpanel_runtime_config(state: tauri::State<'_, Mutex<RuntimeState>>) -> Runti
                 runtime.sidecar = None;
                 runtime.config.sidecar = SidecarStatus {
                     status: "error",
-                    detail: format!("Node sidecar exited with status {status}."),
+                    detail: format!(
+                        "Node sidecar exited with status {status}.{}",
+                        sidecar_log::failure_details()
+                    ),
                 };
             }
             Ok(None) => {
@@ -468,6 +487,17 @@ fn cbpanel_window_show(window: tauri::WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 fn cbpanel_window_ready(app: tauri::AppHandle) {
     reveal_main_window(&app);
+}
+
+/// The page tells the shell whether it handles close requests at the moment.
+#[tauri::command]
+fn cbpanel_close_listener_ready(gate: tauri::State<'_, CloseGate>, ready: bool) {
+    gate.set_page_listening(ready);
+}
+
+#[tauri::command]
+fn cbpanel_close_request_received(gate: tauri::State<'_, CloseGate>) {
+    gate.acknowledge();
 }
 
 #[tauri::command]
@@ -921,6 +951,64 @@ async fn cbpanel_open_extension_listing(
     .map_err(|error| format!("Open extension listing task failed: {error}."))?
 }
 
+/// Longest address the confirmation dialog can still show in full.
+const EXTERNAL_LINK_MAX_LEN: usize = 2048;
+
+/// Checks a link that came out of third-party text and returns it in the form that will be opened.
+///
+/// Serialising the parsed URL matters: what the user confirms and what the opener receives is the
+/// punycode, percent-encoded form, so look-alike letters and control characters are visible.
+fn external_link_url(raw: &str) -> Result<String, String> {
+    let url = tauri::Url::parse(raw).map_err(|_| "External link is not a valid URL.".to_string())?;
+    if url.scheme() != "https" || url.host_str().is_none() {
+        return Err("External links must use https.".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("External links must not carry credentials.".into());
+    }
+    let url = url.to_string();
+    if url.len() > EXTERNAL_LINK_MAX_LEN {
+        return Err("External link is too long.".into());
+    }
+    Ok(url)
+}
+
+/// Opens a link from an extension's overview after the user confirmed the address.
+///
+/// This is the only command that takes a URL from the webview, because the destination is part of
+/// third-party text and cannot be rebuilt from an id. The native dialog is what stands in for that: the
+/// webview can ask, but only the user can make the browser open. Declining is not an error.
+#[tauri::command]
+async fn cbpanel_open_external_link(
+    app: tauri::AppHandle,
+    url: String,
+    locale: String,
+) -> Result<(), String> {
+    let url = external_link_url(&url)?;
+    let (title, body, open, cancel) = if locale == "zh-CN" {
+        ("打开外部链接", "扩展介绍中的链接将在浏览器中打开：", "打开", "取消")
+    } else {
+        ("Open external link", "A link from the extension's description will open in your browser:", "Open", "Cancel")
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let confirmed = app
+            .dialog()
+            .message(format!("{body}\n\n{url}"))
+            .title(title)
+            .buttons(MessageDialogButtons::OkCancelCustom(open.into(), cancel.into()))
+            .blocking_show();
+        if !confirmed {
+            return Ok(());
+        }
+        #[allow(deprecated)]
+        app.shell()
+            .open(url, None)
+            .map_err(|error| format!("Failed to open external link: {error}."))
+    })
+    .await
+    .map_err(|error| format!("Open external link task failed: {error}."))?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let runtime_state = Mutex::new(RuntimeState {
@@ -931,7 +1019,15 @@ pub fn run() {
     });
     let window_state = Arc::new(WindowStatePersistence::default());
 
-    let mut builder = tauri::Builder::default();
+    let mut builder = tauri::Builder::default().manage(CloseGate::default());
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.menu(macos_app_menu).on_menu_event(|app, event| {
+            if event.id().as_ref() == APP_MENU_QUIT_ID {
+                request_quit(app);
+            }
+        });
+    }
     if !release_smoke_enabled() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             restore_existing_window(app);
@@ -947,6 +1043,8 @@ pub fn run() {
             cbpanel_runtime_config,
             cbpanel_app_quit,
             cbpanel_app_restart,
+            cbpanel_close_listener_ready,
+            cbpanel_close_request_received,
             cbpanel_save_text_file,
             cbpanel_select_app_backup_save_path,
             cbpanel_select_app_backup_open_path,
@@ -956,6 +1054,7 @@ pub fn run() {
             cbpanel_select_extension_archive_path,
             cbpanel_open_directory,
             cbpanel_open_extension_listing,
+            cbpanel_open_external_link,
             cbpanel_open_browser_core_link,
             cbpanel_open_about_link,
             cbpanel_open_sidecar_endpoint,
@@ -1000,8 +1099,10 @@ pub fn run() {
                         }
                         // `Destroyed` cannot read the native window any more, so only the
                         // close request is a usable save point here.
-                        WindowEvent::CloseRequested { .. } => {
+                        WindowEvent::CloseRequested { api, .. } => {
                             save_window_geometry(&event_window, &event_window_state);
+                            api.prevent_close();
+                            route_exit_request(event_window.app_handle(), "close");
                         }
                         _ => {}
                     }
@@ -1016,6 +1117,11 @@ pub fn run() {
         .expect("error while building CBPanel");
     let sidecar_shutdown_state = Arc::new(AtomicU8::new(SIDECAR_SHUTDOWN_IDLE));
     app.run(move |app_handle, event| {
+        // Clicking the Dock icon is how a window that was hidden to the tray is expected to come back.
+        #[cfg(target_os = "macos")]
+        if let RunEvent::Reopen { has_visible_windows: false, .. } = event {
+            restore_existing_window(app_handle);
+        }
         if let RunEvent::ExitRequested { api, code, .. } = event {
             match sidecar_shutdown_action(&sidecar_shutdown_state) {
                 SidecarShutdownAction::Start => {
@@ -1381,10 +1487,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 restore_existing_window(app);
                 emit_tray_action(app, "settings");
             }
-            TRAY_QUIT_ID => {
-                restore_existing_window(app);
-                emit_tray_action(app, "quit");
-            }
+            TRAY_QUIT_ID => request_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -1405,6 +1508,77 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     builder.build(app)?;
     Ok(())
+}
+
+/// macOS ends the process for the predefined Quit item without an event that could be held back, so Cmd+Q
+/// gets an ordinary item that takes the same path as the tray's.
+#[cfg(target_os = "macos")]
+fn macos_app_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let menu = Menu::default(app)?;
+    if let Some(app_submenu) = menu.items()?.first().and_then(|item| item.as_submenu()) {
+        let count = app_submenu.items()?.len();
+        if count > 0 {
+            app_submenu.remove_at(count - 1)?;
+        }
+        app_submenu.append(&MenuItem::with_id(
+            app,
+            APP_MENU_QUIT_ID,
+            "Quit CBPanel",
+            true,
+            Some("CmdOrCtrl+Q"),
+        )?)?;
+    }
+    Ok(menu)
+}
+
+fn request_quit(app: &tauri::AppHandle) {
+    restore_existing_window(app);
+    route_exit_request(app, "quit");
+}
+
+/// Every way to close the app outside the page ends here, so that the page's confirmation and the
+/// hide-to-tray setting apply to all of them.
+fn route_exit_request(app: &tauri::AppHandle, action: &'static str) {
+    match app.state::<CloseGate>().request() {
+        CloseDecision::Exit => exit_without_page(app),
+        CloseDecision::Wait => {}
+        CloseDecision::AskPage(request) => {
+            emit_tray_action(app, action);
+            let app = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(CLOSE_ACKNOWLEDGEMENT_WAIT);
+                if app.state::<CloseGate>().expire(request) {
+                    confirm_exit_without_page(&app);
+                }
+            });
+        }
+    }
+}
+
+/// Stopping the sidecar takes seconds, during which a window that no longer responds should be gone.
+fn exit_without_page(app: &tauri::AppHandle) {
+    save_main_window_geometry(app, app.state::<Arc<WindowStatePersistence>>().inner().as_ref());
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+    app.exit(0);
+}
+
+fn confirm_exit_without_page(app: &tauri::AppHandle) {
+    let answered_app = app.clone();
+    app.dialog()
+        .message(
+            "界面没有响应。退出会关闭所有运行中的环境。\n\nThe window is not responding. Exiting closes all running environments.",
+        )
+        .title("CBPanel")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom("退出 Exit".into(), "取消 Cancel".into()))
+        .show(move |confirmed| {
+            answered_app.state::<CloseGate>().prompt_closed();
+            if confirmed {
+                exit_without_page(&answered_app);
+            }
+        });
 }
 
 fn emit_tray_action(app: &tauri::AppHandle, action: &'static str) {
@@ -1508,7 +1682,8 @@ fn desktop_runtime_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-fn request_sidecar_shutdown(port: u16, token: &str) -> Result<(), String> {
+/// Returns how much longer than usual the sidecar asked to be waited for.
+fn request_sidecar_shutdown(port: u16, token: &str) -> Result<Duration, String> {
     let address = format!("127.0.0.1:{port}");
     let mut stream = std::net::TcpStream::connect_timeout(
         &address
@@ -1526,20 +1701,36 @@ fn request_sidecar_shutdown(port: u16, token: &str) -> Result<(), String> {
         .write_all(request.as_bytes())
         .map_err(|error| format!("Could not request sidecar shutdown: {error}."))?;
 
-    let mut response_buffer = [0_u8; 256];
-    stream
-        .read(&mut response_buffer)
-        .map_err(|error| format!("Could not read sidecar shutdown response: {error}."))?;
-    let response = String::from_utf8_lossy(&response_buffer);
+    let mut response_bytes = Vec::new();
+    let mut response_buffer = [0_u8; 1024];
+    while response_bytes.len() < 8192 && !response_bytes.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+        match stream.read(&mut response_buffer) {
+            Ok(0) => break,
+            Ok(count) => response_bytes.extend_from_slice(&response_buffer[..count]),
+            Err(_) if !response_bytes.is_empty() => break,
+            Err(error) => return Err(format!("Could not read sidecar shutdown response: {error}.")),
+        }
+    }
+    let response = String::from_utf8_lossy(&response_bytes);
     let status = response
         .lines()
         .next()
         .ok_or_else(|| "Sidecar shutdown response was empty.".to_string())?;
     if status.contains(" 2") {
-        Ok(())
+        Ok(requested_extra_exit_wait(&response))
     } else {
         Err(format!("Sidecar shutdown request failed: {status}."))
     }
+}
+
+fn requested_extra_exit_wait(response: &str) -> Duration {
+    response
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-cbpanel-shutdown-wait"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+        .map_or(Duration::ZERO, |seconds| Duration::from_secs(seconds).min(SIDECAR_MAX_EXTRA_EXIT_WAIT))
 }
 
 fn wait_for_child_exit(child: &mut Child, timeout: Duration) -> bool {
@@ -1606,8 +1797,12 @@ fn spawn_sidecar_command(
         .env("CBPANEL_PORTABLE", if portable { "1" } else { "" })
         .env("CLOAKBROWSER_CACHE_DIR", data_dir.join("cloakbrowser-cache"))
         .env("CLOAKBROWSER_AUTO_UPDATE", "false")
+        // The sidecar ends itself when this pipe closes. That is the only signal it gets from a shell that
+        // crashed or was killed, so the write end stays in the `Child` and is never used otherwise.
+        .env("CBPANEL_EXIT_WITH_STDIN", "1")
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(sidecar_log::stderr_for_start(data_dir));
 
     hide_child_console(command);
 
@@ -1647,11 +1842,15 @@ fn production_sidecar_path() -> Result<PathBuf, String> {
 
 fn sidecar_candidates(exe_dir: &Path) -> Vec<PathBuf> {
     let names = expected_sidecar_names();
-    let directories = [
+    let mut directories = vec![
         exe_dir.to_path_buf(),
         exe_dir.join("sidecars"),
         exe_dir.join("../sidecars"),
     ];
+    if cfg!(target_os = "linux") {
+        // Inside an AppImage; scripts/release-target.mjs explains why it is not beside the executable.
+        directories.push(exe_dir.join("../libexec/CBPanel"));
+    }
 
     directories
         .into_iter()
@@ -2097,6 +2296,28 @@ mod tests {
     }
 
     #[test]
+    fn external_links_are_https_without_credentials_and_shown_in_their_encoded_form() {
+        assert_eq!(external_link_url("https://example.com/docs?a=1#b").unwrap(), "https://example.com/docs?a=1#b");
+        assert_eq!(external_link_url("HTTPS://EXAMPLE.com").unwrap(), "https://example.com/");
+        assert_eq!(external_link_url("https://\u{0430}pple.com/\u{202e}x").unwrap(), "https://xn--pple-43d.com/%E2%80%AEx");
+        for link in [
+            "",
+            "example.com",
+            "http://example.com",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "file:///Applications/Calculator.app",
+            "mailto:a@example.com",
+            "https://",
+            "https://github.com@example.com/",
+            "https://user:pass@example.com/",
+        ] {
+            assert!(external_link_url(link).is_err(), "{link}");
+        }
+        assert!(external_link_url(&format!("https://example.com/{}", "a".repeat(EXTERNAL_LINK_MAX_LEN))).is_err());
+    }
+
+    #[test]
     fn the_sidecar_endpoint_is_always_a_bound_loopback_url() {
         assert_eq!(sidecar_endpoint_url(43210).unwrap(), "http://127.0.0.1:43210");
         // An unbound sidecar has no address to open; the caller shows the row as unavailable.
@@ -2424,6 +2645,16 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_exit_wait_is_extended_only_by_a_bounded_response_header() {
+        let response = |header: &str| format!("HTTP/1.1 202 Accepted\r\n{header}Connection: close\r\n\r\nX-CBPanel-Shutdown-Wait: 5");
+
+        assert_eq!(requested_extra_exit_wait(&response("")), Duration::ZERO);
+        assert_eq!(requested_extra_exit_wait(&response("x-cbpanel-shutdown-wait: 600\r\n")), Duration::from_secs(600));
+        assert_eq!(requested_extra_exit_wait(&response("X-CBPanel-Shutdown-Wait: 99999999\r\n")), SIDECAR_MAX_EXTRA_EXIT_WAIT);
+        assert_eq!(requested_extra_exit_wait(&response("X-CBPanel-Shutdown-Wait: soon\r\n")), Duration::ZERO);
+    }
+
+    #[test]
     fn sidecar_child_wait_returns_when_a_live_child_exceeds_its_budget() {
         let mut command = if cfg!(target_os = "windows") {
             let mut command = Command::new("cmd");
@@ -2446,6 +2677,32 @@ mod tests {
 
         let _ = child.kill();
         assert!(wait_for_child_exit(&mut child, SIDECAR_FORCED_EXIT_WAIT));
+    }
+
+    #[test]
+    fn a_spawned_sidecar_notices_the_shell_ending_and_leaves_its_reason() {
+        let data_dir = env::temp_dir().join(format!("cbpanel-spawn-{}", uuid::Uuid::new_v4().simple()));
+        let mut command = if cfg!(target_os = "windows") {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "echo startup failed 1>&2 & findstr x"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "echo startup failed >&2; test \"$CBPANEL_EXIT_WITH_STDIN\" = 1 && cat"]);
+            command
+        };
+        let mut child = spawn_sidecar_command(&mut command, 4173, "token", &data_dir, false)
+            .expect("sidecar fixture should start");
+
+        assert!(!wait_for_child_exit(&mut child, Duration::from_millis(300)));
+        // What the operating system does when the shell is gone.
+        drop(child.stdin.take());
+        assert!(wait_for_child_exit(&mut child, Duration::from_secs(5)));
+
+        let details = sidecar_log::failure_details();
+        assert!(details.contains("startup failed"), "{details}");
+        assert!(details.contains(&data_dir.join("logs").display().to_string()), "{details}");
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]

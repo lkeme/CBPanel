@@ -32,6 +32,8 @@ export type ExtensionRuntimeMaterializeInput = {
   preserveMissingState?: boolean;
   /** Allows first creation but rejects replacement when a prior browser close is unconfirmed. */
   allowReplaceExisting?: boolean;
+  /** With replacement forbidden, reports the outdated copy as a warning instead of failing. */
+  keepExistingRuntime?: boolean;
 };
 
 export type ExtensionRuntimeMaterializeResult = {
@@ -74,6 +76,12 @@ const CONFIG_FILE = "config.js";
 const BOOTSTRAP_FILE = "bootstrap.js";
 const SIGNATURE_FILE = "materialization.json";
 const MATERIALIZATION_METADATA_PATH = `${EXTENSION_LIFECYCLE_NAMESPACE}/${SIGNATURE_FILE}`;
+/**
+ * Reserved by Chromium at the root of an unpacked extension, and rewritten by the browser on load: it
+ * deletes the store's verified contents and writes `generated_indexed_rulesets/` for every static
+ * declarativeNetRequest ruleset. Nothing in it is extension source, so no fingerprint covers it.
+ */
+const BROWSER_OWNED_METADATA_DIR = "_metadata";
 const WINDOWS_CHROMIUM_FILE_PATH_LIMIT = 259;
 
 /**
@@ -223,7 +231,14 @@ export class ExtensionRuntimeService {
       ) throw sourceChangedDuringMaterialization();
       return { path: outputDir, protected: true, registration };
     }
-    if (input.allowReplaceExisting === false && await lstatIfExists(outputDir)) throw replacementForbidden();
+    if (input.allowReplaceExisting === false && await lstatIfExists(outputDir)) {
+      if (!input.keepExistingRuntime) throw replacementForbidden();
+      return {
+        path: outputDir,
+        protected: true,
+        warning: "扩展内容已变化，但环境可能仍在使用旧副本；停止环境并重新启动后才会生效。",
+      };
+    }
 
     const registeredSignature = registration && (
       previousMetadata?.registeredSignature === signature || !browserEntryExists
@@ -438,10 +453,10 @@ export class ExtensionRuntimeService {
       // Chromium owns `_metadata/` (CRX verified-contents and computed hashes). Once the lifecycle
       // wrapper and manifest key are injected the package hashes no longer match the signed store
       // archive, so Chromium deletes these files on first load of the unpacked copy. Leaving them in
-      // the materialized tree makes the runtime directory fingerprint change under the browser,
-      // which then reads as a stale registration on the next launch. They carry no runtime value for
-      // an unpacked extension, so drop them before the integrity fingerprint is computed.
-      await fs.rm(path.join(tempDir, "_metadata"), { recursive: true, force: true });
+      // the materialized tree hands the browser store metadata that no longer describes it. They carry
+      // no runtime value for an unpacked extension, so drop them; what Chromium writes there later is
+      // outside the integrity fingerprint.
+      await fs.rm(path.join(tempDir, BROWSER_OWNED_METADATA_DIR), { recursive: true, force: true });
       await injectLifecycleAdapter(tempDir, manifest, config, background, signature);
       const integritySha256 = await fingerprintDirectory(tempDir, MATERIALIZATION_METADATA_PATH);
       await writeMaterializationMetadata(
@@ -489,7 +504,8 @@ async function classifyBackground(manifest: RuntimeManifest, sourcePath: string)
     return { kind: "mv3-classic", original };
   }
   if (manifestVersion === 2 && typeof background.page === "string" && background.page.trim()) {
-    const page = normalizeManifestPath(background.page, "background.page");
+    // Chromium opens the page as a URL, so it may carry a query or fragment; the Manifest keeps them.
+    const page = normalizeManifestPath(background.page.replace(/[?#].*$/s, ""), "background.page");
     await assertManifestFileExists(sourcePath, page);
     return { kind: "mv2-page", page };
   }
@@ -673,6 +689,7 @@ async function fingerprintDirectory(root: string, excludedRelativePath?: string)
     for (const entry of entries) {
       const relative = path.posix.join(relativeDirectory, entry.name);
       if (relative === excludedRelativePath) continue;
+      if (relative === BROWSER_OWNED_METADATA_DIR && entry.isDirectory()) continue;
       const absolute = path.join(directory, entry.name);
       if (entry.isDirectory()) {
         hash.update(`d\0${relative}\0`);
@@ -733,8 +750,10 @@ async function readRuntimeManifest(directory: string): Promise<RuntimeManifest> 
 }
 
 function normalizeManifestPath(value: string, field: string): string {
-  const clean = value.trim().replaceAll("\\", "/");
-  if (clean.startsWith("/") || /^[a-z]:/i.test(clean) || path.win32.isAbsolute(value.trim())) {
+  // Chromium resolves these as URLs on the extension origin, so one leading slash names the extension
+  // root (uBlock Origin Lite ships "/js/background.js"). A second one would name a host or UNC share.
+  const clean = value.trim().replaceAll("\\", "/").replace(/^\/(?!\/)/, "");
+  if (clean.startsWith("/") || /^[a-z]:/i.test(clean)) {
     throw new Error(`${field} must be relative to the extension directory`);
   }
   const normalized = path.posix.normalize(clean);

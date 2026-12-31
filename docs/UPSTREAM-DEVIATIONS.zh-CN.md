@@ -42,7 +42,7 @@
 | 项 | 默认 | 说明 |
 | --- | --- | --- |
 | 环境水印（`watermark`） | 关闭 | 在每个页面注入一个可检测的 DOM 节点，用于区分多开窗口；`banner` / `enhanced` 两种样式都会留下可被关联的信号。 |
-| 语音列表裁剪（`voices`） | 开启 | 把 `speechSynthesis.getVoices()` 裁剪为宿主列表的稳定子集；否则每个环境都返回同一份语音表，声明 macos/linux 的环境出现 Windows 语音会穿帮。与内核自带的语音表可能重叠。 |
+| 语音列表裁剪（`voiceSubset`） | 关闭 | 把 `speechSynthesis.getVoices()` 裁剪为宿主列表的稳定子集，种子取自本次启动的身份。不开启时每个环境都返回同一份语音表，声明 macos/linux 的环境可能露出 Windows 语音；开启后检测页可以通过同源 iframe 的 `Function.prototype.toString` 或错误堆栈看出方法被替换，因此默认关闭。1.0.24 及更早版本以 `voices` 保存该开关且默认开启，无法区分默认值与用户选择，升级后不再沿用旧值。与内核自带的语音表可能重叠。 |
 | 身份回显与重置 | — | Seed 是只读回显（位于编辑器左侧 tabs 底部，跨页常驻），不是可输入项；`重置身份` 删除用户数据目录中的 `.cloakbrowser-seed`，下次启动生成新身份。 |
 | 面板自更新检查 | 启动面板、恢复联网和每次进入“关于”时自动检查。持续在线时每小时复查，也可手动检查。 | 从 Release 的 `app-update-manifest.json` 读取版本和安装包信息，缓存到 `appUpdate.lastUpdateCheck`。仅当已知线上版本高于当前运行版本时，设置齿轮才显示圆点。手动升级后即使离线也会重新比较。“关于”提供安装包直链，不自动下载或安装。 | `server/services/appUpdateService.ts`、`src/shared/appUpdate.ts`、`src/hooks/useAppUpdateActions.ts` |
 | 授权路由派生 | — | 见上表 `--license-route` 一行。 |

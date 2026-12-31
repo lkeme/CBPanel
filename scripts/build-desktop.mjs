@@ -6,16 +6,12 @@
  * for `x86_64-pc-windows-gnu` while the docs — and the sidecar lookup order — promise MSVC.
  *
  * This script resolves and pins the MSVC toolchain, then fails loudly instead of producing an
- * artifact that will not match its sidecar. `CBPANEL_ALLOW_NON_MSVC=1` opts out for a local build.
+ * artifact that will not match its sidecar. `CBPANEL_ALLOW_NON_MSVC=1` turns both steps off for a local
+ * build, which then uses whatever toolchain the host has.
  */
 import { execFileSync } from "node:child_process";
 
-import { applySelectedWindowsToolchain, assertWindowsReleaseTarget, currentRustTarget, isWindowsReleaseBuild } from "./release-target.mjs";
-
-if (!isWindowsReleaseBuild()) {
-  console.log("CBPANEL_ALLOW_NON_MSVC=1: skipping the MSVC toolchain check (local build only).");
-  process.exit(0);
-}
+import { applySelectedWindowsToolchain, assertWindowsReleaseTarget, currentRustTarget } from "./release-target.mjs";
 
 applySelectedWindowsToolchain();
 const rustTarget = currentRustTarget();

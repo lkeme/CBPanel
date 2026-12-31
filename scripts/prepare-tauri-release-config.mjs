@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { currentRustTarget, isLinuxRustTarget, isMacRustTarget, isWindowsRustTarget, releasePlatformForRustTarget, sidecarFileName } from "./release-target.mjs";
+import { currentRustTarget, isLinuxRustTarget, isMacRustTarget, isWindowsRustTarget, releaseBundleConfig, releasePlatformForRustTarget, sidecarFileName } from "./release-target.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sidecarBase = process.env.CBPANEL_SIDECAR_BASE ?? "../sidecars/cbpanel-sidecar";
@@ -19,12 +19,7 @@ if (!isWindowsRustTarget(rustTarget) && !isLinuxRustTarget(rustTarget) && !isMac
   throw new Error(`Unsupported CBPanel release target: ${rustTarget}`);
 }
 
-const config = {
-  bundle: {
-    externalBin: [sidecarBase],
-    targets: bundleTargetsForPlatform(platform),
-  },
-};
+const config = { bundle: releaseBundleConfig(platform, { sidecarBase, sidecarPath }) };
 
 await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
 console.log(`Release Tauri config for ${platform} written to ${configPath}`);
@@ -35,11 +30,4 @@ async function assertExists(inputPath, message) {
   } catch {
     throw new Error(message);
   }
-}
-
-function bundleTargetsForPlatform(inputPlatform) {
-  if (inputPlatform === "windows") return ["nsis"];
-  if (inputPlatform === "linux") return ["appimage"];
-  if (inputPlatform === "macos") return ["app", "dmg"];
-  throw new Error(`Unsupported Tauri bundle platform: ${inputPlatform}`);
 }

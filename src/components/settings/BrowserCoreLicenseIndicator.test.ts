@@ -53,3 +53,18 @@ test("missing keys and uninstalled cores are reflected by a warning in the input
     if (!license.active) assert.match(html, /lucide-circle-alert/);
   }
 });
+
+test("a key whose validation is suspended reads as not checked instead of validating forever", () => {
+  for (const locale of ["zh-CN", "en-US"] as const) {
+    const render = (valid?: boolean) => renderToStaticMarkup(React.createElement(TooltipProvider, null,
+      React.createElement(BrowserCoreLicenseIndicator, {
+        license: { configured: true, active: true, valid }, suspended: true, saving: false, t: (key, params) => translate(locale, key, params),
+      }),
+    ));
+    const html = render();
+    assert.match(html, /data-license-state="unchecked"/);
+    assert.ok(html.includes(`aria-label="${translate(locale, "browserCore.licensePlanUnchecked")}"`));
+    assert.doesNotMatch(html, /aria-busy|animate-spin/);
+    assert.match(render(false), /data-license-state="invalid"/);
+  }
+});

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from 
 
 import type { TranslationKey } from "../i18n";
 import type { ConfirmDialogState } from "../components/ui/ConfirmDialog";
-import { api, apiNdjson, errorMessage, referenceErrorMessage } from "../lib/apiClient";
+import { api, apiNdjson, errorMessage, profileErrorMessage, referenceErrorMessage } from "../lib/apiClient";
 import type {
   ProxyBatchDeleteResult,
   ProxyEntity,
@@ -145,7 +145,34 @@ export function useProxyActions({
   const [proxyBatch, setProxyBatch] = useState<ProxyBatchProgress | null>(null);
   useEffect(() => () => batchController.current?.abort(), []);
 
-  async function updateProxy(proxy: ProxyEntity, patch: Partial<ProxyEntity>) {
+  /** Runs `apply` at once, or after a confirmation when it turns environments of the proxy direct or blocks chains. */
+  async function confirmSideEffects(proxy: ProxyEntity, patch: Partial<ProxyEntity>, apply: () => Promise<unknown>) {
+    const count = proxyReferenceCount(proxy.id);
+    const disables = patch.status === "disabled" && proxy.status !== "disabled" && count > 0;
+    // A front proxy may not have one itself, so everything already chained through this proxy would stop connecting.
+    const blockedChains = patch.preProxyId && !proxy.preProxyId ? chainText("proxy.edit.blockedChains", [proxy.id]) : "";
+    if (!disables && !blockedChains) {
+      await apply();
+      return;
+    }
+    setConfirmDialog({
+      title: t(disables ? "proxy.disable.title" : "proxy.edit.blockedChainsTitle", { name: proxy.name }),
+      body: [disables ? t("proxy.disable.body", { count }) : "", blockedChains].filter(Boolean).join(" "),
+      confirmLabel: t(disables ? "actions.disable" : "actions.save"),
+      tone: "danger",
+      busyKey: `proxy-update:${proxy.id}`,
+      onConfirm: async () => {
+        await apply();
+        setConfirmDialog(null);
+      },
+    });
+  }
+
+  function updateProxy(proxy: ProxyEntity, patch: Partial<ProxyEntity>): Promise<void> {
+    return confirmSideEffects(proxy, patch, () => updateProxyNow(proxy, patch));
+  }
+
+  async function updateProxyNow(proxy: ProxyEntity, patch: Partial<ProxyEntity>) {
     setBusy(`proxy-update:${proxy.id}`);
     try {
       await api<ProxyEntity>(`/api/proxies/${proxy.id}`, {
@@ -181,6 +208,15 @@ export function useProxyActions({
   }
 
   async function saveProxyDraft(mode: "create" | "edit", input: Partial<ProxyEntity>, proxy?: ProxyEntity): Promise<boolean> {
+    if (mode !== "edit" || !proxy) return saveProxyDraftNow(mode, input, proxy);
+    let saved = false;
+    await confirmSideEffects(proxy, input, async () => {
+      saved = await saveProxyDraftNow(mode, input, proxy);
+    });
+    return saved;
+  }
+
+  async function saveProxyDraftNow(mode: "create" | "edit", input: Partial<ProxyEntity>, proxy?: ProxyEntity): Promise<boolean> {
     const busyKey = mode === "create" ? "proxy-create" : proxy ? `proxy-update:${proxy.id}` : "proxy-update";
     setBusy(busyKey);
     try {
@@ -212,6 +248,20 @@ export function useProxyActions({
     return (state?.environments ?? []).filter((environment) => !environment.deletedAt && environment.proxyId === proxyId).length;
   }
 
+  /** Names what uses one of these proxies as its front proxy; "" for nothing. */
+  function chainText(key: "proxy.delete.brokenChains" | "proxy.edit.blockedChains", frontProxyIds: string[]): string {
+    const front = new Set(frontProxyIds);
+    const proxies = (state?.proxies ?? []).filter((proxy) => !front.has(proxy.id) && front.has(proxy.preProxyId)).length;
+    const environments = (state?.environments ?? []).filter(({ deletedAt, runtimeProfile }) =>
+      !deletedAt && runtimeProfile.proxy.enabled && front.has(runtimeProfile.proxy.preProxyId)).length;
+    return proxies + environments > 0 ? t(key, { proxies, environments }) : "";
+  }
+
+  /** What stops working when these proxies are gone, because its chain starts with one of them; "" for nothing. */
+  function brokenChainText(deletedIds: string[]): string {
+    return chainText("proxy.delete.brokenChains", deletedIds);
+  }
+
   function requestProxyDelete(proxy: ProxyEntity) {
     if (proxyReferenceCount(proxy.id) > 0) {
       setProxyReference({ action: "delete", proxy });
@@ -219,7 +269,7 @@ export function useProxyActions({
     }
     setConfirmDialog({
       title: t("proxy.delete.title", { name: proxy.name }),
-      body: t("proxy.delete.body"),
+      body: [t("proxy.delete.body"), brokenChainText([proxy.id])].filter(Boolean).join(" "),
       confirmLabel: t("actions.delete"),
       tone: "danger",
       busyKey: `proxy-delete:${proxy.id}`,
@@ -256,7 +306,7 @@ export function useProxyActions({
       await loadState();
       toast("success", t("toast.proxyReferencesReplaced"));
     } catch (error) {
-      toast("error", errorMessage(error));
+      toast("error", profileErrorMessage(error, t));
     } finally {
       setBusy("");
     }
@@ -265,7 +315,11 @@ export function useProxyActions({
   async function unbindProxyReferences(proxy: ProxyEntity) {
     setBusy(`proxy-unbind:${proxy.id}`);
     try {
-      await api(`/api/proxies/${proxy.id}/replace-references`, { method: "POST" });
+      // The dialog says these environments go direct; "unbind and delete" says they stop launching.
+      await api(`/api/proxies/${proxy.id}/replace-references`, {
+        method: "POST",
+        body: JSON.stringify({ direct: true }),
+      });
       setProxyReference(null);
       await loadState();
       toast("success", t("toast.proxyReferencesUnbound"));
@@ -322,7 +376,7 @@ export function useProxyActions({
       toast("success", t("toast.proxyReady"));
     } catch (error) {
       await loadState();
-      toast("error", errorMessage(error));
+      toast("error", profileErrorMessage(error, t));
     } finally {
       setBusy("");
     }
@@ -373,9 +427,12 @@ export function useProxyActions({
 
   function requestBatchProxyDelete(ids: string[]) {
     if (ids.length === 0) return;
+    // The server keeps the proxies an environment is bound to, in the trash too, so their chains stay.
+    const environments = [...(state?.environments ?? []), ...(state?.trash ?? []).map((item) => item.environment)];
+    const bound = new Set(environments.map((environment) => environment.proxyId));
     setConfirmDialog({
       title: t("proxy.batch.deleteTitle", { count: ids.length }),
-      body: t("proxy.batch.deleteBody"),
+      body: [t("proxy.batch.deleteBody"), brokenChainText(ids.filter((id) => !bound.has(id)))].filter(Boolean).join(" "),
       confirmLabel: t("actions.delete"),
       tone: "danger",
       busyKey: "proxy-batch",
@@ -562,6 +619,7 @@ export function useProxyActions({
 
   return {
     batchCheckProxies,
+    brokenChainText,
     proxyBatch,
     checkManagedProxy,
     deleteProxyNow,

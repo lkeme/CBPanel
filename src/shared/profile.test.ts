@@ -1475,10 +1475,10 @@ test("launch code injects the watermark init script in both profile modes", () =
 });
 
 test("launch code omits the watermark injection when the style is off", () => {
-  // Voices shaping is on by default and is an injection of its own, so it is turned off here to
-  // keep this test about the watermark: no script at all means no injection call at all.
+  // Voices shaping is an injection of its own, so it is turned off here to keep this test about the
+  // watermark: no script at all means no injection call at all.
   const profile = defaultProfile({
-    runtime: { ...defaultProfile().runtime, watermark: "off", voices: false },
+    runtime: { ...defaultProfile().runtime, watermark: "off", voiceSubset: false },
   });
   const code = generateLaunchCode(profile);
 
@@ -1555,7 +1555,7 @@ test("a hostile profile name round-trips into the generated watermark script", a
         mode,
         // Voices shaping off: this test is about the watermark literal, and captureInjectedScripts
         // compares the whole list of injected scripts.
-        runtime: { ...defaultProfile().runtime, watermark: "banner", voices: false },
+        runtime: { ...defaultProfile().runtime, watermark: "banner", voiceSubset: false },
       });
       const scripts = await captureInjectedScripts(generateLaunchCode(profile));
 
@@ -1576,7 +1576,7 @@ test("launch code mirrors the voices shaping injection in both profile modes", (
       const profile = defaultProfile({
         mode,
         fingerprint: { ...defaultProfile().fingerprint, seed: "42069", locale: "zh-CN" },
-        runtime: { ...defaultProfile().runtime, voices: true },
+        runtime: { ...defaultProfile().runtime, voiceSubset: true },
       });
       const code = generateLaunchCode(profile);
       const label = mode;
@@ -1594,7 +1594,7 @@ test("launch code mirrors the voices shaping injection in both profile modes", (
 test("launch code omits the voices injection when the profile turns it off", () => {
   const profile = defaultProfile({
     fingerprint: { ...defaultProfile().fingerprint, seed: "42069", locale: "zh-CN" },
-    runtime: { ...defaultProfile().runtime, voices: false },
+    runtime: { ...defaultProfile().runtime, voiceSubset: false },
   });
   const code = generateLaunchCode(profile);
 
@@ -1603,9 +1603,20 @@ test("launch code omits the voices injection when the profile turns it off", () 
   assert.equal(code.includes("evaluateOnNewDocument"), false, "the snippet must not inject");
 });
 
+test("launch code says when its voice subset cannot follow the launched identity", () => {
+  const base = defaultProfile({ runtime: { ...defaultProfile().runtime, voiceSubset: true } });
+  const pinned: BrowserProfile = { ...base, runtime: { ...base.runtime, extraArgs: ["--fingerprint=42069"] } };
+
+  assert.match(generateLaunchCode(base), /voice subset below is fixed/);
+  assert.doesNotMatch(generateLaunchCode(pinned), /voice subset below is fixed/);
+  const expected = buildVoicesScript(voicesSeed("42069", base.id), "", true);
+  assert.ok(generateLaunchCode(pinned).includes(expected.split("\n").find((line) => line.includes("var SEED"))!));
+});
+
 test("the generated launch code round-trips the voices script exactly", async () => {
   const base = defaultProfile({
     fingerprint: { ...defaultProfile().fingerprint, seed: "42069", locale: "zh-CN" },
+    runtime: { ...defaultProfile().runtime, voiceSubset: true },
   });
   const expected = buildVoicesScript(voicesSeed("42069", base.id), "zh-CN", true);
 

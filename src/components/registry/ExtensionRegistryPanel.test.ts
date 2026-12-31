@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
+import { createExtensionAcquisitionController } from "../../hooks/useExtensionAcquisition";
 import type { TranslationKey } from "../../i18n";
+import type { ExtensionAcquisitionClient } from "../../lib/extensionAcquisitionClient";
+import type { ExtensionAcquisitionSessionView } from "../../shared/extensionAcquisition";
+import { DEFAULT_APP_SETTINGS } from "../../shared/settings";
 import type { ExtensionEntity } from "../../shared/entities";
 import { ExtensionAcquisitionSessionPanel } from "./ExtensionAcquisitionSessionPanel";
 import { ExtensionAcquisitionStartError } from "./ExtensionAcquisitionResults";
@@ -16,7 +21,9 @@ import {
   extensionResolutionForSelectedProvider,
   extensionSessionBlocksOtherStore,
   extensionSessionMatchesResolution,
+  ExtensionRegistryPanel,
   restoreExtensionAcquisitionScrollPosition,
+  resumedExtensionAcquisitionView,
   usesTrustedExtensionAcquisitionUpdate,
 } from "./ExtensionRegistryPanel";
 import {
@@ -235,6 +242,101 @@ test("trusted updates transition to the global channel before a new session uses
   }), undefined, "a stale or inconsistent server projection cannot start the update session");
 });
 
+test("an install goes on without the page and the page shows it again on return", async () => {
+  let ready: ((view: ExtensionAcquisitionSessionView) => void) | undefined;
+  const view: ExtensionAcquisitionSessionView = {
+    sessionId: "session_12345678901234567890123456789012",
+    purpose: "install",
+    namespace: "chrome-web-store",
+    storeId: STORE_ID,
+    selectedProviderId: "crxsoso",
+    status: "downloading",
+    createdAt: "2026-08-27T00:00:00.000Z",
+    updatedAt: "2026-08-27T00:00:01.000Z",
+  };
+  const confirmed: string[] = [];
+  let reloads = 0;
+  const controller = createExtensionAcquisitionController({
+    settings: DEFAULT_APP_SETTINGS.extensionAcquisition,
+    client: {
+      createSession: async () => view,
+      getSession: () => new Promise<ExtensionAcquisitionSessionView>((resolve) => { ready = resolve; }),
+      confirmSession: async (sessionId: string) => {
+        confirmed.push(sessionId);
+        return { session: { ...view, status: "consumed" }, extension: verifiedExtension() };
+      },
+    } as unknown as ExtensionAcquisitionClient,
+    reloadState: async () => { reloads += 1; },
+    pollDelay: async () => undefined,
+  });
+  // Every render is a fresh mount, which is what leaving the page and coming back amounts to.
+  const visit = () => renderToStaticMarkup(React.createElement(ExtensionRegistryPanel, {
+    acquisitionController: controller,
+    extensions: [],
+    extensionStats: [],
+    busy: "",
+    locale: "en-US",
+    t,
+    toast: () => undefined,
+  } as unknown as React.ComponentProps<typeof ExtensionRegistryPanel>));
+  const onGetPage = (html: string) => html.includes("extension-acquisition-query");
+
+  assert.equal(onGetPage(visit()), false);
+  await controller.startSession({
+    namespace: "chrome-web-store", storeId: STORE_ID, artifactProviderId: "crxsoso", purpose: "install",
+  });
+  assert.equal(onGetPage(visit()), true);
+  await until(() => Boolean(ready));
+  ready?.({
+    ...view,
+    status: "ready",
+    report: {
+      package: {},
+      permissions: [],
+      hostPermissions: [],
+      optionalPermissions: [],
+      optionalHostPermissions: [],
+      permissionRisks: [],
+      discrepancies: [],
+      conflicts: [],
+    } as unknown as ExtensionAcquisitionSessionView["report"],
+  });
+  await until(() => reloads === 1);
+  assert.deepEqual(confirmed, [view.sessionId]);
+  assert.equal(onGetPage(visit()), true, "the finished install is still announced");
+  controller.reset();
+  assert.equal(onGetPage(visit()), false);
+});
+
+test("the application root owns the acquisition controller and saves its settings in the application state", () => {
+  const main = readFileSync(new URL("../../main.tsx", import.meta.url), "utf8");
+  assert.match(main, /const extensionAcquisition = useExtensionAcquisitionOwner\(\{[^}]*settings: normalizedSettings\.extensionAcquisition,/s);
+  assert.match(main, /persistSettings: \(patch\) => saveSettings\(\{ extensionAcquisition: patch \}, \{ throwOnError: true \}\)/);
+  assert.match(main, /extensionAcquisition=\{extensionAcquisition\}/);
+});
+
+test("a pending update reopens its dialog instead of blocking the next check", () => {
+  const extension = verifiedExtension();
+  const session = {
+    sequence: 1,
+    operation: "idle" as const,
+    lastRequest: {
+      namespace: "chrome-web-store" as const,
+      storeId: STORE_ID,
+      artifactProviderId: "crxsoso" as const,
+      purpose: "update" as const,
+      targetExtensionId: extension.id,
+    },
+    view: { status: "ready" } as ExtensionAcquisitionSessionView,
+  };
+  assert.deepEqual(resumedExtensionAcquisitionView(session, [extension]), { workspaceView: "library", checking: extension });
+  assert.deepEqual(resumedExtensionAcquisitionView(session, []), { workspaceView: "get" });
+  assert.deepEqual(
+    resumedExtensionAcquisitionView({ ...session, view: { status: "cancelled" } as ExtensionAcquisitionSessionView }, [extension]),
+    { workspaceView: "library" },
+  );
+});
+
 test("active acquisition sessions block another detail while terminal history does not", () => {
   const request = {
     namespace: "chrome-web-store" as const,
@@ -355,4 +457,11 @@ function verifiedExtension(patch: Partial<ExtensionEntity> = {}): ExtensionEntit
     updatedAt: "2026-08-27T00:04:00.000Z",
     ...patch,
   };
+}
+
+async function until(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 100 && !predicate(); attempt += 1) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(predicate(), true);
 }

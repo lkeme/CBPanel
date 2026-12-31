@@ -24,22 +24,27 @@ import { createId, nowIso, proxyUrlFromParts } from "../../src/shared/profile";
 import type { PanelRepository } from "../storage/types";
 import {
   type ArchiveEntry,
-  copyDirectory,
-  directoryArchiveEntries,
+  MAX_ARCHIVE_DATA_BYTES,
+  MAX_ARCHIVE_MANIFEST_BYTES,
+  USER_ARCHIVE_LIMITS,
+  extensionArchiveEntries,
   extractZipArchive,
   jsonArchiveEntry,
+  moveDirectory,
   pathExists,
   readJsonArchiveFile,
   writeZipArchive,
 } from "./archiveUtils";
+import { browserDataArchiveEntries } from "./browserDataArchive";
 import {
   DataMutationCoordinator,
   type DataMutationLease,
 } from "./dataMutationCoordinator";
 import { verifyChromeWebStoreCrx3File } from "./crx3Verifier";
-import { preflightExtensionPackage } from "./extensionPackagePreflight";
+import { preflightExtensionPackage, type ExtensionPackageFields } from "./extensionPackagePreflight";
 import { validateTransferredExtensionArtifact } from "./extensionArtifactTransferVerifier";
 import { fingerprintStagedExtensionTree } from "./boundedZipAnalyzer";
+import { createWorkDirectory, defaultDataWorkDir } from "./restoreWorkspace";
 import { toPortableExtension } from "../../src/shared/extensionAcquisition";
 
 type EnvironmentPackageServiceOptions = {
@@ -47,6 +52,8 @@ type EnvironmentPackageServiceOptions = {
   browserDataDir: string;
   extensionCacheDir: string;
   extensionArtifactDir?: string;
+  /** Holds unpacked packages; must share a volume with the managed directories. */
+  workDir?: string;
   activeEnvironmentIds: () => Set<string>;
   mutationCoordinator?: DataMutationCoordinator;
   verifyStoreCrxFileForTesting?: typeof verifyChromeWebStoreCrx3File;
@@ -85,6 +92,8 @@ export class EnvironmentPackageService {
 
   private readonly extensionArtifactDir: string;
 
+  private readonly workRoot: string;
+
   private readonly verifyStoreCrxFile: typeof verifyChromeWebStoreCrx3File;
 
   private readonly preflightPackage: typeof preflightExtensionPackage;
@@ -93,6 +102,7 @@ export class EnvironmentPackageService {
     this.mutationCoordinator = options.mutationCoordinator ?? new DataMutationCoordinator();
     this.extensionArtifactDir = options.extensionArtifactDir
       ?? path.join(path.dirname(path.resolve(options.extensionCacheDir)), "extension-artifacts");
+    this.workRoot = options.workDir ?? defaultDataWorkDir(options.browserDataDir);
     this.verifyStoreCrxFile = options.verifyStoreCrxFileForTesting ?? verifyChromeWebStoreCrx3File;
     this.preflightPackage = options.preflightPackageForTesting ?? preflightExtensionPackage;
   }
@@ -186,7 +196,7 @@ export class EnvironmentPackageService {
         this.setProgress(operationId, "copying-extensions", copiedExtensionIds.length + 1, Object.keys(prepared.extensionIdMap).length, `Restoring extension ${oldExtensionId}.`);
         const targetExisted = await pathExists(targetPath);
         try {
-          await copyDirectory(sourcePath, targetPath);
+          await moveDirectory(sourcePath, targetPath);
         } catch (error) {
           if (!targetExisted) await fs.rm(targetPath, { recursive: true, force: true }).catch(() => undefined);
           throw error;
@@ -226,7 +236,7 @@ export class EnvironmentPackageService {
         this.setProgress(operationId, "copying-browser-data", copiedEnvironmentIds.length + 1, Object.keys(prepared.environmentIdMap).length, `Restoring browser data ${oldEnvironmentId}.`);
         const targetExisted = await pathExists(targetPath);
         try {
-          await copyDirectory(sourcePath, targetPath);
+          await moveDirectory(sourcePath, targetPath);
         } catch (error) {
           if (!targetExisted) await fs.rm(targetPath, { recursive: true, force: true }).catch(() => undefined);
           throw error;
@@ -357,8 +367,9 @@ export class EnvironmentPackageService {
     )).flat();
     const exportedEnvironments = await this.materializeEnvironmentDependencies(environments);
     const entries: ArchiveEntry[] = [];
-    const browserDataEntries = await this.browserDataEntries(exportedEnvironments, warnings);
+    // Before the browser data, so that files left out are not hidden behind environments that never ran.
     const extensionEntries = await this.extensionEntries(extensions, warnings);
+    const browserDataEntries = await this.browserDataEntries(exportedEnvironments, warnings);
     const retainedArtifacts = await this.retainedArtifactEntries(extensions);
     const manifest: EnvironmentPackageManifest = {
       kind: ENVIRONMENT_PACKAGE_KIND,
@@ -384,11 +395,16 @@ export class EnvironmentPackageService {
       retainedExtensionArtifacts: retainedArtifacts.data,
       environmentExtensionBindings,
     };
-    entries.push(jsonArchiveEntry(MANIFEST_ENTRY, manifest));
-    entries.push(jsonArchiveEntry(DATA_ENTRY, portablePackageData(data)));
-    entries.push(...browserDataEntries.entries);
-    entries.push(...extensionEntries.entries);
-    entries.push(...retainedArtifacts.entries);
+    const portableData = portablePackageData(data);
+    // Decoded the way an import will, so data that an import would reject fails here instead.
+    const decoded = parsePackageData(structuredClone(portableData));
+    validateManifestData(manifest, decoded);
+    validatePackageExtensionReferences(decoded);
+    entries.push(jsonArchiveEntry(MANIFEST_ENTRY, manifest, MAX_ARCHIVE_MANIFEST_BYTES));
+    entries.push(jsonArchiveEntry(DATA_ENTRY, portableData, MAX_ARCHIVE_DATA_BYTES));
+    for (const list of [browserDataEntries.entries, extensionEntries.entries, retainedArtifacts.entries]) {
+      for (const entry of list) entries.push(entry);
+    }
     this.setProgress(operationId, "collecting", entries.length, entries.length, "Collected environment package entries.");
     return { entries, manifest, warnings };
   }
@@ -420,8 +436,9 @@ export class EnvironmentPackageService {
               password: proxy.password,
               bypass: proxy.bypass,
               shareLink: proxy.shareLink,
-              // A package travels to another panel, where the front proxy's id means nothing.
-              preProxyId: "",
+              // On another panel this id resolves to nothing, which blocks the launch until a front proxy
+              // or none is chosen. Leaving it out would reach the target proxy without the chain.
+              preProxyId: proxy.preProxyId,
               ipStrategy: proxy.ipStrategy,
               utlsFingerprint: proxy.utlsFingerprint,
             },
@@ -457,8 +474,9 @@ export class EnvironmentPackageService {
         warnings.push(`Browser data not found for ${environment.name}.`);
         continue;
       }
-      count += 1;
-      entries.push(...await directoryArchiveEntries(directory, `browser-data/${environment.id}`));
+      const files = await browserDataArchiveEntries(directory, `browser-data/${environment.id}`);
+      if (files.length > 0) count += 1;
+      for (const file of files) entries.push(file);
     }
     return { count, entries };
   }
@@ -474,7 +492,7 @@ export class EnvironmentPackageService {
         continue;
       }
       count += 1;
-      entries.push(...await directoryArchiveEntries(directory, `extensions/${extension.id}`));
+      for (const file of await extensionArchiveEntries(directory, extension, warnings)) entries.push(file);
     }
     return { count, entries };
   }
@@ -520,15 +538,17 @@ export class EnvironmentPackageService {
 
   private async prepareImport(inputPath: string, operationId?: string): Promise<PreparedImport> {
     this.setProgress(operationId, "extracting", 0, 1, "Extracting environment package.");
-    const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-environment-import-"));
+    const stagingDir = await createWorkDirectory(this.workRoot, "import-");
     try {
-      await extractZipArchive(inputPath, stagingDir, "Environment package contains an unsafe path.");
-      const manifest = parseManifest(await readJsonArchiveFile(path.join(stagingDir, MANIFEST_ENTRY), 1 * 1024 * 1024));
-      const decoded = parsePackageData(await readJsonArchiveFile(path.join(stagingDir, DATA_ENTRY), 16 * 1024 * 1024));
+      await extractZipArchive(inputPath, stagingDir, "Environment package contains an unsafe path.", {
+        limits: USER_ARCHIVE_LIMITS,
+        onProgress: (current, total) => this.setProgress(operationId, "extracting", current, total, "Extracting environment package."),
+      });
+      const manifest = parseManifest(await readJsonArchiveFile(path.join(stagingDir, MANIFEST_ENTRY), MAX_ARCHIVE_MANIFEST_BYTES));
+      const decoded = parsePackageData(await readJsonArchiveFile(path.join(stagingDir, DATA_ENTRY), MAX_ARCHIVE_DATA_BYTES));
       validateManifestData(manifest, decoded);
-      const data = normalizeImportedPackageData(decoded);
-      await validateStagedRetainedArtifacts(
-        data,
+      const data = await validateStagedRetainedArtifacts(
+        normalizeImportedPackageData(decoded),
         stagingDir,
         this.verifyStoreCrxFile,
         this.preflightPackage,
@@ -793,13 +813,15 @@ function sanitizeTransferredPackageExtension(extension: ExtensionEntity): Extens
   return toPortableExtension(extension, { stripPaths: true });
 }
 
+/** Returns the data with every retained extension described by its verified package, not by the archive. */
 async function validateStagedRetainedArtifacts(
   data: EnvironmentPackageData,
   stagingDir: string,
   verifyFile: typeof verifyChromeWebStoreCrx3File,
   preflightPackage: typeof preflightExtensionPackage,
-): Promise<void> {
+): Promise<EnvironmentPackageData> {
   const extensionById = new Map(data.extensions.map((extension) => [extension.id, extension]));
+  const verifiedFields = new Map<string, ExtensionPackageFields>();
   for (const artifact of data.retainedExtensionArtifacts) {
     const extension = extensionById.get(artifact.extensionId);
     if (!extension) throw packageInvalid(`Retained artifact references an unknown extension ${artifact.extensionId}.`);
@@ -808,7 +830,7 @@ async function validateStagedRetainedArtifacts(
     }
     const stagedPath = path.join(stagingDir, ...artifact.archivePath.split("/"));
     const unpackedRoot = path.join(stagingDir, "extensions", extension.id);
-    await validateTransferredExtensionArtifact({
+    verifiedFields.set(extension.id, await validateTransferredExtensionArtifact({
       extension,
       artifactPath: stagedPath,
       expectedSha256: artifact.sha256,
@@ -816,8 +838,12 @@ async function validateStagedRetainedArtifacts(
       unpackedRoot: await pathExists(unpackedRoot) ? unpackedRoot : undefined,
       verifyFile,
       preflightPackage,
-    });
+    }));
   }
+  return {
+    ...data,
+    extensions: data.extensions.map((extension) => ({ ...extension, ...verifiedFields.get(extension.id) })),
+  };
 }
 
 async function sha256File(filePath: string): Promise<string> {

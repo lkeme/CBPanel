@@ -18,6 +18,7 @@ import {
   proxyUrlFromParts,
   proxyUsesXray,
   withLocalXrayProxy,
+  type ProfilePreflightXrayEngine,
   type ProxySettings,
 } from "./profile";
 import { mergeSettings, normalizeSettings } from "./settings";
@@ -201,6 +202,47 @@ test("launch preview and preflight explain an unparsable node instead of a gener
     key: "preflightItem.xrayEngine.detail.unknown",
     params: { role: { key: "preflightItem.xrayEngine.role.node" } },
   });
+});
+
+test("preflight fails a node the engine cannot run, with the reason as its own phrase", () => {
+  for (const [shareLink, reason] of [
+    [`vless://${UUID}@h.example.com:443?type=h2&security=tls`, "transport-h2"],
+    [`vless://${UUID}@h.example.com:443?type=quic`, "transport-quic"],
+  ]) {
+    const profile = defaultProfile({ proxy: xrayProxy({ shareLink }) });
+    // Stored entries keep loading; only running them is refused.
+    assert.equal(buildProxyUrl(profile.proxy), "xray://h.example.com:443");
+    const report = preflightProfile(profile, { binaryInstalled: true, xrayEngine: { installed: true, binaryPath: "/x/xray" } });
+    const item = report.items.find((candidate) => candidate.id === "proxy-config");
+    assert.equal(item?.severity, "fail");
+    assert.deepEqual(item?.detail, {
+      key: "preflightItem.proxyConfig.detail.unsupported",
+      params: { reason: { key: `xray.unsupported.${reason}` } },
+    });
+    assert.equal(report.ok, false);
+  }
+});
+
+test("preflight warns about a node that asks to skip certificate verification, and lets it launch", () => {
+  const xrayEngine = { installed: true, binaryPath: "/x/xray" };
+  const configItem = (profile: Parameters<typeof preflightProfile>[0], engine: ProfilePreflightXrayEngine = xrayEngine) => {
+    const report = preflightProfile(profile, { binaryInstalled: true, xrayEngine: engine });
+    assert.equal(report.items.some((item) => item.category === "network" && item.severity === "fail"), false);
+    return report.items.find((candidate) => candidate.id === "proxy-config");
+  };
+  const shareLink = "trojan://p@h.example.com:443?allowInsecure=1";
+  const item = configItem(defaultProfile({ proxy: xrayProxy({ shareLink }) }));
+  assert.equal(item?.severity, "warn");
+  assert.deepEqual(item?.detail, {
+    key: "preflightItem.proxyConfig.detail.insecureIgnored",
+    params: { proxy: "xray://h.example.com:443", node: "trojan · tcp+tls · tls h.example.com", notice: { key: "xray.insecureIgnored" } },
+  });
+  assert.equal(configItem(defaultProfile({ proxy: xrayProxy({ shareLink: `${shareLink}&pcs=${"ab".repeat(32)}` }) }))?.severity, "pass");
+
+  const chained = defaultProfile({ proxy: xrayProxy({ preProxyId: "proxy-front" }) });
+  const front = configItem(chained, { ...xrayEngine, preProxy: { id: "proxy-front", name: "Front", ok: true, insecureIgnored: true } });
+  assert.equal(front?.severity, "warn");
+  assert.equal((front?.detail as { key: string }).key, "preflightItem.proxyConfig.detail.preProxyInsecureIgnored");
 });
 
 test("settings normalize and merge the Xray section", () => {

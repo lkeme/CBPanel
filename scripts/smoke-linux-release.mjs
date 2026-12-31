@@ -1,15 +1,11 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import { createServer } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { currentRustTarget, sidecarFileName } from "./release-target.mjs";
+import { crashPackagedApp, createSmokeDirectory, killGroup, startPackagedApp, unpackAppImage, withDisplay } from "./packaged-app.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const rustTarget = process.env.CBPANEL_RUST_TARGET ?? currentRustTarget();
-const sidecarPath = path.join(root, "sidecars", sidecarFileName(rustTarget));
 const appImagePath = path.join(root, "release", "CBPanel-linux-x64.AppImage");
-const smokeDataDir = path.join(root, "release", "linux-smoke-data");
 const port = process.env.CBPANEL_RELEASE_SMOKE_PORT ? Number(process.env.CBPANEL_RELEASE_SMOKE_PORT) : await findFreePort();
 const token = process.env.CBPANEL_RELEASE_SMOKE_TOKEN ?? `smoke-${Date.now()}`;
 
@@ -17,28 +13,14 @@ if (!Number.isInteger(port) || port <= 0) {
   throw new Error(`Invalid release smoke port: ${process.env.CBPANEL_RELEASE_SMOKE_PORT}`);
 }
 
-await assertExists(sidecarPath, "Missing generated Linux sidecar executable.");
 await assertExists(appImagePath, "Linux AppImage is missing.");
-await fs.chmod(sidecarPath, 0o755).catch(() => undefined);
-await fs.rm(smokeDataDir, { recursive: true, force: true });
-await fs.mkdir(smokeDataDir, { recursive: true });
+const smokeDir = await createSmokeDirectory();
 
-const child = spawn(sidecarPath, {
-  cwd: root,
-  env: {
-    ...process.env,
-    PORT: String(port),
-    CBPANEL_SHELL: "desktop",
-    CBPANEL_API_ONLY: "1",
-    CBPANEL_DESKTOP_TOKEN: token,
-    CBPANEL_DATA_DIR: smokeDataDir,
-    CBPANEL_RELEASE_SMOKE: "1",
-  },
-  stdio: "ignore",
-});
-
+const display = await withDisplay();
+let child;
 try {
-  await waitForReady(port, token);
+  const app = await unpackAppImage(appImagePath, smokeDir);
+  child = await startPackagedApp(app, { port, token, env: display.env });
 
   const unauthorized = await fetch(`http://127.0.0.1:${port}/api/state`);
   if (unauthorized.status !== 401) {
@@ -66,26 +48,13 @@ try {
   const dependencies = await fetchJson(`http://127.0.0.1:${port}/api/release-smoke/dependencies`, token);
   assertPackagedDependencies(dependencies);
 
-  console.log("Linux release smoke passed: sidecar auth, runtime API, binary API, packaged dependencies, SQLite state, and AppImage artifact are present.");
-} finally {
-  child.kill();
-  await sleep(500);
-  await fs.rm(smokeDataDir, { recursive: true, force: true }).catch(() => undefined);
-}
+  await crashPackagedApp(child, { port, token });
 
-async function waitForReady(inputPort, inputToken) {
-  const deadline = Date.now() + 20_000;
-  let lastError;
-  while (Date.now() < deadline) {
-    try {
-      await fetchJson(`http://127.0.0.1:${inputPort}/api/desktop/runtime`, inputToken);
-      return;
-    } catch (error) {
-      lastError = error;
-      await sleep(300);
-    }
-  }
-  throw new Error(`Linux sidecar did not become ready: ${lastError?.message ?? "timeout"}`);
+  console.log("Linux release smoke passed: the app inside the AppImage starts its sidecar, sidecar auth, runtime API, binary API, packaged dependencies and SQLite state work, and the sidecar ends with the shell.");
+} finally {
+  if (child) killGroup(child);
+  display.stop();
+  await fs.rm(smokeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined);
 }
 
 async function fetchJson(url, inputToken) {
@@ -128,10 +97,6 @@ async function assertExists(inputPath, message) {
   } catch {
     throw new Error(message);
   }
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function findFreePort() {

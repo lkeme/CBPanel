@@ -38,6 +38,7 @@ const MAX_PROVIDER_CONTINUATION_PAGE = 100_000;
 const MAX_PROVIDER_DESCRIPTION_LENGTH = 8_192;
 const MAX_PROVIDER_PAGE_ITEMS = 100;
 const MAX_EXCLUDED_ITEM_COUNT = 1_000_000;
+const MAX_CATALOG_BANNERS = 6;
 const CURSOR_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 export function isValidExtensionAcquisitionCursor(value: unknown): value is string {
@@ -450,6 +451,7 @@ export class ExtensionAcquisitionService {
         providerId: item.catalogProviderId,
         observedAt: item.observedAt,
         name: item.name,
+        ...(item.version ? { version: item.version } : {}),
         expiresAt: now + this.cursorTtlMs,
       });
       return observationId;
@@ -608,6 +610,9 @@ function normalizeCatalogItem(raw: Record<string, unknown>, storeId: string): Ex
   const rating = optionalFiniteNumber(raw.rating, 0, 5);
   const userCount = optionalSafeInteger(raw.userCount, 0);
   const iconUrl = normalizeCrxsosoCatalogIconUrl(raw.iconUrl);
+  const bannerUrls = [...new Set((Array.isArray(raw.bannerUrls) ? raw.bannerUrls : [])
+    .map((value) => normalizeCrxsosoCatalogIconUrl(value))
+    .filter((value): value is string => value !== undefined))].slice(0, MAX_CATALOG_BANNERS);
   return {
     namespace: "chrome-web-store",
     storeId,
@@ -626,6 +631,7 @@ function normalizeCatalogItem(raw: Record<string, unknown>, storeId: string): Ex
     ...(rating !== undefined ? { rating } : {}),
     ...(userCount !== undefined ? { userCount } : {}),
     ...(iconUrl !== undefined ? { iconUrl } : {}),
+    ...(bannerUrls.length > 0 ? { bannerUrls } : {}),
   };
 }
 

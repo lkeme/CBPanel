@@ -31,3 +31,19 @@ test("permission diff does not flag unchanged or required-to-optional reductions
     optionalHostPermissions: ["https://example.test/*", "https://optional.test/*"],
   }), []);
 });
+
+test("host patterns filed under permissions are the same declaration as host permissions", () => {
+  const drifted = { permissions: ["storage", "https://a.test/*"], hostPermissions: [], optionalPermissions: ["https://b.test/*"] };
+  const normalized = {
+    permissions: ["storage"],
+    hostPermissions: ["https://a.test/*"],
+    optionalPermissions: [],
+    optionalHostPermissions: ["https://b.test/*"],
+  };
+  assert.deepEqual(extensionPermissionIncreases(drifted, normalized), []);
+  assert.deepEqual(extensionPermissionIncreases(normalized, drifted), []);
+  assert.deepEqual(
+    extensionPermissionIncreases(drifted, { ...normalized, hostPermissions: ["https://a.test/*", "https://c.test/*"] }),
+    ["https://c.test/*"],
+  );
+});

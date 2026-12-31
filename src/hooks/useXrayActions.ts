@@ -1,7 +1,7 @@
 import type { Dispatch, SetStateAction } from "react";
 
 import type { TranslationKey } from "../i18n";
-import { api, errorMessage } from "../lib/apiClient";
+import { api, errorMessage, xrayErrorMessage } from "../lib/apiClient";
 import type { XrayEngineStatus, XrayUpdateCheck } from "../shared/entities";
 
 /** How long a successful update check stays fresh before the startup check asks again. */
@@ -45,7 +45,7 @@ export function useXrayActions({
       toast("success", t("toast.xrayInstalled", { version: status.version ?? "" }));
       return true;
     } catch (error) {
-      toast("error", errorMessage(error));
+      toast("error", xrayErrorMessage(error, t));
       await loadXrayStatus();
       return false;
     } finally {

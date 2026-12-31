@@ -138,6 +138,26 @@ test("environment package export includes dependency closure and materializes pr
   repository.close();
 });
 
+test("a package keeps the front proxy of a bound chain, so an import elsewhere is blocked rather than unchained", async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const front = await repository.createProxy({ name: "Front", scheme: "http", host: "front.example.test", port: "8080" });
+  const exit = await repository.createProxy({ name: "Exit", scheme: "socks5", host: "exit.example.test", port: "1080", preProxyId: front.id });
+  const { id } = await repository.createProfile({ name: "Chained" });
+  await repository.updateEnvironment(id, { proxyId: exit.id });
+  const outputPath = path.join(directory, "chained.cbpe");
+  await makeService(directory, repository).exportToPackage({ outputPath });
+
+  const importedDirectory = await makeTempDir();
+  const importedRepository = new SqlitePanelRepository({ dataDir: importedDirectory });
+  await makeService(importedDirectory, importedRepository).importFromPackage({ inputPath: outputPath });
+  const [imported] = await importedRepository.listProfiles();
+  assert.equal(imported.proxy.host, "exit.example.test");
+  assert.equal(imported.proxy.preProxyId, front.id);
+  importedRepository.close();
+  repository.close();
+});
+
 test("environment package export blocks active environments", async () => {
   const directory = await makeTempDir();
   const repository = new SqlitePanelRepository({ dataDir: directory });
@@ -499,6 +519,28 @@ test("environment package import rejects unsafe archive paths", async () => {
   repository.close();
 });
 
+test("environment packages carry files above the extension limits and stage them on the data volume", async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const service = makeService(directory, repository);
+  const profile = await repository.createProfile({ name: "Heavy Package Env" });
+  const profileDir = path.join(directory, "browser-data", profile.id, "Default");
+  await fs.mkdir(path.join(profileDir, "Code Cache"), { recursive: true });
+  await fs.writeFile(path.join(profileDir, "Code Cache", "index"), "cache");
+  await fs.writeFile(path.join(profileDir, "History"), "");
+  await fs.truncate(path.join(profileDir, "History"), 150 * 1024 * 1024);
+  const packagePath = path.join(directory, "heavy.cbpe");
+
+  await service.exportToPackage({ outputPath: packagePath });
+  const imported = await service.importFromPackage({ inputPath: packagePath });
+
+  const importedDir = path.join(directory, "browser-data", Object.values(imported.idMap?.environments ?? {})[0]!, "Default");
+  assert.equal((await fs.stat(path.join(importedDir, "History"))).size, 150 * 1024 * 1024);
+  assert.equal(await fileExists(path.join(importedDir, "Code Cache")), false);
+  assert.deepEqual(await fs.readdir(path.join(directory, "backup-work")), []);
+  repository.close();
+});
+
 // What the browser-data prune has to be able to see. importFromPackage copies every `browser-data/<new id>`
 // before importEnvironmentPackage writes the rows naming them, so a prune running in that window finds the
 // copies unaccounted for and deletes them. The window opens before the first await, which is why the
@@ -529,6 +571,37 @@ test("an import is in flight from the moment it starts until it settles, which i
   await settleOperation(service, exported.id);
   assert.equal(service.hasOperationInFlight(), false);
 
+  repository.close();
+});
+
+test("an extension file that cannot be restored everywhere is left out of the package with a warning", {
+  skip: process.platform === "win32" && "Windows refuses to create such a file",
+}, async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const service = makeService(directory, repository);
+  const profile = await repository.createProfile({ name: "Linked Env" });
+  const linked = await writeExtensionDirectory(directory, "linked");
+  await fs.writeFile(path.join(linked, "aux.js"), "x");
+  const extension = await repository.createExtension({
+    name: "Linked",
+    sourceKind: "local-directory",
+    sourceUrl: linked,
+    version: "1.0.0",
+    manifestVersion: 3,
+    installState: "installed",
+    localPath: linked,
+  });
+  await repository.bindExtensionToEnvironments(extension.id, [profile.id]);
+  const outputPath = path.join(directory, "linked.cbpe");
+
+  const exported = await service.exportToPackage({ outputPath });
+
+  // The environment was never launched; the UI shows the first few warnings only.
+  assert.equal(exported.warnings.length, 2);
+  assert.match(exported.warnings[0]!, /Linked.*"aux\.js"/);
+  await service.importFromPackage({ inputPath: outputPath });
+  assert.equal((await repository.listEnvironments()).length, 2);
   repository.close();
 });
 

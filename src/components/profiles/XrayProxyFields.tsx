@@ -54,6 +54,11 @@ export function xrayShareLinkError(value: string, t: Translate): string {
   return t("proxy.editor.validationShareLink");
 }
 
+/** The proxy's name in a picker, marked when it is disabled. */
+export function proxyOptionLabel(proxy: ProxyEntity, t: Translate): string {
+  return proxy.status === "disabled" ? `${proxy.name} (${t("proxy.statusDisabled")})` : proxy.name;
+}
+
 export function proxyOptionMeta(proxy: ProxyEntity, t?: Translate, locale?: RegionDisplayLocale): string {
   const address = proxy.xrayNode
     ? `${proxy.xrayNode.protocol} · ${formatAddress(proxy.host)}:${proxy.port}`
@@ -117,6 +122,10 @@ export function XrayShareLinkField({
             {describeXrayNode(summary)} · {formatAddress(summary.address)}:{summary.port}
           </strong>
           {summary.remark && <small>{summary.remark}</small>}
+          {summary.unsupported && (
+            <small className="xray-node-warning">{t(`xray.unsupported.${summary.unsupported}`)}</small>
+          )}
+          {summary.insecureIgnored && <small className="xray-node-warning">{t("xray.insecureIgnored")}</small>}
           {summary.warnings.map((warning) => (
             <small className="xray-node-warning" key={warning}>
               {warning}
@@ -147,18 +156,19 @@ export function PreProxyField({
   t: Translate;
   value: string;
 }) {
-  const candidates = proxies.filter((proxy) => proxy.id !== excludeId);
-  // A stale id (a front proxy deleted in another tab) still renders, as the id, so the operator can see
-  // what the chain points at and clear it.
+  // A front proxy with a front proxy of its own is refused at launch, so only one already chosen is listed.
+  const candidates = proxies.filter((proxy) => proxy.id !== excludeId && (!proxy.preProxyId || proxy.id === value));
+  // The id of a front proxy that was deleted or dropped by its subscription still renders, because it
+  // blocks the launch until the operator picks another one or none.
   const stale = value && !candidates.some((proxy) => proxy.id === value);
   const options = [
     { value: "", label: t("form.preProxyNone") },
     ...candidates.map((proxy) => ({
       value: proxy.id,
-      label: proxy.status === "disabled" ? `${proxy.name} (${t("proxy.statusDisabled")})` : proxy.name,
-      meta: proxyOptionMeta(proxy, t, locale),
+      label: proxyOptionLabel(proxy, t),
+      meta: proxy.preProxyId ? t("form.preProxyChained") : proxyOptionMeta(proxy, t, locale),
     })),
-    ...(stale ? [{ value, label: value, meta: t("proxy.references.noTarget") }] : []),
+    ...(stale ? [{ value, label: value, meta: t("form.preProxyMissing") }] : []),
   ];
   return (
     <Field label={t("form.preProxy")} help={t("tips.preProxy")} wide>

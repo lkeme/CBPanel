@@ -1,7 +1,8 @@
-import { createReadStream, createWriteStream, mkdirSync } from "node:fs";
 import fs from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
-import { AsyncZipDeflate, Unzip, UnzipInflate, Zip, type UnzipFile } from "fflate";
+import { renameWithRetry } from "./renameWithRetry";
+import { ZipArchiveReader, ZipArchiveWriter, type ZipEntry } from "./zipArchive";
 
 export type ArchiveEntry = {
   archivePath: string;
@@ -35,18 +36,79 @@ const DEFAULT_EXTRACTION_LIMITS: Required<ArchiveExtractionLimits> = Object.free
   maxFilesystemNodes: 50_000,
 });
 
+const GIB = 1024 * 1024 * 1024;
+
+/**
+ * For backups and packages the user picked. The size ceilings only stop nonsense values: extraction is
+ * bounded by the free space of the disk it writes to. `writeZipArchive` checks the same limits before it
+ * writes, so an export that succeeds is always inside what this build restores.
+ */
+export const USER_ARCHIVE_LIMITS: Required<ArchiveExtractionLimits> = Object.freeze({
+  maxArchiveBytes: 4096 * GIB,
+  maxEntries: 1_000_000,
+  maxFileExpandedBytes: 4096 * GIB,
+  maxTotalExpandedBytes: 4096 * GIB,
+  maxTemporaryDiskBytes: 8192 * GIB,
+  temporaryEntryOverheadBytes: 4096,
+  maxPathBytes: 4096,
+  maxPathDepth: 128,
+  maxTotalPathBytes: GIB,
+  maxFilesystemNodes: 2_000_000,
+});
+
+export const MAX_ARCHIVE_MANIFEST_BYTES = 1024 * 1024;
+export const MAX_ARCHIVE_DATA_BYTES = 256 * 1024 * 1024;
+
 const TEXT_ENCODER = new TextEncoder();
 
-export function jsonArchiveEntry(archivePath: string, value: unknown): ArchiveEntry {
-  return {
-    archivePath,
-    bytes: TEXT_ENCODER.encode(`${JSON.stringify(value, null, 2)}\n`),
-  };
+export function jsonArchiveEntry(archivePath: string, value: unknown, maxBytes: number): ArchiveEntry {
+  const bytes = TEXT_ENCODER.encode(`${JSON.stringify(value, null, 2)}\n`);
+  if (bytes.byteLength > maxBytes) throw archiveLimitError(`Archive entry ${archivePath} is too large to be restored.`);
+  return { archivePath, bytes };
 }
 
-export async function directoryArchiveEntries(root: string, archiveRoot: string): Promise<ArchiveEntry[]> {
+export async function directoryArchiveEntries(
+  root: string,
+  archiveRoot: string,
+  /** Receives a path relative to `root` with `/` separators; a directory it rejects is not entered. */
+  exclude: (relativePath: string) => boolean = () => false,
+): Promise<ArchiveEntry[]> {
   const entries: ArchiveEntry[] = [];
-  await collectDirectoryEntries(path.resolve(root), normalizeArchivePath(archiveRoot), entries);
+  await collectDirectoryEntries(path.resolve(root), normalizeArchivePath(archiveRoot), entries, exclude);
+  return entries;
+}
+
+/**
+ * Like `directoryArchiveEntries`, for an extension folder. Its files belong to the extension's developer, so
+ * one whose name `writeZipArchive` refuses is left out with a warning instead of blocking the whole archive.
+ */
+export async function extensionArchiveEntries(
+  root: string,
+  extension: { id: string; name: string },
+  warnings: string[],
+): Promise<ArchiveEntry[]> {
+  const archiveRoot = `extensions/${extension.id}`;
+  const budget = writeBudget(USER_ARCHIVE_LIMITS);
+  const entries: ArchiveEntry[] = [];
+  const omitted: string[] = [];
+  for (const entry of await directoryArchiveEntries(root, archiveRoot)) {
+    try {
+      addWritablePath(budget, entry.archivePath);
+    } catch (error) {
+      // Limits are about the archive as a whole; writeZipArchive reports them.
+      if ((error as { code?: string }).code !== "ARCHIVE_RESOURCE_LIMIT") {
+        omitted.push(JSON.stringify(entry.archivePath.slice(archiveRoot.length + 1)));
+        continue;
+      }
+    }
+    entries.push(entry);
+  }
+  if (omitted.length > 0) {
+    const more = omitted.length > 5 ? ` and ${omitted.length - 5} more` : "";
+    warnings.push(
+      `Left out of extension ${extension.name}, because these file names cannot be restored on every platform: ${omitted.slice(0, 5).join(", ")}${more}.`,
+    );
+  }
   return entries;
 }
 
@@ -54,122 +116,229 @@ export async function writeZipArchive(
   outputPath: string,
   entries: ArchiveEntry[],
   onProgress: (current: number, total: number, archivePath: string) => void,
+  options: { limits?: ArchiveExtractionLimits } = {},
 ): Promise<void> {
+  const limits = { ...USER_ARCHIVE_LIMITS, ...(options.limits ?? {}) };
+  const budget = writeBudget(limits);
+  for (const [index, entry] of entries.entries()) {
+    addWritablePath(budget, entry.archivePath);
+    if (index % 5000 === 4999) await yieldToEventLoop();
+  }
   const tempPath = `${outputPath}.tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const output = createWriteStream(tempPath);
-  let failed: Error | undefined;
-  const zip = new Zip((error, data, final) => {
-    if (error) {
-      failed = error;
-      output.destroy(error);
-      return;
-    }
-    output.write(data, () => {
-      if (final) output.end();
-    });
-  });
-
+  let output: FileHandle | undefined;
   try {
+    output = await fs.open(tempPath, "wx");
+    const writer = new ZipArchiveWriter(output);
     for (const [index, entry] of entries.entries()) {
-      if (failed) throw failed;
       onProgress(index + 1, entries.length, entry.archivePath);
-      await addZipEntry(zip, entry);
+      const { expandedSize } = await writer.add(entry.archivePath, entry.filePath
+        ? { filePath: entry.filePath, size: (await fs.stat(entry.filePath)).size }
+        : { bytes: entry.bytes ?? new Uint8Array() });
+      budget.addFile(expandedSize);
     }
-    zip.end();
-    await new Promise<void>((resolve, reject) => {
-      output.once("finish", resolve);
-      output.once("error", reject);
-    });
-    if (failed) throw failed;
-    await fs.rename(tempPath, outputPath);
+    await writer.finish();
+    if (writer.bytesWritten > limits.maxArchiveBytes) throw archiveLimitError("Archive exceeds the compressed-byte limit.");
+    await syncHandle(output);
+    await output.close();
+    output = undefined;
+    await renameWithRetry(tempPath, outputPath);
   } catch (error) {
-    zip.terminate();
-    output.destroy();
+    await output?.close().catch(() => undefined);
     await fs.rm(tempPath, { force: true }).catch(() => undefined);
     throw error;
   }
 }
 
+/**
+ * Validates every entry of the central directory before the first byte is written, then extracts one file
+ * at a time and checks each against its CRC-32. When it rejects, no handle is left open and the caller can
+ * remove `outputDir`.
+ */
 export async function extractZipArchive(
   inputPath: string,
   outputDir: string,
   unsafeMessage: string,
-  options: { limits?: ArchiveExtractionLimits } = {},
+  options: {
+    limits?: ArchiveExtractionLimits;
+    onProgress?: (current: number, total: number) => void;
+    readFreeBytes?: (directory: string) => Promise<number | undefined>;
+  } = {},
 ): Promise<void> {
   const limits = { ...DEFAULT_EXTRACTION_LIMITS, ...(options.limits ?? {}) };
   const extractionRoot = await assertOrdinaryExtractionRoot(outputDir);
-  const writes: Promise<void>[] = [];
-  const budget = { compressedBytes: 0, entries: 0, expandedBytes: 0, nodes: 0, totalPathBytes: 0 };
-  let firstFailure: Error | undefined;
-  const pathKinds = new Map<string, "file" | "directory">();
-  const portablePaths = new Map<string, string>();
-  const unzip = new Unzip((file) => {
-    if (firstFailure) throw firstFailure;
-    budget.entries += 1;
-    if (budget.entries > limits.maxEntries) {
-      firstFailure = archiveLimitError("Archive contains too many entries.");
-      throw firstFailure;
-    }
-    if (!isSafeArchivePath(file.name)) {
-      throw Object.assign(new Error(unsafeMessage), { status: 400 });
-    }
-    const normalizedName = normalizeArchivePath(file.name).normalize("NFC");
-    budget.nodes += registerArchivePath(normalizedName, pathKinds, portablePaths, unsafeMessage, limits, budget);
-    if (budget.nodes > limits.maxFilesystemNodes) {
-      firstFailure = archiveLimitError("Archive expands to too many filesystem nodes.");
-      throw firstFailure;
-    }
-    if (!normalizedName || normalizedName.endsWith("/")) return;
-    const write = writeUnzipFile(
-      file,
-      safeJoin(extractionRoot, normalizedName, unsafeMessage),
-      (bytes, fileBytes) => {
-        budget.expandedBytes += bytes;
-        if (
-          fileBytes > limits.maxFileExpandedBytes
-          || budget.expandedBytes > limits.maxTotalExpandedBytes
-          || budget.expandedBytes + (budget.nodes * limits.temporaryEntryOverheadBytes) > limits.maxTemporaryDiskBytes
-        ) {
-          firstFailure = archiveLimitError("Archive exceeds the bounded extraction budget.");
-          throw firstFailure;
-        }
-      },
-    );
-    writes.push(write);
-  });
-  unzip.register(UnzipInflate);
-  await new Promise<void>((resolve, reject) => {
-    const input = createReadStream(inputPath);
-    input.on("data", (chunk) => {
-      try {
-        const bytes = chunk instanceof Uint8Array ? chunk : Buffer.from(chunk);
-        budget.compressedBytes += bytes.byteLength;
-        if (budget.compressedBytes > limits.maxArchiveBytes) {
-          firstFailure = archiveLimitError("Archive exceeds the compressed-byte limit.");
-          input.destroy(firstFailure);
-          return;
-        }
-        unzip.push(bytes, false);
-      } catch (error) {
-        firstFailure = error as Error;
-        input.destroy(error as Error);
-      }
-    });
-    input.once("end", () => {
-      try {
-        unzip.push(new Uint8Array(), true);
-        resolve();
-      } catch (error) {
-        reject(error);
-      }
-    });
-    input.once("error", reject);
-  });
+  const input = await fs.open(inputPath, "r");
   try {
-    await Promise.all(writes);
-  } catch (error) {
-    throw firstFailure ?? error;
+    if ((await input.stat()).size > limits.maxArchiveBytes) {
+      throw archiveLimitError("Archive exceeds the compressed-byte limit.");
+    }
+    const budget = new ArchiveBudget(limits, unsafeMessage);
+    const files = new Map<ZipEntry, string>();
+    const archive = await ZipArchiveReader.open(input, (entry) => {
+      budget.countEntry();
+      if (!isSafeArchivePath(entry.name)) throw Object.assign(new Error(unsafeMessage), { status: 400 });
+      assertRegularEntry(entry, unsafeMessage);
+      const normalizedName = normalizeArchivePath(entry.name).normalize("NFC");
+      budget.registerPath(normalizedName);
+      if (!normalizedName || normalizedName.endsWith("/")) return;
+      budget.addFile(entry.expandedSize);
+      files.set(entry, safeJoin(extractionRoot, normalizedName, unsafeMessage));
+    });
+    await assertFreeDiskSpace(extractionRoot, budget.temporaryBytes, options.readFreeBytes ?? readFreeBytes);
+    const createdDirectories = new Set<string>();
+    let current = 0;
+    for (const entry of archive.entries) {
+      const targetPath = files.get(entry);
+      if (!targetPath) continue;
+      const directory = path.dirname(targetPath);
+      if (!createdDirectories.has(directory)) {
+        await fs.mkdir(directory, { recursive: true });
+        createdDirectories.add(directory);
+      }
+      await extractEntry(archive, entry, targetPath);
+      current += 1;
+      options.onProgress?.(current, files.size);
+    }
+  } finally {
+    await input.close().catch(() => undefined);
   }
+}
+
+async function extractEntry(archive: ZipArchiveReader, entry: ZipEntry, targetPath: string): Promise<void> {
+  const output = await fs.open(targetPath, "wx");
+  let failed = true;
+  try {
+    await archive.extract(entry, async (chunk) => {
+      // appendFile on a handle repeats short writes, which write() leaves to the caller.
+      await output.appendFile(chunk);
+    });
+    failed = false;
+  } finally {
+    await output.close();
+    if (failed) await fs.rm(targetPath, { force: true }).catch(() => undefined);
+  }
+}
+
+/** One set of rules for both directions, so the writer cannot produce what the reader refuses. */
+class ArchiveBudget {
+  private entries = 0;
+
+  private expandedBytes = 0;
+
+  private nodes = 0;
+
+  private readonly paths = { totalPathBytes: 0 };
+
+  private readonly pathKinds = new Map<string, "file" | "directory">();
+
+  private readonly portablePaths = new Map<string, string>();
+
+  constructor(
+    private readonly limits: Required<ArchiveExtractionLimits>,
+    private readonly unsafeMessage: string,
+  ) {}
+
+  get temporaryBytes(): number {
+    return this.expandedBytes + (this.nodes * this.limits.temporaryEntryOverheadBytes);
+  }
+
+  addPath(archivePath: string): void {
+    this.countEntry();
+    this.registerPath(normalizeArchivePath(archivePath).normalize("NFC"));
+  }
+
+  countEntry(): void {
+    this.entries += 1;
+    if (this.entries > this.limits.maxEntries) throw archiveLimitError("Archive contains too many entries.");
+  }
+
+  registerPath(normalizedName: string): void {
+    this.nodes += registerArchivePath(
+      normalizedName,
+      this.pathKinds,
+      this.portablePaths,
+      this.unsafeMessage,
+      this.limits,
+      this.paths,
+    );
+    if (this.nodes > this.limits.maxFilesystemNodes) {
+      throw archiveLimitError("Archive expands to too many filesystem nodes.");
+    }
+  }
+
+  addFile(expandedSize: number): void {
+    this.expandedBytes += expandedSize;
+    if (
+      expandedSize > this.limits.maxFileExpandedBytes
+      || this.expandedBytes > this.limits.maxTotalExpandedBytes
+      || this.temporaryBytes > this.limits.maxTemporaryDiskBytes
+    ) {
+      throw archiveLimitError("Archive exceeds the bounded extraction budget.");
+    }
+  }
+}
+
+function writeBudget(limits: Required<ArchiveExtractionLimits>): ArchiveBudget {
+  return new ArchiveBudget(limits, "Archive contains two paths that cannot be restored side by side.");
+}
+
+function addWritablePath(budget: ArchiveBudget, archivePath: string): void {
+  if (archivePath.includes("\\") || archivePath.endsWith("/") || !isSafeArchivePath(archivePath)) {
+    throw Object.assign(new Error(`This file name cannot be restored on every platform: ${archivePath}`), {
+      status: 400,
+      code: "ARCHIVE_ENTRY_UNSUPPORTED",
+    });
+  }
+  try {
+    budget.addPath(archivePath);
+  } catch (error) {
+    (error as Error).message += ` (${archivePath})`;
+    throw error;
+  }
+}
+
+function assertRegularEntry(entry: ZipEntry, unsafeMessage: string): void {
+  const fileType = (entry.externalAttributes >>> 16) & 0xf000;
+  const isReparsePoint = (entry.externalAttributes & 0x400) !== 0;
+  if (isReparsePoint || (fileType !== 0 && fileType !== 0x8000 && fileType !== 0x4000)) {
+    throw Object.assign(new Error(unsafeMessage), { status: 400 });
+  }
+}
+
+async function readFreeBytes(directory: string): Promise<number | undefined> {
+  try {
+    const stats = await fs.statfs(directory);
+    return stats.bavail * stats.bsize;
+  } catch {
+    // Some network and virtual filesystems do not report it; a full disk then fails the write itself.
+    return undefined;
+  }
+}
+
+async function assertFreeDiskSpace(
+  directory: string,
+  requiredBytes: number,
+  read: (directory: string) => Promise<number | undefined>,
+): Promise<void> {
+  const availableBytes = await read(directory);
+  if (availableBytes === undefined || availableBytes >= requiredBytes) return;
+  const mib = (bytes: number) => `${Math.ceil(bytes / (1024 * 1024))} MB`;
+  throw Object.assign(
+    new Error(`Not enough free disk space to extract this archive: ${mib(requiredBytes)} needed, ${mib(availableBytes)} available.`),
+    { status: 507, code: "ARCHIVE_DISK_SPACE_INSUFFICIENT" },
+  );
+}
+
+export async function syncHandle(handle: FileHandle): Promise<void> {
+  try {
+    await handle.sync();
+  } catch (error) {
+    // Not every network filesystem implements fsync; one that does still reports a failed write.
+    if (!["EINVAL", "ENOTSUP", "ENOSYS"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+  }
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 function archiveLimitError(message: string): Error {
@@ -228,7 +397,7 @@ function registerArchivePath(
   return added;
 }
 
-export async function readJsonArchiveFile(filePath: string, maxBytes = 16 * 1024 * 1024): Promise<unknown> {
+export async function readJsonArchiveFile(filePath: string, maxBytes: number): Promise<unknown> {
   try {
     const stats = await fs.lstat(filePath);
     if (!stats.isFile() || stats.isSymbolicLink() || stats.size > maxBytes) {
@@ -243,25 +412,17 @@ export async function readJsonArchiveFile(filePath: string, maxBytes = 16 * 1024
   }
 }
 
-export async function copyDirectory(source: string, target: string): Promise<void> {
+/** Moves a staged directory into place; both sides are expected to share a volume. */
+export async function moveDirectory(source: string, target: string): Promise<void> {
   if (await pathExists(target)) {
     throw Object.assign(new Error(`Import target already exists: ${target}`), { status: 409 });
   }
   await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.cp(source, target, { recursive: true, force: false });
-}
-
-export async function replaceDirectory(source: string, target: string): Promise<void> {
-  const tempTarget = `${target}.restore-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  await fs.mkdir(path.dirname(target), { recursive: true });
-  await fs.rm(tempTarget, { recursive: true, force: true });
   try {
-    await fs.cp(source, tempTarget, { recursive: true, force: false });
-    await fs.rm(target, { recursive: true, force: true });
-    await fs.rename(tempTarget, target);
+    await renameWithRetry(source, target);
   } catch (error) {
-    await fs.rm(tempTarget, { recursive: true, force: true }).catch(() => undefined);
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+    await fs.cp(source, target, { recursive: true, force: false });
   }
 }
 
@@ -321,70 +482,23 @@ export function safeJoin(root: string, relativePath: string, unsafeMessage: stri
   return targetPath;
 }
 
-async function collectDirectoryEntries(root: string, archiveRoot: string, entries: ArchiveEntry[], current = root): Promise<void> {
+async function collectDirectoryEntries(
+  current: string,
+  archiveRoot: string,
+  entries: ArchiveEntry[],
+  exclude: (relativePath: string) => boolean,
+  prefix = "",
+): Promise<void> {
   const dirents = await fs.readdir(current, { withFileTypes: true });
   for (const dirent of dirents) {
     const filePath = path.join(current, dirent.name);
-    const relative = path.relative(root, filePath).replace(/\\/g, "/");
-    const archivePath = normalizeArchivePath(`${archiveRoot}/${relative}`);
+    // Keep each entry name intact for validation, including literal backslashes.
+    const relative = prefix + dirent.name;
+    if (exclude(relative)) continue;
     if (dirent.isDirectory()) {
-      await collectDirectoryEntries(root, archiveRoot, entries, filePath);
+      await collectDirectoryEntries(filePath, archiveRoot, entries, exclude, `${relative}/`);
     } else if (dirent.isFile()) {
-      entries.push({ archivePath, filePath });
+      entries.push({ archivePath: `${archiveRoot}/${relative}`, filePath });
     }
   }
-}
-
-async function addZipEntry(zip: Zip, entry: ArchiveEntry): Promise<void> {
-  const file = new AsyncZipDeflate(entry.archivePath, { level: 6 });
-  zip.add(file);
-  if (entry.bytes) {
-    file.push(entry.bytes, true);
-    return;
-  }
-  if (!entry.filePath) {
-    file.push(new Uint8Array(), true);
-    return;
-  }
-  await new Promise<void>((resolve, reject) => {
-    const stream = createReadStream(entry.filePath as string);
-    stream.on("data", (chunk) => file.push(chunk instanceof Uint8Array ? chunk : Buffer.from(chunk)));
-    stream.on("end", () => {
-      file.push(new Uint8Array(), true);
-      resolve();
-    });
-    stream.on("error", reject);
-  });
-}
-
-function writeUnzipFile(file: UnzipFile, targetPath: string, onBytes?: (bytes: number, fileBytes: number) => void): Promise<void> {
-  let fileBytes = 0;
-  mkdirSync(path.dirname(targetPath), { recursive: true });
-  const output = createWriteStream(targetPath);
-  const done = new Promise<void>((resolve, reject) => {
-    output.once("finish", resolve);
-    output.once("error", reject);
-  });
-  file.ondata = (error, chunk, final) => {
-    if (error) {
-      output.destroy(error);
-      return;
-    }
-    try {
-      fileBytes += chunk.byteLength;
-      onBytes?.(chunk.byteLength, fileBytes);
-    } catch (budgetError) {
-      output.destroy(budgetError as Error);
-      return;
-    }
-    output.write(chunk, () => {
-      if (final) output.end();
-    });
-  };
-  try {
-    file.start();
-  } catch (error) {
-    output.destroy(error as Error);
-  }
-  return done;
 }

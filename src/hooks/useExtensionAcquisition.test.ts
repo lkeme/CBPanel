@@ -669,6 +669,132 @@ test("a post-confirm state refresh failure preserves acquisition success as a se
   assert.equal(controller.getState().session.view?.status, "consumed");
 });
 
+test("a permission change found while confirming replaces the report but keeps the error", async () => {
+  const approval = { token: "abcdefghijklmnopqrstuvwxyzABCDEJ", added: ["tabs"] };
+  const conflict = {
+    extensionId: "extension-1",
+    name: "Extension",
+    version: "0.9.0",
+    installState: "installed" as const,
+    matchBy: "store-identity" as const,
+    eligible: true,
+  };
+  let refused = false;
+  const controller = createExtensionAcquisitionController({
+    settings: settings({ artifactProviderId: "chrome-web-store" }),
+    client: stubClient({
+      createSession: async () => ({
+        ...session("ready", "chrome-web-store"),
+        report: preflightReport({ conflicts: [conflict] }),
+      }),
+      confirmSession: async () => {
+        refused = true;
+        throw Object.assign(new Error("refused"), { code: "ACQUISITION_PERMISSION_INCREASE" });
+      },
+      getSession: async () => {
+        assert.equal(refused, true);
+        return {
+          ...session("ready", "chrome-web-store"),
+          report: preflightReport({ conflicts: [{ ...conflict, permissionApproval: approval }] }),
+        };
+      },
+    }),
+    reloadState: async () => undefined,
+  });
+  await controller.startSession({
+    namespace: "chrome-web-store", storeId: STORE_ID, artifactProviderId: "chrome-web-store", purpose: "install",
+  });
+  await controller.confirm({ disposition: "upgrade", targetExtensionId: "extension-1" });
+  const state = controller.getState().session;
+  assert.equal(state.operation, "idle");
+  assert.equal(state.error?.code, "ACQUISITION_PERMISSION_INCREASE");
+  assert.deepEqual(state.view?.report?.conflicts[0]?.permissionApproval, approval);
+});
+
+test("a confirmation that was already sent reloads the library after the controller is disposed", async () => {
+  const confirmation = deferred<ExtensionAcquisitionConfirmationResult>();
+  let confirmSignal: AbortSignal | undefined;
+  let reloadCalls = 0;
+  const controller = createExtensionAcquisitionController({
+    settings: settings({ artifactProviderId: "chrome-web-store" }),
+    client: stubClient({
+      createSession: async (request) => session("ready", request.artifactProviderId),
+      confirmSession: async (_sessionId, _request, signal) => {
+        confirmSignal = signal;
+        return confirmation.promise;
+      },
+    }),
+    reloadState: async () => { reloadCalls += 1; },
+  });
+  await controller.startSession({
+    namespace: "chrome-web-store", storeId: STORE_ID, artifactProviderId: "chrome-web-store", purpose: "install",
+  });
+  const pending = controller.confirm({ disposition: "create" });
+  controller.dispose();
+  assert.equal(confirmSignal?.aborted, false);
+  confirmation.resolve({ session: session("consumed", "chrome-web-store"), extension: extension() });
+  assert.equal(await pending, undefined);
+  assert.equal(reloadCalls, 1);
+});
+
+for (const [code, afterConfirm, afterCancel] of [
+  ["ACQUISITION_SESSION_NOT_FOUND", "expired", "cancelled"],
+  ["ACQUISITION_EXPIRED", "expired", "cancelled"],
+  ["ACQUISITION_SESSION_CONSUMED", "consumed", "consumed"],
+  ["ACQUISITION_RECONCILIATION_REQUIRED", "rejected", "rejected"],
+] as const) {
+  test(`a session the server refuses with ${code} can be left and replaced`, async () => {
+    const refuse = async (): Promise<never> => { throw Object.assign(new Error("refused"), { code }); };
+    const request = {
+      namespace: "chrome-web-store" as const,
+      storeId: STORE_ID,
+      artifactProviderId: "chrome-web-store" as const,
+      purpose: "install" as const,
+    };
+    let reloadCalls = 0;
+    const controller = createExtensionAcquisitionController({
+      settings: settings({ artifactProviderId: "chrome-web-store" }),
+      client: stubClient({
+        createSession: async () => session("ready", "chrome-web-store"),
+        confirmSession: refuse,
+        cancelSession: refuse,
+      }),
+      reloadState: async () => { reloadCalls += 1; },
+    });
+
+    await controller.startSession(request);
+    await controller.confirm({ disposition: "create" });
+    assert.equal(controller.getState().session.view?.status, afterConfirm);
+    assert.equal(controller.getState().session.operation, "idle");
+    assert.equal(controller.getState().session.error?.code, afterConfirm === "consumed" ? undefined : code);
+    assert.equal(reloadCalls, 1, "the commit may have landed, so the library is read again");
+
+    assert.equal((await controller.retrySession())?.status, "ready");
+    assert.equal((await controller.cancelSession())?.status, afterCancel);
+    assert.equal(controller.getState().session.view?.status, afterCancel);
+    assert.equal((await controller.startSession({ ...request, storeId: SECOND_STORE_ID }))?.status, "ready");
+  });
+}
+
+test("a session that disappears while it is polled can be retried", async () => {
+  let created = 0;
+  const controller = createExtensionAcquisitionController({
+    settings: settings({ artifactProviderId: "chrome-web-store" }),
+    client: stubClient({
+      createSession: async () => session(created++ === 0 ? "downloading" : "ready", "chrome-web-store"),
+      getSession: async () => { throw Object.assign(new Error("gone"), { code: "ACQUISITION_SESSION_NOT_FOUND" }); },
+    }),
+    reloadState: async () => undefined,
+    pollDelay: async () => undefined,
+  });
+  await controller.startSession({
+    namespace: "chrome-web-store", storeId: STORE_ID, artifactProviderId: "chrome-web-store", purpose: "install",
+  });
+  await until(() => controller.getState().session.view?.status === "expired");
+  assert.equal(controller.getState().session.error?.code, "ACQUISITION_SESSION_NOT_FOUND");
+  assert.equal((await controller.retrySession())?.status, "ready");
+});
+
 test("changing the package channel does not cancel an active built-in catalog search", async () => {
   const pending = deferred<ExtensionCatalogSearchPage>();
   let searchSignal: AbortSignal | undefined;

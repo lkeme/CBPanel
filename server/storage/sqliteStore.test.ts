@@ -49,6 +49,110 @@ test("empty SQLite store starts without profiles and writes default settings", a
   repository.close();
 });
 
+test("a snapshot puts back every row as it was, whatever the rows hold", async () => {
+  const directory = await makeTempDir();
+  const databasePath = path.join(directory, "cbpanel.sqlite");
+  const snapshotPath = path.join(directory, "snapshot.sqlite");
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const profile = await repository.createProfile({ name: "Snapshot", tags: ["one"] });
+  const raw = new DatabaseSync(databasePath);
+  try {
+    // A row the backup decoder would refuse, and a reference that is already broken.
+    raw.exec("PRAGMA foreign_keys = OFF");
+    raw.prepare("UPDATE groups SET name = ' '").run();
+    raw.prepare("INSERT INTO environment_extensions VALUES (?, 'gone', 'revision')").run(profile.id);
+    const tables = raw.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map((row) => String(row.name));
+    const dump = () => tables.map((name) => raw.prepare(`SELECT * FROM "${name}" ORDER BY 1, 2`).all());
+    const before = dump();
+    await repository.writeSnapshot(snapshotPath);
+
+    await repository.createGroup({ name: "Later" });
+    await repository.saveSettings({ binary: { privateChannelUnlocked: true } });
+    await repository.softDeleteEnvironment(profile.id);
+    assert.notDeepEqual(dump(), before);
+    // As a newer version would find it.
+    raw.exec("ALTER TABLE tags ADD COLUMN added_later TEXT");
+    await repository.restoreSnapshot(snapshotPath);
+    raw.exec("ALTER TABLE tags DROP COLUMN added_later");
+    assert.deepEqual(dump(), before);
+
+    // Constraints are enforced again, and a missing snapshot changes nothing.
+    await assert.rejects(repository.restoreSnapshot(path.join(directory, "missing.sqlite")), { code: "ENOENT" });
+    assert.deepEqual(dump(), before);
+    assert.ok(await repository.createGroup({ name: "Still writable" }));
+  } finally {
+    raw.close();
+    repository.close();
+  }
+});
+
+test("a restore step that fills the disk reports that, gives the space back, and leaves the store usable", async () => {
+  const directory = await makeTempDir();
+  const databasePath = path.join(directory, "cbpanel.sqlite");
+  const snapshotPath = path.join(directory, "snapshot.sqlite");
+  const source = new SqlitePanelRepository({ dataDir: await makeTempDir() });
+  for (let index = 0; index < 20; index += 1) await source.createGroup({ name: `Group ${index}`, description: "x".repeat(100_000) });
+  await source.writeSnapshot(snapshotPath);
+  const data = await source.exportFullBackupData();
+  source.close();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const steps = [() => repository.restoreFullBackupData(data), () => repository.restoreSnapshot(snapshotPath)];
+  // The limits make SQLite fail like a full disk does, after it has moved rows from memory to the WAL file.
+  const limitSpace = () => (repository as unknown as { db: DatabaseSync }).db
+    .exec("PRAGMA max_page_count = 200; PRAGMA cache_size = 10; PRAGMA cache_spill = 10");
+
+  for (const [index, step] of steps.entries()) {
+    await repository.createGroup({ name: `Kept ${index}` });
+    const before = await repository.exportFullBackupData();
+    limitSpace();
+    await assert.rejects(step(), /database or disk is full/);
+    await assert.rejects(fs.access(`${databasePath}-wal`), { code: "ENOENT" });
+    assert.deepEqual(await repository.exportFullBackupData(), before);
+  }
+
+  // On a disk that is really full, closing can only remove the WAL file if no earlier rows wait in it. A second
+  // connection keeps closing from moving them, so the database file shows what was in it before the step.
+  const other = new DatabaseSync(databasePath);
+  other.prepare("SELECT COUNT(*) FROM groups").get();
+  for (const [index, step] of steps.entries()) {
+    const name = `Waiting ${index}`;
+    await repository.createGroup({ name });
+    limitSpace();
+    await assert.rejects(step(), /database or disk is full/);
+    const copyPath = path.join(directory, `copy-${index}.sqlite`);
+    await fs.copyFile(databasePath, copyPath);
+    const copy = new DatabaseSync(copyPath);
+    assert.ok(copy.prepare("SELECT 1 FROM groups WHERE name = ?").get(name), name);
+    copy.close();
+  }
+
+  // SQLite ends a transaction by itself when a plain statement fills the disk.
+  const group = await repository.createGroup({ name: "Grows" });
+  limitSpace();
+  await assert.rejects(repository.updateGroup(group.id, { description: "x".repeat(2_000_000) }), /database or disk is full/);
+
+  // Reopening can fail as well, and must be tried again once the cause is gone.
+  const before = await repository.exportFullBackupData();
+  other.exec("BEGIN IMMEDIATE");
+  await assert.rejects(repository.restoreSnapshot(snapshotPath), /database is locked/);
+  await assert.rejects(repository.listGroups(), /database is locked/);
+  other.close();
+  assert.deepEqual(await repository.exportFullBackupData(), before);
+  repository.close();
+});
+
+test("taking the snapshot for a restore moves waiting rows into the database file first", async () => {
+  const directory = await makeTempDir();
+  const databasePath = path.join(directory, "cbpanel.sqlite");
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  await repository.createGroup({ name: "Waiting" });
+  assert.ok((await fs.stat(`${databasePath}-wal`)).size > 0);
+  await repository.writeSnapshot(path.join(directory, "snapshot.sqlite"));
+  // Otherwise the restore steps would have to move them, at a point where a full disk owes a recovery.
+  assert.equal((await fs.stat(`${databasePath}-wal`)).size, 0);
+  repository.close();
+});
+
 test("profile CRUD, duplicate, import, and export round-trip through normalization", async () => {
   const directory = await makeTempDir();
   const repository = new SqlitePanelRepository({ dataDir: directory });
@@ -584,7 +688,13 @@ test("proxy replacement refreshes profile facade and removes proxy when unbound"
   await repository.replaceProxyReferences(oldProxy.id, newProxy.id);
   assert.equal((await repository.getProfile(profile.id))?.proxy.host, "new.example.test");
 
+  // Unbinding alone is no choice of a direct connection: the environment refuses to launch.
   await repository.replaceProxyReferences(newProxy.id);
+  assert.equal((await repository.getProfile(profile.id))?.proxy.enabled, true);
+  assert.equal((await repository.getProfile(profile.id))?.proxy.removed?.proxyName, "New Proxy");
+
+  await repository.updateEnvironment(profile.id, { proxyId: newProxy.id });
+  await repository.replaceProxyReferences(newProxy.id, undefined, { direct: true });
   const unboundEnvironment = await repository.getEnvironment(profile.id);
   const unboundProfile = await repository.getProfile(profile.id);
   assert.equal(unboundEnvironment?.proxyId, undefined);
@@ -675,6 +785,32 @@ test("extension acquisition settings persist across SQLite reopen", async () => 
     crxsosoDisclosureVersionAccepted: 1,
   });
   reopened.close();
+});
+
+test("a v1.0.24 settings row and backup migrate once, and later choices of the same values stay", async () => {
+  const directory = await makeTempDir();
+  const first = new SqlitePanelRepository({ dataDir: directory });
+  const { schemaVersion: _version, ...legacy } = await first.getSettings();
+  first.close();
+  legacy.appearance = { ...legacy.appearance, baseFontSize: 14, theme: "dark" };
+  const databasePath = path.join(directory, "cbpanel.sqlite");
+  const db = new DatabaseSync(databasePath);
+  db.prepare("UPDATE app_settings SET settings_json = ?").run(JSON.stringify(legacy));
+  db.close();
+
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  assert.equal((await repository.getSettings()).appearance.baseFontSize, 16);
+  assert.equal((await repository.getSettings()).appearance.theme, "dark");
+  await repository.saveSettings({ appearance: { baseFontSize: 14 } });
+  assert.equal((await repository.getSettings()).appearance.baseFontSize, 14);
+
+  const backup = await repository.exportFullBackupData();
+  await repository.saveSettings({ appearance: { baseFontSize: 20 } });
+  await repository.restoreFullBackupData(backup);
+  assert.equal((await repository.getSettings()).appearance.baseFontSize, 14);
+  await repository.restoreFullBackupData({ ...backup, settings: legacy as typeof backup.settings });
+  assert.equal((await repository.getSettings()).appearance.baseFontSize, 16);
+  repository.close();
 });
 
 test("explicit extension unbind validates every environment before deleting any binding", async () => {

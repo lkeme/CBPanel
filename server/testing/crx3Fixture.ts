@@ -29,6 +29,9 @@ export function createSyntheticStoreCrx3(options: {
   optionalPermissions?: string[];
   optionalHostPermissions?: string[];
   signingKeys?: SyntheticCrx3SigningKeys;
+  /** Extra or replaced Manifest fields; `undefined` drops a default one. */
+  manifest?: Record<string, unknown>;
+  files?: Record<string, string>;
 } = {}): SyntheticStoreCrx3Fixture {
   const developer = options.signingKeys?.developer ?? syntheticKey("rsa");
   const publisher = options.signingKeys?.publisher ?? syntheticKey("ec");
@@ -45,11 +48,13 @@ export function createSyntheticStoreCrx3(options: {
       ? { optional_host_permissions: options.optionalHostPermissions }
       : {}),
     background: { service_worker: "worker.js" },
+    ...options.manifest,
   };
   const manifestBytes = Buffer.from(JSON.stringify(manifest), "utf8");
   const zip = Buffer.from(zipSync({
     "manifest.json": manifestBytes,
     "worker.js": Buffer.from("chrome.runtime.onInstalled.addListener(() => undefined);", "utf8"),
+    ...Object.fromEntries(Object.entries(options.files ?? {}).map(([name, text]) => [name, Buffer.from(text, "utf8")])),
   }, { level: 6 }));
   const signedHeader = protobufBytes(1, createHash("sha256").update(developer.publicKey).digest().subarray(0, 16));
   const header = Buffer.concat([

@@ -82,15 +82,15 @@ export function ProfileEditorFingerprintTab({
           webrtcIpInputValue={webrtcIpInputValue}
         />
         {/*
-          Voices shaping and noise are the two per-page injections this panel adds on top of the seed:
-          both default on and both touch every page, so they close the common block as a pair.
+          Voices shaping and noise both touch every page on top of the seed, so they close the common
+          block as a pair. Only noise is on by default.
         */}
         <Field label={t("form.voices")} help={t("tips.voices")}>
           <BooleanSegmented
-            value={draft.runtime.voices}
+            value={draft.runtime.voiceSubset}
             onLabel={t("form.switchOn")}
             offLabel={t("form.switchOff")}
-            onChange={(voices) => setDraft({ ...draft, runtime: { ...draft.runtime, voices } })}
+            onChange={(voiceSubset) => setDraft({ ...draft, runtime: { ...draft.runtime, voiceSubset } })}
           />
         </Field>
         <FingerprintNoiseField draft={draft} fp={fp} setDraft={setDraft} t={t} />

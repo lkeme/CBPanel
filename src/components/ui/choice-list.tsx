@@ -6,6 +6,16 @@ export function closeOnFocusLeave(event: React.FocusEvent<HTMLElement>, onClose:
   if (!event.currentTarget.contains(event.relatedTarget as Node | null)) onClose();
 }
 
+/**
+ * Mouse handler for the button that opens a list. Safari's engine (the macOS build) does not focus a
+ * clicked button, which leaves the menu without the blur that closes it and without its arrow and
+ * Escape keys. Focusing by hand also keeps a click on the trigger of an open menu from blurring it first.
+ */
+export function focusChoiceTrigger(event: React.MouseEvent<HTMLElement>) {
+  event.preventDefault();
+  event.currentTarget.focus();
+}
+
 export function isComposingInput(event: React.KeyboardEvent<HTMLElement>) {
   return event.nativeEvent.isComposing || event.key === "Process";
 }
@@ -43,6 +53,7 @@ export function ChoiceOption({
   ...props
 }: React.ButtonHTMLAttributes<HTMLButtonElement> & {
   active?: boolean;
+  /** Needed wherever leaving focus closes the list: Safari's engine would close it before the click lands. */
   keepFocus?: boolean;
 }) {
   return (

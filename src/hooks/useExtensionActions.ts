@@ -118,6 +118,11 @@ function isPermissionGateError(error: unknown): error is ApiError & { permission
   return error instanceof Error && Array.isArray((error as ApiError).permissions) && ((error as ApiError).permissions?.length ?? 0) > 0;
 }
 
+/** A verified store row describes its retained package; the server refuses to put other files behind it. */
+export function canOverwriteWithLocalFiles(extension: ExtensionEntity): boolean {
+  return extension.provenance?.verification.level !== "cws-publisher-verified";
+}
+
 export function canAutoCheckExtension(extension: ExtensionEntity): boolean {
   if (extension.updatePolicy === "pinned") return false;
   // Verified store updates use acquisition sessions and explicit preflight/permission confirmation.
@@ -185,12 +190,27 @@ export function useExtensionActions({
     });
   }
 
+  function promptPermissionApproval(extension: ExtensionEntity, permissions: readonly string[]) {
+    setConfirmDialog({
+      title: t("extension.updatePermissions.title", { name: extension.name }),
+      body: t("extension.updatePermissions.body", { name: extension.name, permissions: permissions.join(", ") }),
+      confirmLabel: t("extension.updatePermissions.confirm"),
+      tone: "warning",
+      busyKey: `extension-update:${extension.id}`,
+      onConfirm: async () => {
+        const stillAwaitingApproval = await applyExtensionUpdate(extension, permissions);
+        if (!stillAwaitingApproval) setConfirmDialog(null);
+      },
+    });
+  }
+
   function promptImportConflict(
     candidates: ExtensionEntity[],
     matchBy: string | undefined,
     retry: (options: ExtensionImportConflictOptions) => Promise<void>,
   ) {
     const primary = candidates[0]!;
+    const canOverwrite = canOverwriteWithLocalFiles(primary);
     const matchLabel = matchBy === "manifestKey"
       ? t("extension.conflict.matchKey")
       : matchBy === "sha256"
@@ -212,7 +232,7 @@ export function useExtensionActions({
       : "";
     setConfirmDialog({
       title: t("extension.conflict.title", { name: primary.name }),
-      body: `${t("extension.conflict.body", {
+      body: `${t(canOverwrite ? "extension.conflict.body" : "extension.conflict.bodyVerified", {
         name: primary.name,
         version: primary.version,
         match: matchLabel,
@@ -223,10 +243,10 @@ export function useExtensionActions({
       busyKey: "extension-import-conflict",
       choice: {
         defaultValue: "reuse",
-        footerNote: t("extension.conflict.footer"),
+        ...(canOverwrite ? { footerNote: t("extension.conflict.footer") } : {}),
         options: [
           { value: "reuse", label: t("extension.conflict.reuse") },
-          { value: "overwrite", label: t("extension.conflict.overwrite") },
+          ...(canOverwrite ? [{ value: "overwrite", label: t("extension.conflict.overwrite") }] : []),
           { value: "create", label: t("extension.conflict.create") },
         ],
       },
@@ -404,6 +424,11 @@ export function useExtensionActions({
     try {
       await runMutation({
         mutate: () => api<ExtensionEntity>(`/api/extensions/${extension.id}/install`, { method: "POST" }),
+        onFailure: (error) => {
+          // The server has turned this into a pending update, so the same approval applies it.
+          if (isPermissionGateError(error)) promptPermissionApproval(extension, error.permissions ?? []);
+          else toast("error", extensionErrorMessage(error, t));
+        },
         onSuccess: () => toast("success", t("toast.extensionInstalled")),
         refreshAfterFailure: true,
       });
@@ -473,19 +498,8 @@ export function useExtensionActions({
             toast("error", extensionErrorMessage(error, t));
             return;
           }
-          const permissions = error.permissions ?? [];
           awaitingApproval = true;
-          setConfirmDialog({
-            title: t("extension.updatePermissions.title", { name: extension.name }),
-            body: t("extension.updatePermissions.body", { name: extension.name, permissions: permissions.join(", ") }),
-            confirmLabel: t("extension.updatePermissions.confirm"),
-            tone: "warning",
-            busyKey: `extension-update:${extension.id}`,
-            onConfirm: async () => {
-              const stillAwaitingApproval = await applyExtensionUpdate(extension, permissions);
-              if (!stillAwaitingApproval) setConfirmDialog(null);
-            },
-          });
+          promptPermissionApproval(extension, error.permissions ?? []);
         },
         onSuccess: (updated) => announcePackageChange(extension, updated),
         refreshAfterFailure: true,
@@ -521,6 +535,11 @@ export function useExtensionActions({
     try {
       await runMutation({
         mutate: () => api<ExtensionEntity>(`/api/extensions/${extension.id}/reinstall`, { method: "POST" }),
+        onFailure: (error) => {
+          // The server has turned this into a pending update, so the same approval applies it.
+          if (isPermissionGateError(error)) promptPermissionApproval(extension, error.permissions ?? []);
+          else toast("error", extensionErrorMessage(error, t));
+        },
         onSuccess: (reinstalled) => announcePackageChange(extension, reinstalled),
         refreshAfterFailure: true,
       });

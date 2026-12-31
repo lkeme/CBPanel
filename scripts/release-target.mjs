@@ -166,6 +166,29 @@ export function isLinuxRustTarget(rustTarget) {
   return rustTarget === "x86_64-unknown-linux-gnu";
 }
 
+/**
+ * Where the AppImage keeps the sidecar, relative to its root.
+ *
+ * linuxdeploy, which Tauri runs on the AppImage, rewrites every ELF file in `usr/bin` and `usr/lib` with
+ * patchelf. That moves the JavaScript pkg appended to the sidecar away from the offset recorded in it, and
+ * the sidecar no longer starts. It leaves `usr/libexec` alone. The shell looks there as well, see
+ * `sidecar_candidates` in src-tauri/src/lib.rs.
+ */
+export const LINUX_SIDECAR_DIRECTORY = "usr/libexec/CBPanel";
+
+/** The `bundle` part of the Tauri config that packs the sidecar for one platform. */
+export function releaseBundleConfig(platform, { sidecarBase, sidecarPath }) {
+  if (platform === "windows") return { externalBin: [sidecarBase], targets: ["nsis"] };
+  if (platform === "macos") return { externalBin: [sidecarBase], targets: ["app", "dmg"] };
+  if (platform === "linux") {
+    return {
+      linux: { appimage: { files: { [`/${LINUX_SIDECAR_DIRECTORY}/cbpanel-sidecar`]: sidecarPath } } },
+      targets: ["appimage"],
+    };
+  }
+  throw new Error(`Unsupported Tauri bundle platform: ${platform}`);
+}
+
 export function isMacRustTarget(rustTarget) {
   return rustTarget === "x86_64-apple-darwin" || rustTarget === "aarch64-apple-darwin";
 }

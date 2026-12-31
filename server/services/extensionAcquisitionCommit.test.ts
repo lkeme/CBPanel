@@ -537,6 +537,7 @@ test("verified reinstall rebuilds a missing unpacked tree from the retained CRX 
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-retained-reinstall-"));
   const setup = await committedStoreExtension(directory);
   const beforeBinding = await setup.repository.listEnvironmentExtensionBindings(setup.environmentId);
+  const beforeProfile = await setup.repository.getProfile(setup.environmentId);
   const artifactPath = setup.extension.artifactArchivePath as string;
   const artifactBytes = await fs.readFile(artifactPath);
   await fs.rm(setup.extension.localPath as string, { recursive: true, force: true });
@@ -563,6 +564,7 @@ test("verified reinstall rebuilds a missing unpacked tree from the retained CRX 
       await setup.repository.listEnvironmentExtensionBindings(setup.environmentId),
       beforeBinding,
     );
+    assert.equal((await setup.repository.getProfile(setup.environmentId))?.updatedAt, beforeProfile?.updatedAt);
     assert.deepEqual(await fs.readdir(path.join(directory, "extension-acquisition-journal")), []);
   } finally {
     globalThis.fetch = originalFetch;

@@ -30,12 +30,26 @@ export interface ExtensionCommitJournalRecord {
   publications: [ExtensionCommitPublication, ExtensionCommitPublication];
 }
 
+/**
+ * `old` / `new`: SQLite holds that side of the commit. `superseded`: the row was deleted, or a later
+ * change replaced both sides, so the journal no longer speaks for the live files.
+ */
+export type ExtensionCommitDatabaseState = "old" | "new" | "superseded";
+
 export interface ExtensionCommitReconciler {
-  /** Determines whether SQLite durably contains the journal's old or new entity projection. */
-  databaseState(record: ExtensionCommitJournalRecord): Promise<"old" | "new">;
+  databaseState(record: ExtensionCommitJournalRecord): Promise<ExtensionCommitDatabaseState>;
   rollbackFiles(record: ExtensionCommitJournalRecord): Promise<void>;
   finalizeFiles(record: ExtensionCommitJournalRecord): Promise<void>;
+  /** Drops the leftovers of a superseded commit without touching files another row state owns. */
+  discardFiles(record: ExtensionCommitJournalRecord): Promise<void>;
   cleanupSession?(record: ExtensionCommitJournalRecord): Promise<void>;
+}
+
+/** A journal that could not be resolved. Its file stays in place, so the next start tries again. */
+export interface ExtensionCommitJournalFailure {
+  fileName: string;
+  record?: ExtensionCommitJournalRecord;
+  error: unknown;
 }
 
 /**
@@ -51,6 +65,11 @@ export class ExtensionCommitJournalCreateError extends Error {
     super("Extension commit journal publication could not be confirmed durable.", options);
     this.name = "ExtensionCommitJournalCreateError";
   }
+}
+
+/** Next to the extension cache, where a full-backup restore has to find it as well. */
+export function extensionCommitJournalDir(extensionCacheDir: string): string {
+  return path.join(path.dirname(path.resolve(extensionCacheDir)), "extension-acquisition-journal");
 }
 
 export class ExtensionAcquisitionCommitJournal {
@@ -120,63 +139,88 @@ export class ExtensionAcquisitionCommitJournal {
   }
 
   async list(): Promise<ExtensionCommitJournalRecord[]> {
+    const { records, failures } = await this.scan();
+    if (failures.length > 0) throw failures[0]!.error;
+    return records;
+  }
+
+  private async scan(): Promise<{
+    records: ExtensionCommitJournalRecord[];
+    failures: ExtensionCommitJournalFailure[];
+  }> {
     this.assertInitialized();
     const entries = await fs.readdir(this.journalRoot, { withFileTypes: true });
     const records: ExtensionCommitJournalRecord[] = [];
+    const failures: ExtensionCommitJournalFailure[] = [];
     for (const entry of entries) {
-      if (entry.isFile() && entry.name.endsWith(".json")) {
-        const id = entry.name.slice(0, -5);
-        normalizeId(id, "Journal filename");
-        const raw = JSON.parse(await fs.readFile(path.join(this.journalRoot, entry.name), "utf8")) as unknown;
-        const record = normalizeRecord(raw);
-        if (record.id !== id) throw new Error("Extension commit journal filename and id disagree.");
-        await this.assertRecordPaths(record);
-        records.push(record);
-        continue;
+      let parsed: ExtensionCommitJournalRecord | undefined;
+      try {
+        if (entry.isFile() && entry.name.endsWith(".json")) {
+          const id = entry.name.slice(0, -5);
+          normalizeId(id, "Journal filename");
+          const raw = JSON.parse(await fs.readFile(path.join(this.journalRoot, entry.name), "utf8")) as unknown;
+          const record = this.relocateRecord(normalizeRecord(raw));
+          if (record.id !== id) throw new Error("Extension commit journal filename and id disagree.");
+          parsed = record;
+          await this.assertRecordPaths(record);
+          records.push(record);
+          continue;
+        }
+        // Atomic-write debris has no authority. Other entries indicate a corrupted managed root.
+        if (entry.isFile() && entry.name.includes(".tmp-")) {
+          await fs.rm(path.join(this.journalRoot, entry.name), { force: true });
+          continue;
+        }
+        throw new Error(`Unexpected extension commit journal entry: ${entry.name}`);
+      } catch (error) {
+        failures.push({ fileName: entry.name, ...(parsed ? { record: parsed } : {}), error });
       }
-      // Atomic-write debris has no authority. Other entries indicate a corrupted managed root.
-      if (entry.isFile() && entry.name.includes(".tmp-")) {
-        await fs.rm(path.join(this.journalRoot, entry.name), { force: true });
-        continue;
-      }
-      throw new Error(`Unexpected extension commit journal entry: ${entry.name}`);
     }
-    return records.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+    records.sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+    return { records, failures };
   }
 
-  async reconcileAll(reconciler: ExtensionCommitReconciler): Promise<void> {
-    for (const record of await this.list()) await this.reconcile(record, reconciler);
+  /** What unresolved journals still need on disk. An unreadable one cannot say, hence the flag. */
+  async pending(): Promise<{ sessionIds: ReadonlySet<string>; unreadable: boolean }> {
+    if (!this.initialized) return { sessionIds: new Set(), unreadable: false };
+    const { records, failures } = await this.scan();
+    return {
+      sessionIds: new Set([
+        ...records,
+        ...failures.flatMap((failure) => (failure.record ? [failure.record] : [])),
+      ].map((record) => record.sessionId)),
+      unreadable: failures.some((failure) => !failure.record),
+    };
+  }
+
+  /** One unreadable or unresolvable journal must not keep the others, or the application, from starting. */
+  async reconcileAll(reconciler: ExtensionCommitReconciler): Promise<ExtensionCommitJournalFailure[]> {
+    const { records, failures } = await this.scan();
+    for (const record of records) {
+      try {
+        await this.reconcile(record, reconciler);
+      } catch (error) {
+        failures.push({ fileName: `${record.id}.json`, record, error });
+      }
+    }
+    return failures;
   }
 
   async reconcile(record: ExtensionCommitJournalRecord, reconciler: ExtensionCommitReconciler): Promise<void> {
     const current = normalizeRecord(record);
     await this.assertRecordPaths(current);
-    if (current.phase === "complete") {
-      const databaseState = await reconciler.databaseState(current);
-      if (databaseState === "new") {
-        await reconciler.finalizeFiles(current);
-      } else {
-        await reconciler.rollbackFiles(current);
-      }
-      await reconciler.cleanupSession?.(current);
-      await this.remove(current);
-      return;
-    }
-
+    // The phase is deliberately not consulted: SQLite alone decides which side won, and every action
+    // below is idempotent. Do not manufacture a `complete` phase for a transaction that was rolled
+    // back either; a crash after writing such a marker would misdescribe the database state.
     const databaseState = await reconciler.databaseState(current);
     if (databaseState === "new") {
       await reconciler.finalizeFiles(current);
     } else if (databaseState === "old") {
       await reconciler.rollbackFiles(current);
     } else {
-      throw new Error("Extension commit journal database state is unresolved.");
+      await reconciler.discardFiles(current);
     }
     await reconciler.cleanupSession?.(current);
-    // Do not manufacture a `complete` phase for a transaction that was rolled back. A
-    // crash after writing such a marker would make the next startup take the complete
-    // branch and finalize files that belong to the old database state. The original
-    // phase is deliberately retained until removal; replaying rollback/finalize is
-    // idempotent and therefore crash-safe.
     await this.remove(current);
   }
 
@@ -205,6 +249,31 @@ export class ExtensionAcquisitionCommitJournal {
     } finally {
       await fs.rm(temporary, { force: true }).catch(() => undefined);
     }
+  }
+
+  /**
+   * The paths are absolute, but a portable data directory may come back under another drive letter or
+   * folder. Its managed directories keep their names, so a path outside them is read from the last
+   * directory of such a name; the layout check then judges the result like any other record.
+   */
+  private relocateRecord(record: ExtensionCommitJournalRecord): ExtensionCommitJournalRecord {
+    const relocate = (candidate: string): string => {
+      if (this.allowedRoots.some((root) => isPathInside(candidate, root))) return candidate;
+      const segments = candidate.split(path.sep);
+      for (let index = segments.length - 2; index > 0; index -= 1) {
+        const root = this.allowedRoots.find((value) => path.basename(value) === segments[index]);
+        if (root) return path.join(root, ...segments.slice(index + 1));
+      }
+      return candidate;
+    };
+    const relocatePublication = (publication: ExtensionCommitPublication): ExtensionCommitPublication => ({
+      ...publication,
+      stagedPath: relocate(publication.stagedPath),
+      livePath: relocate(publication.livePath),
+      asidePath: relocate(publication.asidePath),
+    });
+    const [first, second] = record.publications;
+    return { ...record, publications: [relocatePublication(first), relocatePublication(second)] };
   }
 
   private async assertRecordPaths(record: ExtensionCommitJournalRecord): Promise<void> {

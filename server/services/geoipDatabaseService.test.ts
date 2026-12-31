@@ -91,6 +91,46 @@ test("a transfer that dies mid-stream removes its temporary file", async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
+// Both chunk sizes matter: a small one leaves the transfer waiting for the network when the disk error
+// arrives, which used to crash the process; a large one leaves it waiting for the disk, which hung.
+for (const [waitingFor, chunkBytes] of [["the network", 16], ["the disk", 1024 * 1024]] as const) {
+  test(`a disk error while waiting for ${waitingFor} fails the download and frees the shared slot`, {
+    timeout: 10_000,
+  }, async () => {
+    const root = await tempRoot();
+    const directory = path.join(root, "geoip");
+    let calls = 0;
+    const fetchImpl = (async () => {
+      calls += 1;
+      if (calls > 1) return new Response(streamBody([Buffer.from(MMDB_BODY)]), { status: 200 });
+      // Replacing the directory with a file makes opening the temporary file fail, on every platform and
+      // for every user.
+      await fs.rm(directory, { recursive: true, force: true });
+      await fs.writeFile(directory, "not a directory", "utf8");
+      let sent = false;
+      return new Response(new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          // The next network chunk never comes: only the disk error can end this transfer.
+          if (sent) return await new Promise<void>(() => undefined);
+          sent = true;
+          controller.enqueue(new Uint8Array(chunkBytes));
+        },
+      }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const database = service(root, fetchImpl);
+
+    await assert.rejects(database.ensure(), (error) => {
+      assert.match((error as NodeJS.ErrnoException).code ?? "", /^(ENOTDIR|ENOENT)$/);
+      return true;
+    });
+
+    await fs.rm(directory, { force: true });
+    assert.equal((await database.ensure()).downloaded, true);
+    assert.equal(calls, 2);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+}
+
 test("progress is reported while the transfer is running", async () => {
   const root = await tempRoot();
   const fetchImpl = (async () => new Response(

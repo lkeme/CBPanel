@@ -1,4 +1,5 @@
-import { execFile, spawn } from "node:child_process";
+import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { XrayServiceOptions } from "../services/xrayService";
@@ -41,9 +42,20 @@ const server = net.createServer((socket) => {
   socket.on("error", () => undefined);
   socket.end();
 });
-server.listen(port, "127.0.0.1", () => {
-  console.log("Xray 9.9.9-test started on " + port);
+server.on("error", () => {
+  console.error("Failed to start: app/proxyman/inbound: failed to listen tcp 127.0.0.1:" + port + " > bind: address already in use");
+  process.exit(23);
 });
+setTimeout(() => {
+  server.listen(port, "127.0.0.1", () => {
+    if (config.log.loglevel !== "none") console.log("Xray 9.9.9-test started");
+    // The real engine writes one such line per connection unless access is "none".
+    if (config.log.access !== "none") console.log("from tcp:127.0.0.1:1 accepted tcp:visited.example:443 [socks-in -> proxy-main]");
+    // The real engine logs a failed connection at "info", so at the default level it says nothing.
+    if (process.env.FAKE_XRAY_INFO_LOG && ["info", "debug"].includes(config.log.loglevel)) console.log("[Info] " + process.env.FAKE_XRAY_INFO_LOG);
+    if (process.env.FAKE_XRAY_LOG_BYTES) process.stdout.write("x".repeat(Number(process.env.FAKE_XRAY_LOG_BYTES)));
+  });
+}, Number(process.env.FAKE_XRAY_START_DELAY_MS || "0"));
 const crashAfterMs = Number(process.env.FAKE_XRAY_CRASH_AFTER_MS || "0");
 if (crashAfterMs > 0) {
   setTimeout(() => {
@@ -64,6 +76,9 @@ export type FakeEngineLaunchPlan = {
   exitCode?: number;
   prefixedFailure?: boolean;
   crashAfterMs?: number;
+  startDelayMs?: number;
+  logBytes?: number;
+  infoLog?: string;
 };
 
 export type FakeXrayEngine = {
@@ -71,6 +86,9 @@ export type FakeXrayEngine = {
   spawnCount: number;
   /** Decides how the next launch behaves; the plan is consumed by one spawn. */
   plans: FakeEngineLaunchPlan[];
+  /** What each spawn was given to read: the config file does not outlive the engine's start. */
+  launches: Array<{ configPath: string; config: unknown; mode: number }>;
+  children: ChildProcess[];
   spawnImpl: NonNullable<XrayServiceOptions["spawnImpl"]>;
   execFileImpl: NonNullable<XrayServiceOptions["execFileImpl"]>;
 };
@@ -82,15 +100,24 @@ export async function writeFakeXrayEngine(directory: string): Promise<FakeXrayEn
     scriptPath,
     spawnCount: 0,
     plans: [],
+    launches: [],
+    children: [],
     spawnImpl: ((_command: string, args: readonly string[], options: Parameters<typeof spawn>[2]) => {
       engine.spawnCount += 1;
+      const configPath = args[2];
+      engine.launches.push({ configPath, config: JSON.parse(readFileSync(configPath, "utf8")), mode: statSync(configPath).mode & 0o777 });
       const plan = engine.plans.shift() ?? {};
       const env: NodeJS.ProcessEnv = { ...(options?.env ?? process.env) };
       if (plan.failBind) env.FAKE_XRAY_FAIL_BIND = "1";
       if (plan.exitCode !== undefined) env.FAKE_XRAY_EXIT_CODE = String(plan.exitCode);
       if (plan.prefixedFailure) env.FAKE_XRAY_PREFIXED_FAILURE = "1";
       if (plan.crashAfterMs !== undefined) env.FAKE_XRAY_CRASH_AFTER_MS = String(plan.crashAfterMs);
-      return spawn(process.execPath, [scriptPath, ...args], { ...options, env });
+      if (plan.startDelayMs !== undefined) env.FAKE_XRAY_START_DELAY_MS = String(plan.startDelayMs);
+      if (plan.logBytes !== undefined) env.FAKE_XRAY_LOG_BYTES = String(plan.logBytes);
+      if (plan.infoLog !== undefined) env.FAKE_XRAY_INFO_LOG = plan.infoLog;
+      const child = spawn(process.execPath, [scriptPath, ...args], { ...options, env });
+      engine.children.push(child);
+      return child;
     }) as unknown as typeof spawn,
     execFileImpl: ((_file: string, args: readonly string[], options: unknown, callback: unknown) =>
       execFile(process.execPath, [scriptPath, ...args], options as Parameters<typeof execFile>[2], callback as never)

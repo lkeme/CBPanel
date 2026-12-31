@@ -268,6 +268,36 @@ test("a configured mirror prefixes the public manifest request only", async () =
   );
 });
 
+test("a mirror that refuses or garbles the manifest falls back to GitHub", async () => {
+  const direct = "https://github.com/lkeme/CBPanel/releases/latest/download/app-update-manifest.json";
+  const failures: Array<() => Response> = [
+    () => jsonResponse("forbidden", 403),
+    () => new Response("<html>blocked</html>", { headers: { "content-type": "text/html" } }),
+    () => jsonResponse(JSON.stringify({ message: "not a manifest" })),
+    () => { throw Object.assign(new Error("timed out"), { name: "TimeoutError" }); },
+  ];
+  for (const fail of failures) for (const reachable of [true, false]) {
+    const requests: string[] = [];
+    const service = new AppUpdateService({
+      currentVersion: "1.0.10",
+      readSettings: async () => DEFAULT_APP_SETTINGS,
+      fetchImpl: async (input) => {
+        requests.push(String(input));
+        if (String(input) !== direct) return fail();
+        return reachable ? jsonResponse(manifestBody("1.0.11")) : jsonResponse("gone", 404);
+      },
+      resolveMirrorPrefix: async () => "https://mirror.example/",
+      platform: "win32",
+      arch: "x64",
+      now: () => new Date(NOW),
+    });
+    const check = await service.check();
+    assert.deepEqual(requests, [`https://mirror.example/${direct}`, direct]);
+    assert.equal(check.updateAvailable, reachable);
+    assert.equal(check.errorCode, reachable ? undefined : "APP_UPDATE_HTTP_404");
+  }
+});
+
 test("a manifest URL override ignores the mirror prefix", async () => {
   const requests: string[] = [];
   const service = new AppUpdateService({

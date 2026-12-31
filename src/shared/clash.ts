@@ -35,6 +35,11 @@ function firstText(value: unknown): string {
   return text(value);
 }
 
+/** An IPv6 literal needs brackets in every link that is a URL; the vmess payload takes it bare. */
+function urlHost(server: string): string {
+  return server.includes(":") && !server.startsWith("[") ? `[${server}]` : server;
+}
+
 function base64Utf8(value: string): string {
   const bytes = new TextEncoder().encode(value);
   let binary = "";
@@ -53,16 +58,23 @@ function credentials(user: string, password: string): string {
 
 /** The transport fields vmess/vless/trojan share, in the query vocabulary v2rayN emits. */
 function transportParams(proxy: ClashMapping): URLSearchParams {
-  const network = text(proxy.network) || "tcp";
+  // `network: http` is HTTP/1.1 obfuscation over TCP, which share links spell type=tcp&headerType=http;
+  // only `h2` is the HTTP/2 transport.
+  const httpObfuscation = text(proxy.network) === "http";
+  const network = httpObfuscation ? "tcp" : text(proxy.network) || "tcp";
   const reality = mapping(proxy["reality-opts"]);
   const tls = proxy.tls === true || Object.keys(reality).length > 0;
   const params = new URLSearchParams();
   params.set("type", network);
+  if (httpObfuscation) params.set("headerType", "http");
   if (tls) params.set("security", Object.keys(reality).length > 0 ? "reality" : "tls");
   const sni = text(proxy.servername) || text(proxy.sni);
   if (sni) params.set("sni", sni);
-  const fingerprint = text(proxy["client-fingerprint"]) || text(proxy.fingerprint);
+  const fingerprint = text(proxy["client-fingerprint"]);
   if (fingerprint) params.set("fp", fingerprint);
+  // mihomo's plain `fingerprint` is the server certificate's SHA-256, not a ClientHello name.
+  const certificatePin = text(proxy.fingerprint);
+  if (certificatePin) params.set("pcs", certificatePin);
   const alpn = Array.isArray(proxy.alpn) ? proxy.alpn.map(text).filter(Boolean) : [];
   if (alpn.length) params.set("alpn", alpn.join(","));
   if (proxy["skip-cert-verify"] === true) params.set("insecure", "1");
@@ -88,11 +100,11 @@ function transportParams(proxy: ClashMapping): URLSearchParams {
     const serviceName = text(options["grpc-service-name"]);
     if (serviceName) params.set("serviceName", serviceName);
   }
-  if (network === "http" || network === "h2") {
-    const options = mapping(proxy["h2-opts"] ?? proxy["http-opts"]);
+  if (httpObfuscation || network === "h2") {
+    const options = mapping(httpObfuscation ? proxy["http-opts"] : proxy["h2-opts"] ?? proxy["http-opts"]);
     const path = firstText(options.path);
     if (path) params.set("path", path);
-    const host = firstText(options.host) || text(mapping(options.headers).Host);
+    const host = firstText(options.host) || firstText(mapping(options.headers).Host);
     if (host) params.set("host", host);
   }
   return params;
@@ -112,7 +124,7 @@ function vmessLink(proxy: ClashMapping, name: string, server: string, port: stri
     aid: text(proxy.alterId) || "0",
     scy: text(proxy.cipher) || "auto",
     net: network,
-    type: "none",
+    type: params.get("headerType") ?? "none",
     host: params.get("host") ?? "",
     path: params.get("path") ?? "",
     tls: params.get("security") === "tls" ? "tls" : "",
@@ -121,6 +133,8 @@ function vmessLink(proxy: ClashMapping, name: string, server: string, port: stri
     fp: params.get("fp") ?? "",
   };
   if (network === "grpc") payload.path = params.get("serviceName") ?? "";
+  if (params.has("insecure")) payload.insecure = "1";
+  if (params.has("pcs")) payload.pcs = params.get("pcs");
   return `vmess://${base64Utf8(JSON.stringify(payload))}`;
 }
 
@@ -128,10 +142,10 @@ function vlessLink(proxy: ClashMapping, name: string, server: string, port: stri
   const uuid = text(proxy.uuid);
   if (!uuid) throw new Error("vless 节点缺少 uuid");
   const params = transportParams(proxy);
-  params.set("encryption", "none");
+  params.set("encryption", text(proxy.encryption) || "none");
   const flow = text(proxy.flow);
   if (flow) params.set("flow", flow);
-  return `vless://${encodeURIComponent(uuid)}@${server}:${port}?${params.toString()}${fragment(name)}`;
+  return `vless://${encodeURIComponent(uuid)}@${urlHost(server)}:${port}?${params.toString()}${fragment(name)}`;
 }
 
 function trojanLink(proxy: ClashMapping, name: string, server: string, port: string): string {
@@ -139,7 +153,7 @@ function trojanLink(proxy: ClashMapping, name: string, server: string, port: str
   if (!password) throw new Error("trojan 节点缺少 password");
   const params = transportParams(proxy);
   if (!params.has("security")) params.set("security", "tls");
-  return `trojan://${encodeURIComponent(password)}@${server}:${port}?${params.toString()}${fragment(name)}`;
+  return `trojan://${encodeURIComponent(password)}@${urlHost(server)}:${port}?${params.toString()}${fragment(name)}`;
 }
 
 function shadowsocksLink(proxy: ClashMapping, name: string, server: string, port: string): string {
@@ -155,13 +169,17 @@ function shadowsocksLink(proxy: ClashMapping, name: string, server: string, port
     const parts = [`mode=${text(options.mode) || "websocket"}`];
     if (text(options.host)) parts.push(`host=${text(options.host)}`);
     if (text(options.path)) parts.push(`path=${text(options.path)}`);
-    if (options.tls === true) parts.push("tls");
+    if (options.tls === true) {
+      parts.push("tls");
+      if (options["skip-cert-verify"] === true) parts.push("allowInsecure=1");
+      if (text(options.fingerprint)) parts.push(`pcs=${text(options.fingerprint)}`);
+    }
     params.set("plugin", `v2ray-plugin;${parts.join(";")}`);
   } else if (pluginName) {
     throw new Error(`不支持的 shadowsocks 插件：${pluginName}`);
   }
   const query = params.toString();
-  return `ss://${base64Utf8(`${method}:${password}`)}@${server}:${port}${query ? `?${query}` : ""}${fragment(name)}`;
+  return `ss://${base64Utf8(`${method}:${password}`)}@${urlHost(server)}:${port}${query ? `?${query}` : ""}${fragment(name)}`;
 }
 
 function hysteria2Link(proxy: ClashMapping, name: string, server: string, port: string): string {
@@ -176,6 +194,10 @@ function hysteria2Link(proxy: ClashMapping, name: string, server: string, port: 
     params.set("obfs", obfs);
     const obfsPassword = text(proxy["obfs-password"]);
     if (obfsPassword) params.set("obfs-password", obfsPassword);
+    const minPacketSize = text(proxy["obfs-min-packet-size"]);
+    if (minPacketSize) params.set("minPacketSize", minPacketSize);
+    const maxPacketSize = text(proxy["obfs-max-packet-size"]);
+    if (maxPacketSize) params.set("maxPacketSize", maxPacketSize);
   }
   const up = text(proxy.up);
   if (up) params.set("up", up);
@@ -185,13 +207,19 @@ function hysteria2Link(proxy: ClashMapping, name: string, server: string, port: 
   if (ports) params.set("mport", ports);
   const fingerprint = text(proxy.fingerprint);
   if (fingerprint) params.set("pinSHA256", fingerprint);
-  return `hysteria2://${encodeURIComponent(password)}@${server}:${port}?${params.toString()}${fragment(name)}`;
+  return `hysteria2://${encodeURIComponent(password)}@${urlHost(server)}:${port}?${params.toString()}${fragment(name)}`;
 }
 
 function nativeLink(proxy: ClashMapping, name: string, server: string, port: string, scheme: "socks5" | "http" | "https"): string {
   const user = text(proxy.username);
   const password = text(proxy.password);
-  return `${scheme}://${credentials(user, password)}${server}:${port}${fragment(name)}`;
+  const params = new URLSearchParams();
+  if (scheme === "https") {
+    if (proxy["skip-cert-verify"] === true) params.set("allowInsecure", "1");
+    if (text(proxy.fingerprint)) params.set("pcs", text(proxy.fingerprint));
+  }
+  const query = params.toString();
+  return `${scheme}://${credentials(user, password)}${urlHost(server)}:${port}${query ? `?${query}` : ""}${fragment(name)}`;
 }
 
 function convertProxy(proxy: ClashMapping, index: number): string {
@@ -235,7 +263,14 @@ function convertProxy(proxy: ClashMapping, index: number): string {
 export function clashYamlToShareLinks(source: string): ClashConversionResult {
   let document: unknown;
   try {
-    document = parseYaml(source);
+    // Without the number tags an unquoted `short-id: 01234567` or a 20-digit password stays the text it
+    // was written as, instead of coming back from a JS number as something else.
+    document = parseYaml(source, {
+      customTags: (tags) => tags.filter((tag) => {
+        const name = typeof tag === "string" ? tag : tag.tag;
+        return !/(?:int|float)/i.test(name);
+      }),
+    });
   } catch (error) {
     throw new Error(`Clash 配置解析失败：${(error as Error).message}`);
   }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { extensionListingUrl, openExtensionListing } from "./extensionExternalNavigation";
+import { extensionListingUrl, openExtensionListing, openOverviewLink } from "./extensionExternalNavigation";
 
 const STORE_ID = "dhdgffkkebhmkfjojejmpbldmpobfkfo";
 
@@ -84,6 +84,15 @@ test("external navigation uses a protected web tab and passes no URL authority t
       { providerId: "chrome-web-store", storeId: STORE_ID },
       undefined,
     ]]);
+    assert.equal(webCalls.length, 1);
+
+    // An overview link is the one URL that crosses, checked here and again (with a prompt) in Rust.
+    await openOverviewLink("https://example.com/docs", "zh-CN");
+    assert.deepEqual(invokeCalls[1], ["cbpanel_open_external_link", { locale: "zh-CN", url: "https://example.com/docs" }, undefined]);
+    for (const href of ["http://example.com", "javascript:alert(1)", "file:///etc/passwd", "https://user@example.com", ""]) {
+      await assert.rejects(openOverviewLink(href, "en-US"));
+    }
+    assert.equal(invokeCalls.length, 2);
     assert.equal(webCalls.length, 1);
   } finally {
     restoreGlobal(runtime, "isTauri", previousIsTauri);

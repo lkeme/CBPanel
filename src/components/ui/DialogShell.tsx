@@ -1,7 +1,9 @@
+import { useState } from "react";
 import type React from "react";
 import { X } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
+import { useExtensionAcquisitionDialogFocus } from "../registry/extensionAcquisitionDialogFocus";
 
 export function DialogShell({
   actions,
@@ -10,6 +12,7 @@ export function DialogShell({
   close,
   closeDisabled = false,
   description,
+  dirty = false,
   labelledBy,
   panelClassName = "",
   showCloseButton = false,
@@ -24,6 +27,8 @@ export function DialogShell({
   close: () => void;
   closeDisabled?: boolean;
   description?: React.ReactNode;
+  /** The form holds input that closing loses. Escape is pressed too easily for that, so it asks first. */
+  dirty?: boolean;
   labelledBy: string;
   panelClassName?: string;
   showCloseButton?: boolean;
@@ -32,6 +37,11 @@ export function DialogShell({
   asForm?: boolean;
   onSubmit?: React.FormEventHandler<HTMLFormElement>;
 }) {
+  const [askingDiscard, setAskingDiscard] = useState(false);
+  const { handleKeyDown, layerRef, panelRef } = useExtensionAcquisitionDialogFocus({
+    closeDisabled,
+    onClose: dirty ? () => setAskingDiscard(true) : close,
+  });
   const panelClasses = `modal-panel ${panelClassName}`.trim();
   const bodyClasses = bodyClassName ?? "modal-body";
   const panel = (
@@ -60,15 +70,38 @@ export function DialogShell({
   );
 
   return (
-    <div className="modal-layer" role="dialog" aria-modal="true" aria-labelledby={labelledBy}>
-      <button className="modal-scrim" aria-label={t("actions.close")} onClick={closeDisabled ? undefined : close} type="button" />
-      {asForm ? (
-        <form className={panelClasses} onSubmit={onSubmit}>
-          {panel}
-        </form>
-      ) : (
-        <section className={panelClasses}>{panel}</section>
+    <>
+      <div className="modal-layer" role="dialog" aria-modal="true" aria-labelledby={labelledBy} onKeyDown={handleKeyDown} ref={layerRef}>
+        <button className="modal-scrim" aria-label={t("actions.close")} onClick={closeDisabled ? undefined : close} type="button" />
+        {asForm ? (
+          <form className={panelClasses} onSubmit={onSubmit} ref={(node) => { panelRef.current = node; }} tabIndex={-1}>
+            {panel}
+          </form>
+        ) : (
+          <section className={panelClasses} ref={panelRef} tabIndex={-1}>{panel}</section>
+        )}
+      </div>
+      {askingDiscard && (
+        <DialogShell
+          actions={
+            <>
+              <button className="command subtle" onClick={() => setAskingDiscard(false)} type="button">
+                {t("confirm.discardNewProfileKeep")}
+              </button>
+              <button className="command danger" onClick={close} type="button">
+                {t("confirm.discardNewProfileConfirm")}
+              </button>
+            </>
+          }
+          close={() => setAskingDiscard(false)}
+          labelledBy={`${labelledBy}-discard`}
+          panelClassName="confirm-panel"
+          t={t}
+          title={t("confirm.discardInputTitle")}
+        >
+          <p>{t("confirm.discardInputBody")}</p>
+        </DialogShell>
       )}
-    </div>
+    </>
   );
 }

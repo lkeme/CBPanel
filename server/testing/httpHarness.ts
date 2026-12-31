@@ -47,7 +47,11 @@ export type PanelHarness = {
   dispose(): Promise<void>;
 };
 
-export async function startPanelHarness(options: { env?: Record<string, string> } = {}): Promise<PanelHarness> {
+export async function startPanelHarness(options: {
+  env?: Record<string, string>;
+  /** Stages the data directory before the server first opens it, to assert what startup does with it. */
+  prepareDataDir?: (dataDir: string) => Promise<void>;
+} = {}): Promise<PanelHarness> {
   // Under the system temp directory, never the repository's own `data/`: these tests delete browser data
   // by design, and pointing them at the developer's panel state would be unrecoverable.
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-http-harness-"));
@@ -70,6 +74,7 @@ export async function startPanelHarness(options: { env?: Record<string, string> 
   };
 
   try {
+    await options.prepareDataDir?.(dataDir);
     const port = await reserveFreePort();
     const baseUrl = `http://127.0.0.1:${port}`;
     child = spawn(process.execPath, ["--import", "tsx", ENTRY_PATH], {

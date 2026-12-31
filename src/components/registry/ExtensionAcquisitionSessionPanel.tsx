@@ -19,6 +19,7 @@ import type {
   ExtensionAcquisitionSessionConfirmRequest,
   ExtensionAcquisitionSessionStatus,
   ExtensionAcquisitionSessionView,
+  ExtensionPermissionApproval,
   ExtensionPreflightReport,
 } from "../../shared/extensionAcquisition";
 import { KeyValueList, type KeyValueItem } from "../ui/KeyValueList";
@@ -43,6 +44,10 @@ export type ExtensionAcquisitionConfirmationChoice = {
   key: string;
   request: Pick<ExtensionAcquisitionSessionConfirmRequest, "disposition" | "targetExtensionId">;
   candidate?: ExtensionAcquisitionConflictCandidate;
+  /** Reinstalls the same version so that a copy imported by hand becomes store-managed. */
+  adoptsSameVersion?: boolean;
+  /** The local files only claim the store extension's key; the store package takes their place. */
+  replacesUnprovenCopy?: boolean;
 };
 
 const LOADABLE_INSTALL_STATES = new Set<ExtensionEntity["installState"]>(["installed", "update-available"]);
@@ -72,13 +77,32 @@ export function extensionAcquisitionConfirmationChoices(
   return conflicts.flatMap((candidate) => {
     if (!candidate.eligible) return [];
     const choices: ExtensionAcquisitionConfirmationChoice[] = [];
+    if (candidate.unprovenCopy) {
+      choices.push({
+        key: `upgrade:${candidate.extensionId}`,
+        request: { disposition: "upgrade", targetExtensionId: candidate.extensionId },
+        candidate,
+        replacesUnprovenCopy: true,
+      });
+      return choices;
+    }
     if (LOADABLE_INSTALL_STATES.has(candidate.installState)) {
       choices.push({
         key: `reuse:${candidate.extensionId}`,
         request: { disposition: "reuse", targetExtensionId: candidate.extensionId },
         candidate,
       });
-      if (session.report && compareExtensionVersions(session.report.package.version, candidate.version) <= 0) return choices;
+      const order = session.report ? compareExtensionVersions(session.report.package.version, candidate.version) : 1;
+      if (order < 0 || (order === 0 && !candidate.adoptsStoreIdentity)) return choices;
+      if (order === 0) {
+        choices.push({
+          key: `upgrade:${candidate.extensionId}`,
+          request: { disposition: "upgrade", targetExtensionId: candidate.extensionId },
+          candidate,
+          adoptsSameVersion: true,
+        });
+        return choices;
+      }
     }
     choices.push({
       key: `upgrade:${candidate.extensionId}`,
@@ -89,15 +113,25 @@ export function extensionAcquisitionConfirmationChoices(
   });
 }
 
+/** The approval belongs to the row being replaced; reuse keeps the installed package and needs none. */
+function choicePermissionApproval(
+  choice: ExtensionAcquisitionConfirmationChoice | undefined,
+  report: ExtensionPreflightReport,
+): ExtensionPermissionApproval | undefined {
+  if (choice?.request.disposition === "reuse") return undefined;
+  return choice?.candidate?.permissionApproval ?? report.permissionApproval;
+}
+
 export function buildExtensionAcquisitionConfirmationRequest(
   choice: ExtensionAcquisitionConfirmationChoice | undefined,
   report: ExtensionPreflightReport,
   permissionApproved: boolean,
 ): ExtensionAcquisitionSessionConfirmRequest | undefined {
-  if (!choice || (report.permissionApproval && !permissionApproved)) return undefined;
+  const approval = choicePermissionApproval(choice, report);
+  if (!choice || (approval && !permissionApproved)) return undefined;
   return {
     ...choice.request,
-    ...(report.permissionApproval ? { permissionApprovalToken: report.permissionApproval.token } : {}),
+    ...(approval ? { permissionApprovalToken: approval.token } : {}),
   };
 }
 
@@ -347,9 +381,12 @@ function ExtensionAcquisitionPreflight({
   const confirmationTitleId = useId();
   useEffect(() => {
     setSelectedKey(choices[0]?.key ?? "");
-    setPermissionApproved(false);
-  }, [choiceSignature, report.permissionApproval?.token, session.sessionId]);
+  }, [choiceSignature, session.sessionId]);
   const selectedChoice = choices.find((choice) => choice.key === selectedKey);
+  const permissionApproval = choicePermissionApproval(selectedChoice, report);
+  useEffect(() => {
+    setPermissionApproved(false);
+  }, [permissionApproval?.token, selectedKey, session.sessionId]);
   const request = buildExtensionAcquisitionConfirmationRequest(selectedChoice, report, permissionApproved);
   const confirming = operation === "confirming" || operation === "cancelling";
   const comparison = session.comparison;
@@ -412,10 +449,10 @@ function ExtensionAcquisitionPreflight({
           </fieldset>
         )}
         {choices.length === 0 && <div className="inline-error" role="alert"><CircleX aria-hidden="true" size={16} /><span>{t("extension.acquisition.conflict.blocked")}</span></div>}
-        {report.permissionApproval && (
+        {permissionApproval && (
           <label className="acquisition-permission-approval">
             <input checked={permissionApproved} disabled={confirming} onChange={(event) => setPermissionApproved(event.target.checked)} type="checkbox" />
-            <span><strong>{t("extension.acquisition.confirm.permissionApproval")}</strong><small>{report.permissionApproval.added.join(", ")}</small></span>
+            <span><strong>{t("extension.acquisition.confirm.permissionApproval")}</strong><small>{permissionApproval.added.join(", ")}</small></span>
           </label>
         )}
         <div className="acquisition-confirmation-actions">
@@ -542,6 +579,8 @@ function ConflictFacts({ report, t }: { report: ExtensionPreflightReport; t: Ext
 
 function confirmationChoiceLabel(choice: ExtensionAcquisitionConfirmationChoice, t: ExtensionAcquisitionUiTranslator): string {
   if (choice.request.disposition === "create") return t("extension.acquisition.confirm.create");
+  if (choice.replacesUnprovenCopy) return t("extension.acquisition.confirm.replaceUnproven");
+  if (choice.adoptsSameVersion) return t("extension.acquisition.confirm.adopt");
   const params = { name: choice.candidate?.name ?? "-", version: choice.candidate?.version ?? "-" };
   return choice.request.disposition === "reuse" ? t("extension.acquisition.confirm.reuse", params) : t("extension.acquisition.confirm.upgrade", params);
 }

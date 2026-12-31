@@ -34,6 +34,8 @@ import { type PanelState, buildProxyUrl, maskProxyUrlForDisplay } from "../../sh
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "../ui/dropdown-menu";
 import { LoadingSkeleton } from "../ui/LoadingSkeleton";
 import { renderEntityStatus } from "./entityDisplay";
+import { createExtensionAcquisitionController } from "../../hooks/useExtensionAcquisition";
+import type { ExtensionAcquisitionOwner } from "../../hooks/useExtensionAcquisitionOwner";
 import { ExtensionRegistryPanel } from "./ExtensionRegistryPanel";
 import { ProxySubscriptionPanel } from "./ProxySubscriptionPanel";
 import { ProxySortControl, ProxySourceHeader, ProxyTableHeader, ProxyTableRow } from "./ProxyTable";
@@ -102,6 +104,7 @@ type RegistryModuleViewProps = {
   updateProxySubscription: (subscription: ProxySubscriptionEntity, patch: Partial<ProxySubscriptionEntity>) => Promise<void>;
   reinstallExtension: (extension: ExtensionEntity) => Promise<void>;
   permanentlyDeleteTrashEnvironment: (id: string, name: string) => Promise<void>;
+  extensionAcquisition: ExtensionAcquisitionOwner;
   reloadState: () => Promise<unknown>;
   requestBatchProxyDelete: (ids: string[]) => void;
   requestGroupDelete: (group: GroupEntity) => void;
@@ -157,6 +160,7 @@ export function RegistryModuleView({
   refreshProxySubscription,
   reinstallExtension,
   permanentlyDeleteTrashEnvironment,
+  extensionAcquisition,
   reloadState,
   requestBatchProxyDelete,
   requestGroupDelete,
@@ -649,7 +653,7 @@ export function RegistryModuleView({
           const row = (
             <ProxyTableRow
               busy={proxyBatch ? "proxy-batch" : busy}
-              canReplace={proxies.some((item) => item.id !== stat.id)}
+              canReplace={proxies.some((item) => item.id !== stat.id && item.status !== "disabled")}
               checkManagedProxy={checkManagedProxy}
               duplicateProxy={duplicateProxy}
               editProxy={editProxy}
@@ -683,10 +687,10 @@ export function RegistryModuleView({
   if (view === "extensions") {
     return (
       <ExtensionRegistryPanel
+        acquisitionController={extensionAcquisition(createExtensionAcquisitionController)}
         busy={busy}
         extensions={state?.extensions ?? []}
         extensionStats={stats.extensions}
-        settings={state?.settings}
         locale={locale}
         t={t}
         toast={toast}

@@ -1,4 +1,5 @@
 import type { ExtensionEntity } from "../../src/shared/entities";
+import { normalizeExtensionPermissionDeclaration } from "./extensionMatchPatterns";
 
 export type ExtensionPermissionDeclaration = Pick<
   ExtensionEntity,
@@ -12,23 +13,25 @@ export type ExtensionPermissionDeclaration = Pick<
  * existing CBPanel policy of requiring explicit review.
  */
 export function extensionPermissionIncreases(
-  previous: ExtensionPermissionDeclaration,
-  next: ExtensionPermissionDeclaration,
+  previousDeclaration: ExtensionPermissionDeclaration,
+  nextDeclaration: ExtensionPermissionDeclaration,
 ): string[] {
+  const previous = normalizeExtensionPermissionDeclaration(previousDeclaration);
+  const next = normalizeExtensionPermissionDeclaration(nextDeclaration);
   const previousRequired = new Set(previous.permissions);
   const previousRequiredHosts = new Set(previous.hostPermissions);
   const previousAnyPermissions = new Set([
     ...previous.permissions,
-    ...(previous.optionalPermissions ?? []),
+    ...previous.optionalPermissions,
   ]);
   const previousAnyHosts = new Set([
     ...previous.hostPermissions,
-    ...(previous.optionalHostPermissions ?? []),
+    ...previous.optionalHostPermissions,
   ]);
   return [...new Set([
     ...next.permissions.filter((permission) => !previousRequired.has(permission)),
     ...next.hostPermissions.filter((permission) => !previousRequiredHosts.has(permission)),
-    ...(next.optionalPermissions ?? []).filter((permission) => !previousAnyPermissions.has(permission)),
-    ...(next.optionalHostPermissions ?? []).filter((permission) => !previousAnyHosts.has(permission)),
+    ...next.optionalPermissions.filter((permission) => !previousAnyPermissions.has(permission)),
+    ...next.optionalHostPermissions.filter((permission) => !previousAnyHosts.has(permission)),
   ])].sort();
 }

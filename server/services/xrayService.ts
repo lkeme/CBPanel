@@ -14,6 +14,8 @@ import { XRAY_CORE_GITHUB_RELEASE_BASE_URL, rewriteGithubDownloadUrl } from "../
 import { type ProxySettings, proxyRequiresXray } from "../../src/shared/profile";
 import type { AppSettings, AppSettingsPatch } from "../../src/shared/settings";
 import {
+  XRAY_CERTIFICATE_FAILURE_MESSAGE,
+  XRAY_INSECURE_IGNORED_MESSAGE,
   XRAY_MAIN_OUTBOUND_TAG,
   XRAY_PRE_OUTBOUND_TAG,
   type XrayConfig,
@@ -21,20 +23,27 @@ import {
   deriveUtlsFingerprint,
   maskXrayShareLink,
   xrayOutboundFromProxy,
+  xrayUnsupportedMessage,
 } from "../../src/shared/xray";
-import { allocateLocalProxyPort, isXrayLocalBindFailure, sleep, waitForLocalPortReady } from "./xrayLocalPort";
+import { XrayInstanceFiles, type XrayInstanceFileSet } from "./xrayInstanceFiles";
+import { allocateLocalProxyPort, isLocalPortListening, isXrayLocalBindFailure, sleep, waitForLocalPortReady } from "./xrayLocalPort";
 
 const XRAY_RELEASES_API_URL = "https://api.github.com/repos/XTLS/Xray-core/releases/latest";
 const XRAY_OS_TOKENS: Record<string, string> = { darwin: "macos", linux: "linux", win32: "windows" };
 const XRAY_ARCH_TOKENS: Record<string, string> = { arm64: "arm64-v8a", x64: "64", ia32: "32" };
 // The inbound is usually up within a few hundred milliseconds; the budget is for a cold disk.
 const PORT_READY_TIMEOUT_MS = 4_000;
+// An open port counts as the engine's own once it logs its start or, where the level hides that line,
+// once it has survived this long: one that lost the port to another program exits within about 100 ms.
+const ENGINE_SETTLE_MS = 300;
+const ENGINE_STARTED_LOG_TIMEOUT_MS = 1_500;
 const MAX_BIND_ATTEMPTS = 3;
 const MAX_AUTO_RESTARTS = 3;
 const STOP_GRACE_MS = 2_000;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60_000;
 const LOG_TAIL_LIMIT = 8_000;
 const VERSION_PROBE_TIMEOUT_MS = 5_000;
+const DIGEST_TIMEOUT_MS = 30_000;
 
 export type XrayStartRequest = {
   /** The session (profile id) or check that owns the process; one process per owner. */
@@ -74,16 +83,24 @@ export type XrayServiceOptions = {
 type ManagedInstance = {
   ownerId: string;
   port: number;
-  configPath: string;
-  logPath: string;
-  config: XrayConfig;
+  reservedPort?: number;
+  files?: XrayInstanceFileSet;
+  config?: XrayConfig;
   upstream: string;
   preProxy?: string;
   startedAt: string;
   restarts: number;
   child?: ChildProcess;
+  /** Resolves once the current child's output has been read to the end. */
+  outputClosed?: Promise<void>;
   stopping: boolean;
+  stopPromise?: Promise<void>;
+  /** Settles, without rejecting, when the start that created this instance is over. */
+  startSettled?: Promise<void>;
   logTail: string;
+  /** A node of this instance asked for a skipped certificate verification it does not get. */
+  insecureIgnored?: boolean;
+  certificateReported?: boolean;
   onEvent?: XrayStartRequest["onEvent"];
   restartPromise?: Promise<void>;
 };
@@ -100,7 +117,14 @@ export class XrayService {
   private readonly execFileImpl: typeof execFile;
   private readonly platform: NodeJS.Platform;
   private readonly arch: string;
+  /** The current instance per owner. An owner can be replaced while its old instance is still going away, so compare before deleting. */
   private readonly instances = new Map<string, ManagedInstance>();
+  /** Every live process, tracked or not: the exit hook must not miss one that is between owners. */
+  private readonly children = new Set<ChildProcess>();
+  /** Ports of all instances, including one whose engine is down between a crash and its restart. */
+  private readonly reservedPorts = new Set<number>();
+  private readonly files: XrayInstanceFiles;
+  private sweeping?: Promise<void>;
   private operation?: {
     type: XrayEngineOperationType;
     startedAt: string;
@@ -116,6 +140,9 @@ export class XrayService {
   private exitHookInstalled = false;
 
   constructor(private readonly options: XrayServiceOptions) {
+    this.files = new XrayInstanceFiles(path.join(options.dataDir, "xray", "instances"));
+    // Captured here on purpose: launches patch the global fetch to route GitHub through the mirror, and
+    // the digest has to come from GitHub itself.
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.spawnImpl = options.spawnImpl ?? spawn;
     this.execFileImpl = options.execFileImpl ?? execFile;
@@ -261,18 +288,14 @@ export class XrayService {
     await this.runExclusively("install", async (signal) => {
       this.setOperationPhase("checking");
       const release = await this.fetchLatestRelease(signal);
+      const expectedDigest = release.digest ?? await this.fetchOfficialDigest(release.digestUrl, signal);
       this.log("info", `Downloading Xray-core ${release.version} (${assetName})`);
       this.setOperationPhase("downloading");
       const archive = await this.download(release.downloadUrl, signal);
       this.setOperationPhase("verifying");
-      const expectedDigest = await this.fetchDigest(release.digestUrl, signal);
-      if (expectedDigest) {
-        const actual = createHash("sha256").update(archive).digest("hex");
-        if (actual.toLowerCase() !== expectedDigest.toLowerCase()) {
-          throw Object.assign(new Error(`Xray-core 下载包校验失败：SHA-256 不匹配。`), { status: 502, code: "XRAY_CHECKSUM_MISMATCH" });
-        }
-      } else {
-        this.log("warn", "Xray-core digest file unavailable; the archive was installed without a checksum.");
+      const actual = createHash("sha256").update(archive).digest("hex");
+      if (actual !== expectedDigest) {
+        throw Object.assign(new Error(`Xray-core 下载包校验失败：SHA-256 不匹配。`), { status: 502, code: "XRAY_CHECKSUM_MISMATCH" });
       }
       this.setOperationPhase("installing");
       await this.installArchive(archive);
@@ -303,8 +326,59 @@ export class XrayService {
   }
 
   async start(request: XrayStartRequest): Promise<XrayInstanceHandle> {
+    return this.handleFor(await this.startInstance(request));
+  }
+
+  /**
+   * The instance is registered before the first await, so a stop or a newer start for the same owner
+   * always finds it, wherever this one has got to; from then on every step first checks that it has
+   * not been stopped.
+   */
+  private async startInstance(request: XrayStartRequest, options: { temporary?: boolean } = {}): Promise<ManagedInstance> {
     request.signal?.throwIfAborted();
-    if (this.instances.has(request.ownerId)) await this.stop(request.ownerId);
+    const previous = this.instances.get(request.ownerId);
+    const instance: ManagedInstance = {
+      ownerId: request.ownerId,
+      port: 0,
+      upstream: maskUpstream(request.proxy),
+      preProxy: request.preProxy ? maskUpstream(request.preProxy) : undefined,
+      startedAt: new Date().toISOString(),
+      restarts: 0,
+      stopping: false,
+      logTail: "",
+      onEvent: request.onEvent,
+    };
+    this.instances.set(request.ownerId, instance);
+    const cancel = () => void this.stopInstance(instance);
+    request.signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      const starting = (async () => {
+        if (previous) {
+          await this.stopInstance(previous);
+          await previous.startSettled;
+        }
+        await this.launchInstance(instance, request, options);
+      })();
+      instance.startSettled = starting.catch(() => undefined);
+      await starting;
+      return instance;
+    } catch (error) {
+      await this.stopInstance(instance);
+      // The stop may have run before these existed.
+      await instance.files?.dispose();
+      this.releasePort(instance);
+      request.signal?.throwIfAborted();
+      throw error;
+    } finally {
+      request.signal?.removeEventListener("abort", cancel);
+    }
+  }
+
+  private async launchInstance(
+    instance: ManagedInstance,
+    request: XrayStartRequest,
+    options: { temporary?: boolean },
+  ): Promise<void> {
     const binary = await this.resolveBinary();
     if (binary.source === "missing") {
       throw Object.assign(new Error("Xray 引擎未安装；该代理需要 Xray-core 中转，请先在设置中安装 Xray 引擎。"), {
@@ -315,10 +389,21 @@ export class XrayService {
     const settings = await this.options.readSettings();
     const main = xrayOutboundFromProxy(request.proxy, XRAY_MAIN_OUTBOUND_TAG);
     const pre = request.preProxy ? xrayOutboundFromProxy(request.preProxy, XRAY_PRE_OUTBOUND_TAG) : undefined;
-    const upstream = maskUpstream(request.proxy);
-    const preProxy = request.preProxy ? maskUpstream(request.preProxy) : undefined;
-    // A link can parse and still carry something the engine will not honour (allowInsecure, an
-    // unsupported plugin); the session log is where the operator can see that before blaming the node.
+    // The engine would refuse the whole config.
+    for (const node of [main, pre]) {
+      if (!node?.summary.unsupported) continue;
+      throw Object.assign(new Error(`${node === pre ? "前置代理：" : ""}${xrayUnsupportedMessage(node.summary.unsupported)}`), {
+        status: 400,
+        code: "XRAY_NODE_UNSUPPORTED",
+      });
+    }
+    for (const node of [main, pre]) {
+      if (!node?.summary.insecureIgnored) continue;
+      instance.insecureIgnored = true;
+      request.onEvent?.("warn", "Xray 节点参数提示", `${node === pre ? "前置代理：" : ""}${XRAY_INSECURE_IGNORED_MESSAGE}`);
+    }
+    // A link can parse and still carry something the engine will not honour (an unsupported plugin, an
+    // unknown parameter); the session log is where the operator can see that before blaming the node.
     for (const warning of [...main.summary.warnings, ...(pre?.summary.warnings ?? [])]) {
       request.onEvent?.("warn", "Xray 节点参数提示", warning);
     }
@@ -331,64 +416,37 @@ export class XrayService {
         ? deriveUtlsFingerprint(request.preProxy.utlsFingerprint || globalUtls)
         : undefined,
     };
-    const instanceDir = path.join(this.options.dataDir, "xray", "instances", safeFileName(request.ownerId));
-    await fs.mkdir(instanceDir, { recursive: true });
-    const configPath = path.join(instanceDir, "config.json");
-    const logPath = path.join(instanceDir, "xray.log");
-    await fs.writeFile(logPath, "");
-
-    const instance: ManagedInstance = {
-      ownerId: request.ownerId,
-      port: 0,
-      configPath,
-      logPath,
-      config: { log: { loglevel: "warning" }, inbounds: [], outbounds: [], routing: {} },
-      upstream,
-      preProxy,
-      startedAt: new Date().toISOString(),
-      restarts: 0,
-      stopping: false,
-      logTail: "",
-      onEvent: request.onEvent,
-    };
-    this.instances.set(request.ownerId, instance);
-    this.installExitHook();
-
+    await this.sweeping;
+    assertNotStopped(instance);
     try {
+      instance.files = await this.files.open(instance.ownerId, options);
       let lastFailure = "";
       for (let attempt = 1; attempt <= MAX_BIND_ATTEMPTS; attempt += 1) {
-        request.signal?.throwIfAborted();
-        instance.port = await allocateLocalProxyPort();
+        assertNotStopped(instance);
+        this.releasePort(instance);
+        instance.port = instance.reservedPort = await allocateLocalProxyPort({ reserved: this.reservedPorts });
         instance.config = buildXrayConfig({
           localPort: instance.port,
           main: main.outbound,
           pre: pre?.outbound,
           ipStrategy: request.proxy.ipStrategy,
           utlsFingerprint,
-          logLevel: settings.xray.logLevel,
+          // Below "info" the engine keeps a refused certificate to itself, and the check could not name it.
+          logLevel: options.temporary && instance.insecureIgnored && settings.xray.logLevel !== "debug" ? "info" : settings.xray.logLevel,
         });
-        await fs.writeFile(configPath, `${JSON.stringify(instance.config, null, 2)}\n`);
-        request.signal?.throwIfAborted();
-        instance.logTail = "";
-        const child = this.spawnEngine(binary.binaryPath, binary.binaryDir, instance);
-        const ready = await waitForLocalPortReady(instance.port, PORT_READY_TIMEOUT_MS, {
-          stillAlive: () => !request.signal?.aborted && child.exitCode === null && child.signalCode === null,
-        });
-        if (ready && child.exitCode === null && !request.signal?.aborted) {
-          this.attachExitRecovery(instance, child);
+        const result = await this.runEngine(instance, binary);
+        assertNotStopped(instance);
+        if (result.child) {
+          this.attachExitRecovery(instance, result.child);
           request.onEvent?.(
             "info",
             "Xray 引擎已启动",
-            `${preProxy ? `${preProxy} → ` : ""}${upstream} ← socks5://127.0.0.1:${instance.port}`,
+            `${instance.preProxy ? `${instance.preProxy} → ` : ""}${instance.upstream} ← socks5://127.0.0.1:${instance.port}`,
           );
-          return this.handleFor(instance);
+          return;
         }
-        lastFailure = child.exitCode !== null
-          ? `xray exited before the inbound was ready (code ${child.exitCode})`
-          : `local SOCKS port ${instance.port} not ready within ${PORT_READY_TIMEOUT_MS}ms`;
-        await killProcess(child);
-        request.signal?.throwIfAborted();
-        if (attempt < MAX_BIND_ATTEMPTS && isXrayLocalBindFailure(instance.logTail, instance.port)) {
+        lastFailure = result.failure;
+        if (attempt < MAX_BIND_ATTEMPTS && (result.portTaken || isXrayLocalBindFailure(instance.logTail, instance.port))) {
           this.log("warn", `Xray local port ${instance.port} could not be bound; retrying on another port.`);
           await sleep(150);
           continue;
@@ -400,24 +458,87 @@ export class XrayService {
         code: "XRAY_STARTUP_FAILED",
       });
     } catch (error) {
-      this.instances.delete(request.ownerId);
-      if (!request.signal?.aborted) this.lastError = (error as Error).message;
+      if (!instance.stopping) this.lastError = (error as Error).message;
       throw error;
+    }
+  }
+
+  /**
+   * One process on the instance's port, up to the point where the port is known to be its own. A
+   * listener there proves nothing by itself: another program can hold the port, in which case the
+   * engine is about to exit and the browser would be handed to a stranger's proxy.
+   */
+  private async runEngine(
+    instance: ManagedInstance,
+    binary: { binaryPath: string; binaryDir: string },
+  ): Promise<{ child: ChildProcess } | { child?: undefined; failure: string; portTaken?: boolean }> {
+    if (await isLocalPortListening(instance.port)) {
+      return { failure: `local port ${instance.port} is already in use by another program`, portTaken: true };
+    }
+    const files = instance.files!;
+    try {
+      await files.writeConfig(instance.config);
+      if (instance.stopping) return { failure: "stopped" };
+      instance.logTail = "";
+      const child = this.spawnEngine(binary.binaryPath, binary.binaryDir, instance, files);
+      const alive = () => !instance.stopping && child.exitCode === null && child.signalCode === null;
+      if (await waitForLocalPortReady(instance.port, PORT_READY_TIMEOUT_MS, { stillAlive: alive })) {
+        const loglevel = instance.config?.log.loglevel;
+        const settled = Date.now() + (loglevel === "none" || loglevel === "error" ? ENGINE_SETTLE_MS : ENGINE_STARTED_LOG_TIMEOUT_MS);
+        while (alive() && Date.now() < settled && !/\bXray \S+ started\b/.test(instance.logTail)) await sleep(20);
+        if (alive()) return { child };
+      }
+      const failure = child.exitCode !== null
+        ? `xray exited before the inbound was ready (code ${child.exitCode})`
+        : `local SOCKS port ${instance.port} not ready within ${PORT_READY_TIMEOUT_MS}ms`;
+      await killProcess(child);
+      // The reason is in the last lines, which can arrive after the exit itself.
+      await Promise.race([instance.outputClosed, sleep(300)]);
+      return { failure };
+    } finally {
+      // The engine reads its config once, at start; the credentials do not stay behind.
+      await files.removeConfig();
     }
   }
 
   async stop(ownerId: string): Promise<void> {
     const instance = this.instances.get(ownerId);
-    if (!instance) return;
+    if (instance) await this.stopInstance(instance);
+  }
+
+  private stopInstance(instance: ManagedInstance): Promise<void> {
     instance.stopping = true;
-    this.instances.delete(ownerId);
-    await instance.restartPromise?.catch(() => undefined);
-    if (instance.child) await killProcess(instance.child);
-    instance.child = undefined;
+    if (this.instances.get(instance.ownerId) === instance) this.instances.delete(instance.ownerId);
+    instance.stopPromise ??= (async () => {
+      await instance.restartPromise?.catch(() => undefined);
+      if (instance.child) await killProcess(instance.child);
+      instance.child = undefined;
+      this.releasePort(instance);
+      await instance.files?.dispose();
+    })();
+    return instance.stopPromise;
+  }
+
+  private releasePort(instance: ManagedInstance): void {
+    if (instance.reservedPort !== undefined) this.reservedPorts.delete(instance.reservedPort);
+    instance.reservedPort = undefined;
+  }
+
+  /** What a finished engine left on disk for this owner; a running one is left alone. */
+  async removeInstanceData(ownerId: string): Promise<void> {
+    if (!this.instances.has(ownerId)) await this.files.remove(ownerId);
+  }
+
+  /** Clears what earlier runs left behind. Engines started meanwhile wait for it. */
+  sweepInstanceData(): Promise<void> {
+    this.sweeping ??= this.files.sweep(this.instances.keys()).finally(() => {
+      this.sweeping = undefined;
+    });
+    return this.sweeping;
   }
 
   async stopAll(): Promise<void> {
-    await Promise.all([...this.instances.keys()].map((ownerId) => this.stop(ownerId)));
+    await Promise.all([...this.instances.values()].map((instance) => this.stopInstance(instance)));
   }
 
   /**
@@ -431,19 +552,20 @@ export class XrayService {
     work: (localProxyUrl: string) => Promise<T>,
   ): Promise<T> {
     const ownerId = `check:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const handle = await this.start({ ...request, ownerId });
+    const instance = await this.startInstance({ ...request, ownerId }, { temporary: true });
     try {
       request.signal?.throwIfAborted();
-      return await work(handle.localProxyUrl);
+      return await work(this.handleFor(instance).localProxyUrl);
     } catch (error) {
       request.signal?.throwIfAborted();
-      const hint = engineLogHint(this.instances.get(ownerId)?.logTail ?? "");
+      const hint = engineLogHint(instance.logTail);
       if (hint && error instanceof Error && !error.message.includes(hint)) {
         error.message = `${error.message} Xray：${hint}`;
       }
+      if (error instanceof Error && certificateRefused(instance)) error.message = `${error.message} ${XRAY_CERTIFICATE_FAILURE_MESSAGE}`;
       throw error;
     } finally {
-      await handle.stop();
+      await this.stopInstance(instance);
     }
   }
 
@@ -457,26 +579,37 @@ export class XrayService {
       localProxyUrl: `socks5://127.0.0.1:${instance.port}`,
       upstream: instance.upstream,
       preProxy: instance.preProxy,
-      stop: () => this.stop(instance.ownerId),
+      stop: () => this.stopInstance(instance),
     };
   }
 
-  private spawnEngine(binaryPath: string, binaryDir: string, instance: ManagedInstance): ChildProcess {
-    const child = this.spawnImpl(binaryPath, ["run", "-c", instance.configPath], {
+  private spawnEngine(binaryPath: string, binaryDir: string, instance: ManagedInstance, files: XrayInstanceFileSet): ChildProcess {
+    const child = this.spawnImpl(binaryPath, ["run", "-c", files.configPath], {
       cwd: binaryDir,
       env: { ...process.env, XRAY_LOCATION_ASSET: binaryDir },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
     instance.child = child;
+    this.installExitHook();
+    this.children.add(child);
+    child.once("exit", () => this.children.delete(child));
+    instance.outputClosed = new Promise((resolve) => child.once("close", () => resolve()));
     const collect = (chunk: Buffer | string) => {
       const text = chunk.toString();
-      instance.logTail = `${instance.logTail}${text}`.slice(-LOG_TAIL_LIMIT);
-      void fs.appendFile(instance.logPath, text).catch(() => undefined);
+      if (instance.child === child) {
+        instance.logTail = `${instance.logTail}${text}`.slice(-LOG_TAIL_LIMIT);
+        if (!instance.certificateReported && certificateRefused(instance)) {
+          instance.certificateReported = true;
+          instance.onEvent?.("warn", "Xray 节点证书校验失败", XRAY_CERTIFICATE_FAILURE_MESSAGE);
+        }
+      }
+      files.appendLog(text);
     };
     child.stdout?.on("data", collect);
     child.stderr?.on("data", collect);
     child.once("error", (error) => {
+      if (child.pid === undefined) this.children.delete(child);
       instance.logTail = `${instance.logTail}\n[spawn error] ${error.message}`.slice(-LOG_TAIL_LIMIT);
     });
     return child;
@@ -484,7 +617,7 @@ export class XrayService {
 
   private attachExitRecovery(instance: ManagedInstance, child: ChildProcess): void {
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (instance.stopping || instance.child !== child || this.instances.get(instance.ownerId) !== instance) return;
+      if (instance.stopping || instance.child !== child) return;
       instance.child = undefined;
       const reason = `code=${code ?? "none"} signal=${signal ?? "none"}`;
       instance.onEvent?.("warn", "Xray 引擎进程退出", reason);
@@ -511,30 +644,27 @@ export class XrayService {
       return;
     }
     await sleep(500);
-    if (instance.stopping || this.instances.get(instance.ownerId) !== instance) return;
+    if (instance.stopping) return;
     const binary = await this.resolveBinary();
     if (binary.source === "missing") {
       instance.onEvent?.("error", "Xray 引擎无法重启", "二进制文件已不存在。");
       return;
     }
     instance.restarts += 1;
-    instance.logTail = "";
-    const child = this.spawnEngine(binary.binaryPath, binary.binaryDir, instance);
-    const ready = await waitForLocalPortReady(instance.port, PORT_READY_TIMEOUT_MS, {
-      stillAlive: () => child.exitCode === null && child.signalCode === null,
-    });
-    if (instance.stopping || this.instances.get(instance.ownerId) !== instance) {
-      await killProcess(child);
+    // Nobody awaits a restart, so a config that cannot be written has to end up in the session log.
+    const result = await this.runEngine(instance, binary)
+      .catch((error: unknown) => ({ child: undefined, failure: (error as Error).message }));
+    if (instance.stopping) {
+      if (result.child) await killProcess(result.child);
       return;
     }
-    if (ready && child.exitCode === null) {
-      this.attachExitRecovery(instance, child);
+    if (result.child) {
+      this.attachExitRecovery(instance, result.child);
       instance.onEvent?.("info", "Xray 引擎已恢复", `第 ${instance.restarts} 次重启（${reason}），端口 ${instance.port} 保持不变。`);
       return;
     }
-    await killProcess(child);
-    instance.onEvent?.("error", "Xray 引擎重启失败", `${reason}${logSummary(instance.logTail)}`);
-    if (instance.restarts < MAX_AUTO_RESTARTS) await this.restart(instance, reason);
+    instance.onEvent?.("error", "Xray 引擎重启失败", `${result.failure}${logSummary(instance.logTail)}`);
+    await this.restart(instance, reason);
   }
 
   private async runExclusively<T>(type: XrayEngineOperationType, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -573,7 +703,13 @@ export class XrayService {
     this.operation.phase = phase;
   }
 
-  private async fetchLatestRelease(signal: AbortSignal): Promise<{ version: string; downloadUrl: string; digestUrl: string }> {
+  /**
+   * `digest` is set only when GitHub itself answered: the mirror that may stand in for the API also
+   * serves the archive, and cannot vouch for it.
+   */
+  private async fetchLatestRelease(
+    signal: AbortSignal,
+  ): Promise<{ version: string; downloadUrl: string; digestUrl: string; digest?: string }> {
     const assetName = this.releaseAssetName();
     if (!assetName) {
       throw Object.assign(new Error(`Xray-core 没有适用于 ${this.platform}-${this.arch} 的发行包。`), {
@@ -591,14 +727,16 @@ export class XrayService {
           signal,
         });
         if (!response.ok) throw new Error(`GitHub API returned HTTP ${response.status}`);
-        const release = await response.json() as { tag_name?: unknown };
+        const release = await response.json() as { tag_name?: unknown; assets?: unknown };
         const tag = typeof release.tag_name === "string" ? release.tag_name.trim() : "";
-        if (!/^v?\d+\.\d+\.\d+/.test(tag)) throw new Error("GitHub release response has no usable tag_name");
+        // Anchored: the tag becomes part of the URL the digest is read from, and it can come from a mirror.
+        if (!/^v?\d+\.\d+\.\d+(?:[-+.][0-9A-Za-z]+)*$/.test(tag)) throw new Error("GitHub release response has no usable tag_name");
         const downloadUrl = `${XRAY_CORE_GITHUB_RELEASE_BASE_URL}/${tag}/${assetName}`;
         return {
           version: tag.replace(/^v/, ""),
           downloadUrl: rewriteGithubDownloadUrl(downloadUrl, prefix)?.rewrittenUrl ?? downloadUrl,
-          digestUrl: rewriteGithubDownloadUrl(`${downloadUrl}.dgst`, prefix)?.rewrittenUrl ?? `${downloadUrl}.dgst`,
+          digestUrl: `${downloadUrl}.dgst`,
+          digest: url === XRAY_RELEASES_API_URL ? releaseAssetDigest(release.assets, assetName) : undefined,
         };
       } catch (error) {
         lastError = error;
@@ -648,14 +786,28 @@ export class XrayService {
     this.operation.totalBytes = totalBytes;
   }
 
-  private async fetchDigest(url: string, signal: AbortSignal): Promise<string | undefined> {
+  /** The release's own `.dgst` file, read from GitHub and never through the mirror. */
+  private async fetchOfficialDigest(url: string, signal: AbortSignal): Promise<string> {
+    let detail: string;
     try {
-      const response = await this.fetchImpl(url, { headers: { "user-agent": "CBPanel Xray Engine" }, signal });
-      if (!response.ok) return undefined;
-      return parseSha256Digest(await response.text());
-    } catch {
-      return undefined;
+      const response = await this.fetchImpl(url, {
+        headers: { "user-agent": "CBPanel Xray Engine" },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(DIGEST_TIMEOUT_MS)]),
+      });
+      const digest = response.ok ? parseSha256Digest(await response.text()) : undefined;
+      if (digest) return digest.toLowerCase();
+      detail = response.ok ? "校验文件中没有 SHA-256" : `HTTP ${response.status}`;
+    } catch (error) {
+      signal.throwIfAborted();
+      detail = (error as Error).message;
     }
+    throw Object.assign(
+      new Error(
+        `无法从 GitHub 官方获取 Xray-core 的 SHA-256 校验值（${detail}），已取消安装：加速镜像提供的校验值不可信。`
+        + "请在能直连 api.github.com 或 github.com 时重试，或自行下载 Xray-core 后在设置中填写自定义 xray 路径。",
+      ),
+      { status: 502, code: "XRAY_DIGEST_UNAVAILABLE" },
+    );
   }
 
   private async installArchive(archive: Buffer): Promise<void> {
@@ -729,10 +881,9 @@ export class XrayService {
     // A hard exit of the panel must not leave engines listening on loopback ports for ever; this is
     // the one thing that still runs when stopAll() never got the chance to.
     process.once("exit", () => {
-      for (const instance of this.instances.values()) {
-        instance.stopping = true;
+      for (const child of this.children) {
         try {
-          instance.child?.kill();
+          child.kill();
         } catch {
           // Already gone.
         }
@@ -770,6 +921,24 @@ export function parseSha256Digest(text: string): string | undefined {
   return match ? match[1] : undefined;
 }
 
+/** The `sha256:<hex>` GitHub's API reports for one asset of a release. */
+function releaseAssetDigest(assets: unknown, assetName: string): string | undefined {
+  if (!Array.isArray(assets)) return undefined;
+  const asset = (assets as Array<{ name?: unknown; digest?: unknown } | null>).find((item) => item?.name === assetName);
+  const match = typeof asset?.digest === "string" ? asset.digest.match(/^sha256:([0-9a-f]{64})$/i) : null;
+  return match?.[1].toLowerCase();
+}
+
+function assertNotStopped(instance: ManagedInstance): void {
+  if (!instance.stopping) return;
+  throw Object.assign(new Error("Xray 引擎启动已取消。"), { status: 409, code: "XRAY_START_CANCELLED" });
+}
+
+/** The engine refused a certificate that its node asked not to have verified. */
+function certificateRefused(instance: ManagedInstance): boolean {
+  return instance.insecureIgnored === true && /x509:|failed to verify certificate|peer cert is invalid/i.test(instance.logTail);
+}
+
 function maskUpstream(proxy: ProxySettings): string {
   if (proxy.scheme === "xray") return maskXrayShareLink(proxy.shareLink) || "xray://?";
   return `${proxy.scheme}://${proxy.host}:${proxy.port}`;
@@ -798,10 +967,6 @@ function logSummary(logTail: string): string {
   const detail = marker?.replace(/^Failed to start: main: failed to load config files: \[.*?\] > /, "")
     ?? lines.slice(-3).join(" | ");
   return `；引擎日志：${detail.length > 600 ? `…${detail.slice(-599)}` : detail}`;
-}
-
-function safeFileName(value: string): string {
-  return value.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "instance";
 }
 
 async function fileExists(filePath: string): Promise<boolean> {

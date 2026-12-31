@@ -90,10 +90,15 @@ function githubFixture({ existingDraft = false, existingPublished = false, failU
     const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : undefined;
     requests.push({ url, method, body });
     const missingResponse = () => new Response(null, { status: 404 });
+    if (endpoint === "/releases" && method === "GET") {
+      const page = Number(new URL(url).searchParams.get("page"));
+      return Response.json([...releases.values()].slice((page - 1) * 100, page * 100));
+    }
     if (endpoint === "/releases" && method === "POST") return Response.json(release(nextId++, String(body?.tag_name), Boolean(body?.draft)));
     const tagged = endpoint.match(/^\/releases\/tags\/(.+)$/)?.[1];
     if (tagged && method === "GET") {
-      const found = [...releases.values()].find((item) => item.tag_name === tagged);
+      // GitHub answers this endpoint for published releases only.
+      const found = [...releases.values()].find((item) => item.tag_name === tagged && !item.draft);
       return found ? Response.json(found) : missingResponse();
     }
     const assetRelease = endpoint.match(/^\/releases\/(\d+)\/assets$/)?.[1];
@@ -202,4 +207,26 @@ test("retrying a failed upload reuses the draft and clears partial assets across
   assert.equal(api.requests.filter((item) => item.method === "DELETE" && item.url.includes("/releases/assets/")).length, 101);
   assert.deepEqual(api.assets.get(42)?.map((entry) => entry.name), ["CBPanel-win-portable.zip", "app-update-manifest.json"]);
   assert.equal([...api.releases.values()][0].draft, false);
+}));
+
+test("a second attempt after a failed upload leaves one release behind", async () => fixture(async (directory) => {
+  await asset(directory, "CBPanel-win-portable.zip");
+  const api = githubFixture();
+  // The draft must be found beyond the first page of releases as well.
+  for (let id = 1; id <= 100; id += 1) {
+    api.releases.set(id, { id, tag_name: `v0.0.${id}`, draft: false, upload_url: "" });
+  }
+  let uploads = 0;
+  const failSecondUpload: typeof fetch = async (input, init) => {
+    if (String(input).startsWith("https://uploads.github.com") && ++uploads === 2) return new Response("upload failed", { status: 503 });
+    return api.fetchImpl(input, init);
+  };
+  await assert.rejects(publishRelease({ ...metadata, directory, token: "fixture-token", fetchImpl: failSecondUpload }), /HTTP 503/);
+
+  await publishRelease({ ...metadata, directory, token: "fixture-token", fetchImpl: api.fetchImpl });
+
+  const tagged = [...api.releases.values()].filter((item) => item.tag_name === "v1.2.3");
+  assert.equal(tagged.length, 1);
+  assert.equal(tagged[0].draft, false);
+  assert.equal(api.assets.get(tagged[0].id)?.length, 2);
 }));

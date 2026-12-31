@@ -7,6 +7,7 @@ import { translate, type TranslationKey } from "../../i18n";
 import { defaultProfile } from "../../shared/profile";
 import { TooltipProvider } from "../ui/tooltip";
 import { ProfileEditorDrawer } from "./ProfileEditorDrawer";
+import { proxyUrlKey } from "./proxyEditorState";
 
 test("the drawer renders disabled Stopping instead of Launch while Stop is pending", () => {
   const html = renderDrawer({ canStop: true, stopPending: true });
@@ -24,7 +25,35 @@ test("the drawer offers Stop for a locally pending launch before server state ar
   assert.equal(html.includes("class=\"command success\""), false);
 });
 
-function renderDrawer(lifecycle: { canStop: boolean; stopPending: boolean }): string {
+test("an unreadable proxy URL blocks Save, Preflight and Launch on every tab, and says why", () => {
+  const base = defaultProfile({ id: "profile-proxy-block-test" });
+  const draft = { ...base, proxy: { ...base.proxy, enabled: true, raw: "http://10.0.0.2:8080", host: "10.0.0.2", port: "8080" } };
+  const proxyUrlInput = { key: proxyUrlKey(draft), text: "1.2.3.4:8080:user" };
+
+  for (const activeTab of ["runtime", "proxy"] as const) {
+    const html = renderDrawer({ canStop: false, stopPending: false }, { activeTab, draft, proxyUrlInput });
+    for (const label of ["actions.save", "actions.preflight", "actions.launch"] as const) {
+      assert.match(commandTag(html, label), /disabled=""/, `${label} on ${activeTab}`);
+    }
+    assert.match(html, activeTab === "proxy" ? /class="field-error"/ : /class="inline-error" role="alert"/);
+  }
+
+  const switchedOff = { ...draft, proxy: { ...draft.proxy, enabled: false } };
+  const html = renderDrawer({ canStop: false, stopPending: false }, { draft: switchedOff, proxyUrlInput });
+  assert.doesNotMatch(commandTag(html, "actions.save"), /disabled=""/);
+});
+
+/** The opening tag of the drawer command carrying `label`. */
+function commandTag(html: string, label: TranslationKey): string {
+  const button = html.split("<button").find((part) => part.includes(`</svg>${t(label)}</button>`));
+  assert.ok(button, `${label} is rendered`);
+  return button.slice(0, button.indexOf(">"));
+}
+
+function renderDrawer(
+  lifecycle: { canStop: boolean; stopPending: boolean },
+  overrides: Partial<Parameters<typeof ProfileEditorDrawer>[0]> = {},
+): string {
   const ignore = () => undefined;
   const props: Parameters<typeof ProfileEditorDrawer>[0] = {
     activeTab: "runtime",
@@ -52,6 +81,7 @@ function renderDrawer(lifecycle: { canStop: boolean; stopPending: boolean }): st
     proxies: [],
     proxyCheck: "",
     proxyLibraryDraftIds: {},
+    proxyUrlInput: null,
     resolveProxyGeoip: async () => undefined,
     rotateIdentity: ignore,
     saveDraft: async () => null,
@@ -61,11 +91,13 @@ function renderDrawer(lifecycle: { canStop: boolean; stopPending: boolean }): st
     setDraftExtensionBinding: async () => undefined,
     setDraftProxyLibraryId: ignore,
     setDraftProxyLocal: ignore,
+    setProxyUrlInput: ignore,
     shareConfigToClipboard: async () => undefined,
     stopPending: lifecycle.stopPending,
     stopProfile: async () => undefined,
       t,
     tags: [],
+    ...overrides,
   };
   return renderToStaticMarkup(
     React.createElement(

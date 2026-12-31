@@ -26,6 +26,7 @@ import {
   buildProxyUrl,
   maskProxyUrlForDisplay,
 } from "../../shared/profile";
+import { pendingProxyRemoval, proxyRemovalText } from "../../shared/proxyRemoval";
 import { DEFAULT_PROFILE_COLUMNS, type AppSettings, type AppSettingsPatch, type ProfileColumnConfig } from "../../shared/settings";
 import {
   buildNetworkCheckSuccessParts,
@@ -486,9 +487,32 @@ function UpdatedAtCell({ value }: { value: string }) {
   );
 }
 
+/** Why an environment that is meant to use a proxy has no usable one. It does not launch, so it is not "direct". */
+function blockedProxyLabel(profile: BrowserProfile): "table.proxyRemoved" | "table.proxyDisabled" | "table.proxyIncomplete" | undefined {
+  if (!profile.proxy.enabled || buildProxyUrl(profile.proxy)) return undefined;
+  const removal = pendingProxyRemoval(profile.proxy);
+  if (!removal) return "table.proxyIncomplete";
+  return removal.disabled ? "table.proxyDisabled" : "table.proxyRemoved";
+}
+
 /** The environment's proxy as a protocol badge, the library entry's health and its name (or the masked address). */
-function ProxyCell({ profile, proxy, t }: { profile: BrowserProfile; proxy?: ProxyEntity; t: (key: TranslationKey) => string }) {
+function ProxyCell({ profile, proxy, t }: {
+  profile: BrowserProfile;
+  proxy?: ProxyEntity;
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string;
+}) {
   const url = buildProxyUrl(profile.proxy);
+  const blocked = blockedProxyLabel(profile);
+  if (blocked) {
+    const removal = pendingProxyRemoval(profile.proxy);
+    const text = removal && proxyRemovalText(removal);
+    return (
+      <span className="proxy-cell blocked" title={text ? t(text.key, text.params) : t(blocked)}>
+        <CircleAlert size={13} aria-hidden="true" />
+        {t(blocked)}
+      </span>
+    );
+  }
   if (!url) {
     return (
       <span className="proxy-cell direct" title={t("table.directConnection")}>
@@ -579,6 +603,8 @@ function exitCellInfo(
   locale: Locale,
 ): { primary: string; secondary: string; tone: "direct" | "ok" | "failed" | "unchecked" } {
   const proxy = buildProxyUrl(profile.proxy);
+  const blocked = blockedProxyLabel(profile);
+  if (blocked) return { primary: t(blocked), secondary: "-", tone: "failed" };
   if (!proxy) {
     return { primary: t("table.directConnection"), secondary: "-", tone: "direct" };
   }
@@ -612,6 +638,8 @@ function exitCellTitle(
   t: (key: TranslationKey) => string,
   locale: Locale,
 ): string {
+  const blocked = blockedProxyLabel(profile);
+  if (blocked) return t(blocked);
   const proxy = buildProxyUrl(profile.proxy);
   const parts = proxy
     ? [

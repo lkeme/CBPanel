@@ -48,21 +48,22 @@ function voiceIdentity(voice: VoiceLike): string {
  * result.
  *
  * Keep-only by construction: the returned array holds input entries and nothing else. Very short
- * lists pass through untouched, the engine default and the voices whose `lang` matches exactly are
- * always kept, and the rest are ranked by `hash(seed, identity)` down to a seeded 70-85% of the host
+ * lists pass through untouched, the engine default and the voices whose `lang` is one of the declared
+ * languages are always kept, and the rest are ranked by `hash(seed, identity)` down to a seeded 70-85% of the host
  * list.
  */
 function selectVoicesCore(voices: readonly VoiceLike[], seed: number, language: string): VoiceLike[] {
   const total = voices.length;
   if (total <= 3) return voices.slice();
 
-  const target = language.trim().toLowerCase();
+  // The locale field also accepts a list such as "en-US,zh-CN"; every language in it is declared.
+  const targets = language.split(",").map((entry) => entry.trim().toLowerCase()).filter((entry) => entry.length > 0);
   const selected = new Array<boolean>(total).fill(false);
   const scores = new Array<number>(total).fill(0);
   let mandatory = 0;
   for (let index = 0; index < total; index += 1) {
     const voice = voices[index];
-    const matchesLanguage = target.length > 0 && (voice.lang ?? "").trim().toLowerCase() === target;
+    const matchesLanguage = targets.includes((voice.lang ?? "").trim().toLowerCase());
     if (voice.default === true || matchesLanguage) {
       selected[index] = true;
       mandatory += 1;
@@ -111,12 +112,12 @@ export function selectStableVoices<T extends VoiceLike>(
 }
 
 /**
- * The instance seed: the profile's fingerprint seed when set, else a stable digest of its id — an
- * environment without an explicit seed still gets the same list every launch. The prefixes keep a
- * profile whose id happens to equal another profile's fingerprint seed from colliding with it.
+ * The instance seed, derived from the identity the browser launches with, so the list changes when that
+ * identity does. Without a known one it is a digest of the profile id, which no reset can change. The
+ * prefixes keep a profile whose id happens to equal another profile's identity from colliding with it.
  */
-export function voicesSeed(seed: string, profileId: string): number {
-  const trimmed = seed.trim();
+export function voicesSeed(identity: string, profileId: string): number {
+  const trimmed = identity.trim();
   return hashVoicesText(trimmed ? `seed:${trimmed}` : `profile:${profileId}`);
 }
 
@@ -144,7 +145,10 @@ function voicesAlgorithmSource(): string {
  *
  * The script embeds the very functions `selectStableVoices` runs (through `toString()`), installs the
  * replacement with the original property descriptor, and proxies `Function.prototype.toString` so the
- * replaced method reports itself as native while every other function keeps its real source. Both
+ * replaced method reports itself as native while every other function keeps its real source. That holds
+ * inside one realm only: `Function.prototype.toString` of a same-origin iframe prints the replacement's
+ * source, and an illegal receiver leaves an extra frame in the error stack. Page script cannot close
+ * either gap, which is why the feature is opt-in. Both
  * modifications are installed as one unit and rolled back with the captured descriptors when either
  * fails, so a partial install leaves no trace. It bails out when the page has no `SpeechSynthesis`,
  * and swallows every failure: shaping must never break the page it runs in.
@@ -189,7 +193,7 @@ ${voicesAlgorithmSource()}
       }
     }.getVoices;
 
-    // The page must not be able to tell the method was replaced: register the hooked method's native
+    // Within this realm the method must not look replaced: register the hooked method's native
     // text, proxy the real Function.prototype.toString so every unregistered call still forwards to it,
     // and register the proxy itself so it reports as native too.
     var descriptor = Object.getOwnPropertyDescriptor(prototype, "getVoices");

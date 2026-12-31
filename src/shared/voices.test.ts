@@ -92,6 +92,14 @@ test("voices matching the requested language are mandatory keeps, case-insensiti
   }
 });
 
+test("every language of a comma-separated locale is a mandatory keep", () => {
+  const declared = HOST_VOICES.filter((voice) => voice.lang === "zh-CN" || voice.lang === "en-US");
+  for (let seed = 0; seed < 200; seed += 1) {
+    const kept = selectStableVoices(HOST_VOICES, seed, "en-US, zh-CN");
+    for (const voice of declared) assert.ok(kept.includes(voice), `seed=${seed} dropped ${voice.name}`);
+  }
+});
+
 test("an empty language keeps no language preference", () => {
   const zhVoices = HOST_VOICES.filter((voice) => voice.lang === "zh-CN");
   const droppedSomewhere = Array.from({ length: 50 }, (_, seed) => seed).some((seed) => {
@@ -100,7 +108,7 @@ test("an empty language keeps no language preference", () => {
   });
   assert.ok(droppedSomewhere, "with no locale the shaping must be free to drop foreign-language voices");
 
-  // The empty target must not equal a voice's empty lang either: without the `target.length > 0` guard
+  // The empty target must not equal a voice's empty lang either: without the empty-entry filter
   // every lang-less voice would become a mandatory keep, which this fixture is the only one to expose.
   const languageLess = HOST_VOICES.map((voice) => ({ ...voice, lang: "" }));
   const anyDropped = Array.from({ length: 200 }, (_, seed) => seed).some(
@@ -403,19 +411,32 @@ test("a rolled-back hook leaves no own property on an interface that inherited g
   assert.equal(vm.runInContext("SpeechSynthesis.prototype.getVoices === SpeechSynthesisBase.prototype.getVoices", sandbox), true);
 });
 
-test("profiles default to voices shaping on, and a stored row without the field lands on the default", () => {
-  assert.equal(defaultProfile().runtime.voices, true);
+test("another realm can read the hook, so profiles leave voices shaping off by default", () => {
+  // The masking only exists in the realm that installed it. If this ever reports native code, the
+  // default and the help text of the toggle can be reconsidered.
+  const page = createVoicesPage(HOST_VOICES);
+  page.evaluate(buildVoicesScript(7, ""));
+  const getVoices = page.evaluate("SpeechSynthesis.prototype.getVoices");
+  const otherRealm = vm.runInContext("Function.prototype.toString", vm.createContext({})) as () => string;
+  assert.match(Reflect.apply(otherRealm, getVoices, []), /originalGetVoices/);
 
-  const legacyRuntime: Record<string, unknown> = { ...defaultProfile().runtime };
-  delete legacyRuntime.voices;
-  const legacy = { ...defaultProfile(), runtime: legacyRuntime } as unknown as BrowserProfile;
-  assert.equal(normalizeProfile(legacy).runtime.voices, true);
+  assert.equal(defaultProfile().runtime.voiceSubset, false);
+});
 
-  const off = defaultProfile({ runtime: { ...defaultProfile().runtime, voices: false } });
-  assert.equal(off.runtime.voices, false);
-  assert.equal(mergeProfile(off, { name: "Renamed" }).runtime.voices, false);
+test("the voices toggle is kept once chosen, and a value saved while it defaulted to on is not", () => {
+  const on = defaultProfile({ runtime: { ...defaultProfile().runtime, voiceSubset: true } });
+  assert.equal(normalizeProfile(on).runtime.voiceSubset, true);
+  assert.equal(mergeProfile(on, { name: "Renamed" }).runtime.voiceSubset, true);
+
+  // 1.0.24 wrote `voices: true` into every profile, chosen or not.
+  for (const voices of [true, false]) {
+    const { voiceSubset: _absent, ...runtime } = defaultProfile().runtime;
+    const legacy = normalizeProfile({ ...defaultProfile(), runtime: { ...runtime, voices } } as unknown as BrowserProfile);
+    assert.equal(legacy.runtime.voiceSubset, false);
+    assert.equal(Object.hasOwn(legacy.runtime, "voices"), false);
+  }
 
   const tampered = defaultProfile();
-  (tampered.runtime as { voices: unknown }).voices = "off";
-  assert.equal(normalizeProfile(tampered).runtime.voices, true);
+  (tampered.runtime as { voiceSubset: unknown }).voiceSubset = "on";
+  assert.equal(normalizeProfile(tampered).runtime.voiceSubset, false);
 });

@@ -164,6 +164,24 @@ function scenarios(): Scenario[] {
       environment: { binaryInstalled: true },
     },
     {
+      label: "xray node the engine cannot run",
+      profile: base({ proxy: xrayProxy("trojan://p@h.example.com:443?type=quic") }),
+      environment: { binaryInstalled: true, xrayEngine: { installed: true, version: "26.12.22", binaryPath: "/x/xray" } },
+    },
+    {
+      label: "xray node that asks to skip certificate verification",
+      profile: base({ proxy: xrayProxy("trojan://p@h.example.com:443?allowInsecure=1") }),
+      environment: { binaryInstalled: true, xrayEngine: { installed: true, version: "26.12.22", binaryPath: "/x/xray" } },
+    },
+    {
+      label: "front proxy that asks to skip certificate verification",
+      profile: base({ proxy: { ...plainProxy(), preProxyId: "proxy-front" } }),
+      environment: {
+        binaryInstalled: true,
+        xrayEngine: { installed: true, version: "26.12.22", binaryPath: "/x/xray", preProxy: { id: "proxy-front", name: "Front", ok: true, insecureIgnored: true } },
+      },
+    },
+    {
       label: "plain proxy without an exit check",
       profile: base({ proxy: plainProxy() }),
       environment: { binaryInstalled: true },

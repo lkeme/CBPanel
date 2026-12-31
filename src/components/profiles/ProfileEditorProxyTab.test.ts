@@ -66,6 +66,17 @@ test("the proxy URL field renders the stored raw value verbatim", () => {
   assert.match(html, new RegExp(`value="${escapeRegExp(raw)}"`));
 });
 
+test("a removed proxy is explained in the tab, with a way to choose a direct connection", () => {
+  const base = defaultProfile().proxy;
+  const removed = { proxyName: "Node A", subscriptionName: "Provider", removedAt: "" };
+  const html = renderProxyTab(defaultProfile({ proxy: { ...base, enabled: true, removed } }));
+  assert.ok(html.includes(t("proxy.removed.bySubscription", { proxy: "Node A", subscription: "Provider" })));
+  assert.ok(html.includes(t("proxy.removed.useDirect")));
+
+  const replaced = renderProxyTab(defaultProfile({ proxy: { ...base, enabled: true, removed, host: "h.example", port: "1" } }));
+  assert.equal(replaced.includes(t("proxy.removed.useDirect")), false);
+});
+
 function renderProxyTab(draft: BrowserProfile): string {
   const ignore = () => undefined;
   return renderToStaticMarkup(
@@ -84,11 +95,13 @@ function renderProxyTab(draft: BrowserProfile): string {
         proxies: [],
         proxyCheck: "",
         proxyLibraryDraftIds: {},
+        proxyUrlInput: null,
         resolveProxyGeoip: async () => undefined,
         saveDraftProxyToLibrary: async () => undefined,
         setDraft: ignore,
         setDraftProxyLibraryId: ignore,
         setDraftProxyLocal: ignore,
+        setProxyUrlInput: ignore,
         t,
       }),
     ),

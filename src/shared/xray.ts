@@ -9,8 +9,10 @@
  * server/services/xrayService.ts.
  *
  * Adapted from GeekezBrowser's utils.js, rewritten with types, stricter validation and the
- * transports/securities Xray-core supports today (REALITY, XHTTP, gRPC, mKCP, WebSocket, H2,
- * HTTPUpgrade, QUIC).
+ * transports/securities Xray-core supports today (REALITY, XHTTP, gRPC, mKCP, WebSocket,
+ * HTTPUpgrade). Links that need a transport Xray-core has removed (H2, QUIC) still parse, so stored
+ * entries keep loading, but carry `summary.unsupported` and are never started. `allowInsecure` is gone
+ * too, but a node that asks for it runs with normal certificate verification and `summary.insecureIgnored`.
  */
 
 export type XrayProtocol = "vmess" | "vless" | "trojan" | "shadowsocks" | "hysteria" | "socks" | "http";
@@ -69,10 +71,13 @@ export interface XrayTlsSettings {
   serverName?: string;
   fingerprint?: string;
   alpn?: string[];
-  /** Deprecated by Xray-core but still honoured: skip certificate verification (`insecure=1`). */
-  allowInsecure?: boolean;
-  /** Comma-separated hexadecimal SHA-256 certificate fingerprints (`pinSHA256`). */
+  /**
+   * Comma-separated hexadecimal SHA-256 certificate fingerprints (`pcs`, `pinSHA256`). With
+   * `verifyPeerCertByName` this replaces `allowInsecure`, which Xray-core refuses to load.
+   */
   pinnedPeerCertSha256?: string;
+  /** Comma-separated names the certificate is verified against instead of the SNI (`vcn`). */
+  verifyPeerCertByName?: string;
   /** Base64 ECH config list (`ech`). */
   echConfigList?: string;
 }
@@ -84,6 +89,8 @@ export interface XrayRealitySettings {
   publicKey: string;
   shortId: string;
   spiderX: string;
+  /** ML-DSA-65 verification key (`pqv`). */
+  mldsa65Verify?: string;
 }
 
 /** Hysteria2 runs over QUIC and carries its own settings in the stream, not in the outbound. */
@@ -93,7 +100,7 @@ export interface XrayHysteriaSettings {
   udpIdleTimeout?: number;
 }
 
-/** FinalMask layers that Hysteria2 links need: Salamander obfuscation and QUIC tuning. */
+/** FinalMask layers: Salamander obfuscation, port hopping and QUIC tuning for Hysteria2, header and seed for mKCP. */
 export interface XrayFinalMask {
   udp?: Array<{ type: string; settings: Record<string, unknown> }>;
   quicParams?: Record<string, unknown>;
@@ -138,6 +145,21 @@ export interface XrayOutbound {
   streamSettings?: XrayStreamSettings;
 }
 
+/** Why the engine cannot run a node that otherwise parses. */
+export type XrayUnsupportedReason = "transport-h2" | "transport-quic";
+
+const XRAY_UNSUPPORTED_MESSAGES: Record<XrayUnsupportedReason, string> = {
+  "transport-h2": "节点使用 HTTP/2（h2）传输，但 Xray-core 已移除该传输；请改用 XHTTP 等其他传输的节点。",
+  "transport-quic": "节点使用 QUIC 传输，但 Xray-core 已移除该传输；请改用 XHTTP 等其他传输的节点。",
+};
+
+/** The `xray.insecureIgnored` text for the session log. */
+export const XRAY_INSECURE_IGNORED_MESSAGE =
+  "节点要求跳过证书校验（allowInsecure），但 Xray-core 已移除该功能：证书仍会正常校验，不会跳过。自签名证书的服务器需要在链接中提供证书指纹（pcs、pinSHA256 或 Clash fingerprint）。";
+/** What to say when the engine then refuses the certificate of such a node. */
+export const XRAY_CERTIFICATE_FAILURE_MESSAGE =
+  "服务器证书未通过校验。节点要求跳过证书校验，但 Xray-core 已移除该功能；自签名证书的服务器需要在链接中提供证书指纹（pcs、pinSHA256 或 Clash fingerprint）。";
+
 /** Everything about a node that is safe to show and search without leaking a credential. */
 export interface XrayNodeSummary {
   protocol: XrayProtocol;
@@ -149,6 +171,10 @@ export interface XrayNodeSummary {
   /** One-line transport detail such as "ws /path" or "reality sni.example.com". */
   transportDetail?: string;
   warnings: string[];
+  /** Set when the node needs a transport the engine has removed; it must not be started as something else. */
+  unsupported?: XrayUnsupportedReason;
+  /** The node asks to skip certificate verification and has no pin: it runs, but the certificate is verified. */
+  insecureIgnored?: boolean;
 }
 
 export interface ParsedXrayShareLink {
@@ -201,7 +227,7 @@ export interface XrayConfigOptions {
 }
 
 export interface XrayConfig {
-  log: { loglevel: XrayLogLevel };
+  log: { loglevel: XrayLogLevel; access?: "none" };
   inbounds: Array<Record<string, unknown>>;
   outbounds: Array<XrayOutbound | Record<string, unknown>>;
   routing: Record<string, unknown>;
@@ -345,15 +371,27 @@ export function classifySubscriptionText(text: string): SubscriptionTextClassifi
   return { kind: links.length ? "links" : "empty", links, decodedFromBase64 };
 }
 
-/** `insecure=1` / `allowInsecure=1` skips certificate verification; Xray-core still honours it. */
-export function hasInsecureParam(link: string): boolean {
-  const params = readSearchParams(link);
-  if (!params) return false;
-  for (const [key, value] of params.entries()) {
-    const normalizedKey = key.trim().toLowerCase();
-    if ((normalizedKey === "insecure" || normalizedKey === "allowinsecure") && isTruthyParam(value)) return true;
+/** `insecure=1` / `allowInsecure=1`: the node asks for certificate verification to be skipped. */
+function asksToSkipCertVerification(params: Iterable<[string, unknown]>): boolean {
+  for (const [key, value] of params) {
+    const name = key.toLowerCase().replace(/[^a-z]/g, "");
+    if ((name === "insecure" || name === "allowinsecure" || name === "skipcertverify") && isTruthyParam(String(value ?? ""))) return true;
   }
   return false;
+}
+
+export function xrayUnsupportedMessage(reason: XrayUnsupportedReason): string {
+  return XRAY_UNSUPPORTED_MESSAGES[reason];
+}
+
+/** Why the engine cannot run this proxy, or undefined when it can (or when the link does not parse at all). */
+export function xrayUnsupportedReason(proxy: Pick<XrayUpstreamProxy, "scheme" | "shareLink">): XrayUnsupportedReason | undefined {
+  return proxy.scheme === "xray" ? tryParseXrayShareLink(proxy.shareLink)?.summary.unsupported : undefined;
+}
+
+/** Whether this node asks for a skipped certificate verification it will not get. */
+export function xrayInsecureIgnored(proxy: Pick<XrayUpstreamProxy, "scheme" | "shareLink">): boolean {
+  return proxy.scheme === "xray" && tryParseXrayShareLink(proxy.shareLink)?.summary.insecureIgnored === true;
 }
 
 /** `protocol://****@host:port#remark` — enough to recognise a node, nothing that authenticates to it. */
@@ -471,7 +509,10 @@ export function buildXrayConfig(options: XrayConfigOptions): XrayConfig {
   // The dialing outbound is the one that resolves a hostname locally: with a chain that is the
   // front proxy, since the main node's address travels to the front proxy as a name.
   if (domainStrategy) applySocketOptions(pre ?? main, { domainStrategy });
-  if (pre) applySocketOptions(main, { dialerProxy: pre.tag });
+  if (pre) {
+    applySocketOptions(main, { dialerProxy: pre.tag });
+    dropPortHopping(main);
+  }
 
   const outbounds: XrayConfig["outbounds"] = [main];
   if (pre) outbounds.push(pre);
@@ -484,8 +525,12 @@ export function buildXrayConfig(options: XrayConfigOptions): XrayConfig {
     { tag: "block", protocol: "blackhole", settings: {} },
   );
 
+  const loglevel = options.logLevel ?? "warning";
+
   return {
-    log: { loglevel: options.logLevel ?? "warning" },
+    // Without `access` Xray prints every destination host, whatever the level. Only someone who asked
+    // for a detailed log gets that; anyone else would be keeping a browsing history by accident.
+    log: { loglevel, ...(loglevel === "info" || loglevel === "debug" ? {} : { access: "none" as const }) },
     inbounds: [
       {
         tag: XRAY_INBOUND_TAG,
@@ -525,8 +570,18 @@ type TransportParams = {
   publicKey?: string;
   shortId?: string;
   spiderX?: string;
+  mldsa65Verify?: string;
+  authority?: string;
+  mtu?: string;
+  xhttpExtra?: string;
+  certificatePins?: string;
+  verifyNames?: string;
+  ech?: string;
   allowInsecure?: boolean;
 };
+
+/** What a stream could not express exactly: notes for the operator, and a reason the engine cannot run it at all. */
+type StreamNotes = { warnings: string[]; unsupported?: XrayUnsupportedReason; insecureIgnored?: boolean };
 
 type VmessPayload =
   | { kind: "json"; json: Record<string, unknown> }
@@ -562,15 +617,17 @@ function parseVmess(link: string, tag: string): ParsedXrayShareLink {
   if (payload.kind === "legacy") {
     const address = normalizeAddress(payload.address);
     const port = parsePort(payload.port);
+    const notes: StreamNotes = { warnings: [] };
     const stream = buildStreamSettings({
       network: payload.params.get("obfs") === "websocket" ? "ws" : "tcp",
       security: isTruthyParam(payload.params.get("tls")) ? "tls" : "none",
       host: payload.params.get("obfsParam") ?? payload.params.get("peer") ?? undefined,
       path: payload.params.get("path") ?? undefined,
-    }, address);
+      allowInsecure: asksToSkipCertVerification(payload.params),
+    }, address, notes);
     return finishNode(tag, "vmess", {
       address, port, id: payload.id, security: payload.security || "auto",
-    }, stream, payload.remark, []);
+    }, stream, payload.remark, notes);
   }
 
   const json = payload.json;
@@ -580,6 +637,7 @@ function parseVmess(link: string, tag: string): ParsedXrayShareLink {
   if (!id) throw new XrayShareLinkError("MALFORMED", "vmess 链接缺少用户 id");
   const network = stringField(json.net) || "tcp";
   const headerType = stringField(json.type);
+  const notes: StreamNotes = { warnings: [] };
   const stream = buildStreamSettings({
     network,
     security: stringField(json.tls),
@@ -594,10 +652,14 @@ function parseVmess(link: string, tag: string): ParsedXrayShareLink {
     sni: stringField(json.sni),
     fingerprint: stringField(json.fp),
     alpn: stringField(json.alpn),
-  }, address);
+    certificatePins: stringField(json.pcs),
+    verifyNames: stringField(json.vcn),
+    ech: stringField(json.ech),
+    allowInsecure: asksToSkipCertVerification(Object.entries(json)),
+  }, address, notes);
   return finishNode(tag, "vmess", {
     address, port, id, security: stringField(json.scy) || "auto",
-  }, stream, stringField(json.ps), []);
+  }, stream, stringField(json.ps), notes);
 }
 
 function parseVless(link: string, tag: string): ParsedXrayShareLink {
@@ -607,14 +669,11 @@ function parseVless(link: string, tag: string): ParsedXrayShareLink {
   const id = safeDecodeUriComponent(url.username);
   if (!id) throw new XrayShareLinkError("MALFORMED", "vless 链接缺少用户 id");
   const params = url.searchParams;
-  const warnings: string[] = [];
-  if (hasInsecureParam(link)) warnings.push("已按链接要求跳过证书校验（allowInsecure），连接不再验证服务端证书。");
-  const transport = transportParamsFromQuery(params);
-  transport.allowInsecure = hasInsecureParam(link);
-  const stream = buildStreamSettings(transport, address);
+  const notes: StreamNotes = { warnings: [] };
+  const stream = buildStreamSettings(transportParamsFromQuery(params, notes), address, notes);
   const encryption = params.get("encryption") || "none";
   const flow = params.get("flow")?.trim();
-  return finishNode(tag, "vless", { address, port, id, encryption, ...(flow ? { flow } : {}) }, stream, fragmentRemark(url), warnings);
+  return finishNode(tag, "vless", { address, port, id, encryption, ...(flow ? { flow } : {}) }, stream, fragmentRemark(url), notes);
 }
 
 function parseTrojan(link: string, tag: string): ParsedXrayShareLink {
@@ -624,14 +683,12 @@ function parseTrojan(link: string, tag: string): ParsedXrayShareLink {
   const password = safeDecodeUriComponent(url.username) + (url.password ? `:${safeDecodeUriComponent(url.password)}` : "");
   if (!password) throw new XrayShareLinkError("MALFORMED", "trojan 链接缺少密码");
   const params = url.searchParams;
-  const warnings: string[] = [];
-  if (hasInsecureParam(link)) warnings.push("已按链接要求跳过证书校验（allowInsecure），连接不再验证服务端证书。");
-  const transport = transportParamsFromQuery(params);
-  transport.allowInsecure = hasInsecureParam(link);
+  const notes: StreamNotes = { warnings: [] };
+  const transport = transportParamsFromQuery(params, notes);
   // Trojan is TLS by definition; a link that says nothing means "tls", not "none".
   if (!params.has("security")) transport.security = "tls";
-  const stream = buildStreamSettings(transport, address);
-  return finishNode(tag, "trojan", { address, port, password }, stream, fragmentRemark(url), warnings);
+  const stream = buildStreamSettings(transport, address, notes);
+  return finishNode(tag, "trojan", { address, port, password }, stream, fragmentRemark(url), notes);
 }
 
 function parseShadowsocks(link: string, tag: string): ParsedXrayShareLink {
@@ -673,7 +730,8 @@ function parseShadowsocks(link: string, tag: string): ParsedXrayShareLink {
 
   const settings: XrayOutbound["settings"] = { address, port, method, password };
   if (isTruthyParam(query.get("uot"))) settings.uot = true;
-  const warnings: string[] = [];
+  const notes: StreamNotes = { warnings: [] };
+  const { warnings } = notes;
   let stream: XrayStreamSettings | undefined;
   const plugin = query.get("plugin");
   if (plugin) {
@@ -682,7 +740,7 @@ function parseShadowsocks(link: string, tag: string): ParsedXrayShareLink {
       const obfs = pluginOptions.options.get("obfs");
       const obfsHost = pluginOptions.options.get("obfs-host") ?? "";
       if (obfs === "http") {
-        stream = buildStreamSettings({ network: "tcp", headerType: "http", host: obfsHost, path: "/" }, address);
+        stream = buildStreamSettings({ network: "tcp", headerType: "http", host: obfsHost, path: "/" }, address, notes);
       } else {
         warnings.push(`simple-obfs ${obfs ?? ""} 模式不受 Xray-core 支持，插件参数已忽略。`.replace("  ", " "));
       }
@@ -694,7 +752,9 @@ function parseShadowsocks(link: string, tag: string): ParsedXrayShareLink {
           security: pluginOptions.options.has("tls") ? "tls" : "none",
           host: pluginOptions.options.get("host") ?? "",
           path: pluginOptions.options.get("path") ?? "/",
-        }, address);
+          certificatePins: pluginOptions.options.get("pcs"),
+          allowInsecure: asksToSkipCertVerification(pluginOptions.options),
+        }, address, notes);
       } else {
         warnings.push(`v2ray-plugin ${mode} 模式不受支持，插件参数已忽略。`);
       }
@@ -702,7 +762,7 @@ function parseShadowsocks(link: string, tag: string): ParsedXrayShareLink {
       warnings.push(`未知插件 ${pluginOptions.name} 已忽略。`);
     }
   }
-  return finishNode(tag, "shadowsocks", settings, stream, remark, warnings);
+  return finishNode(tag, "shadowsocks", settings, stream, remark, notes);
 }
 
 function parseSocksUrl(link: string, tag: string): ParsedXrayShareLink {
@@ -711,7 +771,7 @@ function parseSocksUrl(link: string, tag: string): ParsedXrayShareLink {
   const address = normalizeAddress(url.hostname);
   const port = url.port ? parsePort(url.port) : 1080;
   const credentials = decodeSocksUserInfo(url);
-  return finishNode(tag, "socks", { address, port, ...credentials }, undefined, fragmentRemark(url), []);
+  return finishNode(tag, "socks", { address, port, ...credentials }, undefined, fragmentRemark(url), { warnings: [] });
 }
 
 function parseHostPortCredentials(link: string, tag: string): ParsedXrayShareLink {
@@ -722,7 +782,7 @@ function parseHostPortCredentials(link: string, tag: string): ParsedXrayShareLin
   const address = normalizeAddress(parts[0]);
   const port = parsePort(parts[1]);
   const credentials = parts.length === 4 ? { user: parts[2], pass: parts[3] } : undefined;
-  return finishNode(tag, "socks", { address, port, ...credentials }, undefined, "", []);
+  return finishNode(tag, "socks", { address, port, ...credentials }, undefined, "", { warnings: [] });
 }
 
 /** Hysteria2 URI values carry "100" or "100 mbps"; Xray's Brutal rates want an explicit unit. */
@@ -735,14 +795,16 @@ function hysteriaBandwidth(value: string | null): string | undefined {
 }
 
 /**
- * `pinSHA256` is the base64 SHA-256 of the server certificate; Xray wants the same digest in hex.
- * Some clients emit the hex form already, so both are accepted.
+ * A certificate's SHA-256 as Xray wants it: plain lowercase hex. Links carry it as hex, as the
+ * colon-separated form openssl prints, or as base64.
  */
 function certificateFingerprintHex(value: string): string | undefined {
-  const text = value.trim().replace(/\s+/g, "");
-  if (/^[0-9a-f]{64}$/i.test(text)) return text.toLowerCase();
+  // "-" is a base64url character too, so separators only count when what is left is a whole digest.
+  const hex = value.replace(/[:\s-]/g, "");
+  if (/^[0-9a-f]{64}$/i.test(hex)) return hex.toLowerCase();
   try {
-    const normalized = text.replace(/-/g, "+").replace(/_/g, "/");
+    // An unescaped "+" in a query string arrives as a space, at either end too.
+    const normalized = value.replace(/ /g, "+").replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
     const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
     const binary = atob(padded);
     if (binary.length !== 32) return undefined;
@@ -750,6 +812,43 @@ function certificateFingerprintHex(value: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+/**
+ * How the server certificate is trusted: a pin, other names, ECH — and the one request Xray-core no
+ * longer honours. A pinned leaf certificate is accepted without any other verification, so it covers
+ * what `allowInsecure` was used for. Without a usable pin the certificate is verified as usual, which
+ * works for every server with a valid one (feeds often set the flag on all nodes), and is noted.
+ */
+function applyCertificatePolicy(
+  tls: XrayTlsSettings,
+  params: Pick<TransportParams, "certificatePins" | "verifyNames" | "ech" | "allowInsecure">,
+  notes: StreamNotes,
+): void {
+  const pins: string[] = [];
+  for (const item of (params.certificatePins ?? "").split(",").filter((value) => value.trim())) {
+    const hex = certificateFingerprintHex(item) ?? certificateFingerprintHex(item.trim());
+    if (!hex) notes.warnings.push("证书指纹（pcs / pinSHA256）不是有效的 SHA-256，已忽略该证书固定。");
+    else if (!pins.includes(hex)) pins.push(hex);
+  }
+  if (pins.length) tls.pinnedPeerCertSha256 = pins.join(",");
+  const names = params.verifyNames?.trim();
+  if (names) tls.verifyPeerCertByName = names;
+  const ech = params.ech?.trim().replace(/ /g, "+");
+  if (ech) tls.echConfigList = ech;
+  if (params.allowInsecure && !pins.length) notes.insecureIgnored = true;
+}
+
+/**
+ * Gecko is Salamander with a packet size range, which is also what makes the engine choose it. The
+ * official links carry none, so Hysteria's own defaults apply; v2rayN adds these two parameters.
+ */
+function geckoPacketSize(params: URLSearchParams, warnings: string[]): string {
+  const min = Number(params.get("minPacketSize")) || 512;
+  const max = Number(params.get("maxPacketSize")) || 1200;
+  if (Number.isInteger(min) && Number.isInteger(max) && min > 0 && min <= max && max <= 2048) return `${min}-${max}`;
+  warnings.push("obfs=gecko 的包大小范围无效，已使用默认值 512-1200。");
+  return "512-1200";
 }
 
 /**
@@ -766,23 +865,20 @@ function parseHysteria2(link: string, tag: string): ParsedXrayShareLink {
   const password = safeDecodeUriComponent(url.password);
   const auth = username + (password ? `:${password}` : "");
   const params = url.searchParams;
-  const warnings: string[] = [];
+  const notes: StreamNotes = { warnings: [] };
+  const { warnings } = notes;
   if (!auth) warnings.push("hysteria2 链接没有携带认证信息，服务端可能拒绝连接。");
 
   const sni = params.get("sni")?.trim() || params.get("peer")?.trim() || address;
   const tlsSettings: XrayTlsSettings = { serverName: sni, alpn: ["h3"] };
   const alpn = params.get("alpn")?.split(",").map((item) => item.trim()).filter(Boolean);
   if (alpn?.length) tlsSettings.alpn = alpn;
-  if (isTruthyParam(params.get("insecure"))) tlsSettings.allowInsecure = true;
-
-  const pin = params.get("pinSHA256");
-  if (pin?.trim()) {
-    const hex = certificateFingerprintHex(pin);
-    if (hex) tlsSettings.pinnedPeerCertSha256 = hex;
-    else warnings.push("pinSHA256 不是有效的 SHA-256 指纹，已忽略证书固定。");
-  }
-  const ech = params.get("ech")?.trim();
-  if (ech) tlsSettings.echConfigList = ech;
+  applyCertificatePolicy(tlsSettings, {
+    certificatePins: params.get("pcs") || params.get("pinSHA256") || undefined,
+    verifyNames: params.get("vcn") ?? undefined,
+    ech: params.get("ech") ?? undefined,
+    allowInsecure: asksToSkipCertVerification(params),
+  }, notes);
 
   const obfs = params.get("obfs")?.trim().toLowerCase();
   const obfsPassword = params.get("obfs-password") ?? params.get("obfsPassword") ?? "";
@@ -790,7 +886,7 @@ function parseHysteria2(link: string, tag: string): ParsedXrayShareLink {
   if (obfs) {
     if (obfs === "salamander" || obfs === "gecko") {
       if (!obfsPassword) warnings.push(`obfs=${obfs} 缺少 obfs-password，混淆层未启用。`);
-      else udp.push({ type: "salamander", settings: { password: obfsPassword } });
+      else udp.push({ type: "salamander", settings: { password: obfsPassword, ...(obfs === "gecko" ? { packetSize: geckoPacketSize(params, warnings) } : {}) } });
     } else {
       warnings.push(`不支持的 obfs 类型：${obfs}，混淆参数已忽略。`);
     }
@@ -802,7 +898,14 @@ function parseHysteria2(link: string, tag: string): ParsedXrayShareLink {
   if (up) quicParams.brutalUp = up;
   if (down) quicParams.brutalDown = down;
   const mport = (params.get("mport") ?? params.get("ports"))?.trim();
-  if (mport) quicParams.udpHop = { ports: mport, interval: 30 };
+  if (mport) {
+    const remotePorts = mport.replace(/\s+/g, "").replace(/:/g, "-");
+    if (/^\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*$/.test(remotePorts)) {
+      udp.push({ type: "udphop", settings: { mode: "intervallocal,intervalremote", interval: 30, remotePorts } });
+    } else {
+      warnings.push(`端口跳跃范围 ${mport} 无效，已忽略。`);
+    }
+  }
   for (const ignored of ["fastopen", "lazy"]) {
     if (params.has(ignored)) warnings.push(`${ignored} 没有对应的 Xray-core 配置，已忽略。`);
   }
@@ -816,7 +919,7 @@ function parseHysteria2(link: string, tag: string): ParsedXrayShareLink {
       ? { finalmask: { ...(udp.length ? { udp } : {}), ...(Object.keys(quicParams).length ? { quicParams } : {}) } }
       : {}),
   };
-  return finishNode(tag, "hysteria", { version: 2, address, port }, stream, fragmentRemark(url), warnings);
+  return finishNode(tag, "hysteria", { version: 2, address, port }, stream, fragmentRemark(url), notes);
 }
 
 function parseHttpUrl(link: string, tag: string): ParsedXrayShareLink {
@@ -826,17 +929,34 @@ function parseHttpUrl(link: string, tag: string): ParsedXrayShareLink {
   const credentials = url.username
     ? { user: safeDecodeUriComponent(url.username), pass: safeDecodeUriComponent(url.password) }
     : undefined;
+  const notes: StreamNotes = { warnings: [] };
   const stream = url.protocol === "https:"
-    ? buildStreamSettings({ network: "tcp", security: "tls", sni: url.hostname }, address)
+    ? buildStreamSettings({
+        network: "tcp",
+        security: "tls",
+        sni: address,
+        certificatePins: url.searchParams.get("pcs") ?? undefined,
+        allowInsecure: asksToSkipCertVerification(url.searchParams),
+      }, address, notes)
     : undefined;
-  return finishNode(tag, "http", { address, port, ...credentials }, stream, fragmentRemark(url), []);
+  return finishNode(tag, "http", { address, port, ...credentials }, stream, fragmentRemark(url), notes);
 }
 
 // ---------------------------------------------------------------------------------------------
 // Stream settings
 // ---------------------------------------------------------------------------------------------
 
-function transportParamsFromQuery(params: URLSearchParams): TransportParams {
+/** Query parameters that are read, or that describe the client rather than the connection (lowercase). */
+const KNOWN_QUERY_PARAMS = new Set([
+  "type", "net", "security", "host", "path", "servicename", "mode", "headertype", "seed", "quicsecurity", "key",
+  "sni", "peer", "fp", "alpn", "pbk", "sid", "spx", "pqv", "authority", "mtu", "extra", "pcs", "pinsha256", "vcn", "ech",
+  "insecure", "allowinsecure", "allow_insecure", "skip-cert-verify", "encryption", "flow",
+  "remark", "remarks", "group", "udp", "tfo", "fastopen", "mux", "packetencoding", "level", "email", "ed", "eh",
+]);
+
+function transportParamsFromQuery(params: URLSearchParams, notes: StreamNotes): TransportParams {
+  const unknown = [...new Set(params.keys())].filter((key) => !KNOWN_QUERY_PARAMS.has(key.toLowerCase()));
+  if (unknown.length) notes.warnings.push(`链接参数 ${unknown.join("、")} 未被识别，已忽略。`);
   const read = (...keys: string[]): string | undefined => {
     for (const key of keys) {
       const value = params.get(key);
@@ -861,7 +981,63 @@ function transportParamsFromQuery(params: URLSearchParams): TransportParams {
     publicKey: read("pbk"),
     shortId: read("sid"),
     spiderX: read("spx"),
+    mldsa65Verify: read("pqv"),
+    authority: read("authority"),
+    mtu: read("mtu"),
+    xhttpExtra: read("extra"),
+    certificatePins: params.get("pcs") || params.get("pinSHA256") || undefined,
+    verifyNames: read("vcn"),
+    ech: read("ech"),
+    allowInsecure: asksToSkipCertVerification(params),
   };
+}
+
+/** XHTTP `extra` is handed to the engine as it is, minus the one nested field that stops it from loading. */
+function parseXhttpExtra(raw: string, notes: StreamNotes): Record<string, unknown> | undefined {
+  let extra: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+    extra = parsed as Record<string, unknown>;
+  } catch {
+    notes.warnings.push("XHTTP extra 不是有效的 JSON 对象，已忽略。");
+    return undefined;
+  }
+  const download = extra.downloadSettings as { tlsSettings?: Record<string, unknown> } | null | undefined;
+  const tls = download?.tlsSettings;
+  if (tls && typeof tls === "object" && "allowInsecure" in tls) {
+    if (tls.allowInsecure && !tls.pinnedPeerCertSha256) notes.insecureIgnored = true;
+    delete tls.allowInsecure;
+  }
+  return extra;
+}
+
+/** Xray's `mkcp-legacy` names for the header types share links use. */
+const MKCP_HEADERS: Record<string, string> = {
+  "srtp": "srtp",
+  "utp": "utp",
+  "wechat-video": "wechat",
+  "wechat": "wechat",
+  "dtls": "dtls",
+  "wireguard": "wireguard",
+  "dns": "dns",
+};
+
+/**
+ * mKCP's packet format lives in finalmask now: `kcpSettings.header` and `seed` are still parsed but
+ * ignored. The first entry is the seed (or, without one, the original obfuscation every older server
+ * uses), the second the fake header.
+ */
+function mkcpFinalMask(params: TransportParams, notes: StreamNotes): XrayFinalMask {
+  const seed = params.seed?.trim();
+  const udp: NonNullable<XrayFinalMask["udp"]> = [{ type: "mkcp-legacy", settings: seed ? { value: seed } : {} }];
+  const headerType = params.headerType?.trim().toLowerCase() || "none";
+  if (headerType !== "none") {
+    const header = MKCP_HEADERS[headerType];
+    if (header) udp.push({ type: "mkcp-legacy", settings: { header } });
+    else notes.warnings.push(`不支持的 mKCP 伪装类型：${headerType}，已忽略。`);
+  }
+  return { udp };
 }
 
 function normalizeNetwork(raw: string | undefined): XrayNetwork {
@@ -915,7 +1091,7 @@ function normalizeSecurity(raw: string | undefined): XraySecurity {
   }
 }
 
-function buildStreamSettings(params: TransportParams, address: string): XrayStreamSettings {
+function buildStreamSettings(params: TransportParams, address: string, notes: StreamNotes): XrayStreamSettings {
   const network = normalizeNetwork(params.network);
   const security = normalizeSecurity(params.security);
   const stream: XrayStreamSettings = { network, security };
@@ -951,41 +1127,53 @@ function buildStreamSettings(params: TransportParams, address: string): XrayStre
       stream.grpcSettings = {
         serviceName: params.serviceName?.trim() ?? "",
         multiMode: (params.mode ?? "").toLowerCase() === "multi",
-        ...(host ? { authority: host } : {}),
+        ...(params.authority || host ? { authority: params.authority || host } : {}),
       };
       break;
     case "h2":
+      notes.unsupported ??= "transport-h2";
       stream.httpSettings = { path, host: host ? host.split(",").map((item) => item.trim()).filter(Boolean) : [] };
       break;
-    case "kcp":
-      stream.kcpSettings = {
-        header: { type: params.headerType?.trim() || "none" },
-        ...(params.seed?.trim() ? { seed: params.seed.trim() } : {}),
-      };
+    case "kcp": {
+      const mtu = Number(params.mtu);
+      stream.kcpSettings = Number.isInteger(mtu) && mtu >= 21 ? { mtu } : {};
+      stream.finalmask = mkcpFinalMask(params, notes);
       break;
+    }
     case "quic":
+      notes.unsupported ??= "transport-quic";
       stream.quicSettings = {
         security: params.quicSecurity?.trim() || "none",
         key: params.quicKey?.trim() ?? "",
         header: { type: params.headerType?.trim() || "none" },
       };
       break;
-    case "xhttp":
-      stream.xhttpSettings = { path, mode: params.mode?.trim() || "auto", ...(host ? { host } : {}) };
+    case "xhttp": {
+      const extra = params.xhttpExtra?.trim() ? parseXhttpExtra(params.xhttpExtra, notes) : undefined;
+      stream.xhttpSettings = { path, mode: params.mode?.trim() || "auto", ...(host ? { host } : {}), ...(extra ? { extra } : {}) };
       break;
+    }
     case "httpupgrade":
       stream.httpupgradeSettings = { path, ...(host ? { host } : {}) };
       break;
   }
 
   const sni = params.sni?.trim() || (network === "ws" || network === "h2" || network === "xhttp" || network === "httpupgrade" ? host.split(",")[0]?.trim() : "") || address;
+  // Clash imports up to v1.0.24 stored the certificate's digest as `fp`; the engine refuses that as a
+  // ClientHello name, and read as the pin it was the stored link works.
+  const fp = params.fingerprint?.trim() ?? "";
+  const misplacedPin = /^[0-9a-f]{64}$/i.test(fp.replace(/:/g, "")) ? fp : "";
+  const fingerprint = fp && !misplacedPin ? { fingerprint: fp } : {};
   if (security === "tls") {
     stream.tlsSettings = {
       serverName: sni,
-      ...(params.fingerprint?.trim() ? { fingerprint: params.fingerprint.trim() } : {}),
+      ...fingerprint,
       ...(params.alpn?.trim() ? { alpn: params.alpn.split(",").map((item) => item.trim()).filter(Boolean) } : {}),
-      ...(params.allowInsecure ? { allowInsecure: true } : {}),
     };
+    applyCertificatePolicy(stream.tlsSettings, {
+      ...params,
+      certificatePins: [params.certificatePins, misplacedPin].filter(Boolean).join(","),
+    }, notes);
   } else if (security === "reality") {
     if (!params.publicKey?.trim()) throw new XrayShareLinkError("MALFORMED", "REALITY 链接缺少 pbk 公钥");
     // An x25519 public key is 32 bytes, which base64url encodes to exactly 43 characters; Xray refuses
@@ -993,13 +1181,18 @@ function buildStreamSettings(params: TransportParams, address: string): XrayStre
     if (!/^[A-Za-z0-9_-]{43}$/.test(params.publicKey.trim())) {
       throw new XrayShareLinkError("MALFORMED", "REALITY 公钥（pbk）格式无效：应为 43 位 base64url 字符");
     }
+    // 1952 bytes in unpadded base64url; the engine refuses any other length.
+    const mldsa65Verify = params.mldsa65Verify?.trim() ?? "";
+    const mldsa65Valid = /^[A-Za-z0-9_-]{2603}$/.test(mldsa65Verify);
+    if (mldsa65Verify && !mldsa65Valid) notes.warnings.push("REALITY 的 ML-DSA-65 公钥（pqv）格式无效，已忽略。");
     stream.realitySettings = {
       show: false,
       serverName: params.sni?.trim() || "",
-      ...(params.fingerprint?.trim() ? { fingerprint: params.fingerprint.trim() } : {}),
+      ...fingerprint,
       publicKey: params.publicKey.trim(),
       shortId: params.shortId?.trim() ?? "",
       spiderX: params.spiderX?.trim() ?? "",
+      ...(mldsa65Valid ? { mldsa65Verify } : {}),
     };
   }
   return stream;
@@ -1011,10 +1204,13 @@ function transportDetail(stream: XrayStreamSettings | undefined): string | undef
   if (stream.network === "ws" && stream.wsSettings) parts.push(`ws ${String(stream.wsSettings.path ?? "/")}`);
   if (stream.network === "grpc" && stream.grpcSettings) parts.push(`grpc ${String(stream.grpcSettings.serviceName ?? "")}`.trim());
   if (stream.network === "xhttp" && stream.xhttpSettings) parts.push(`xhttp ${String(stream.xhttpSettings.mode ?? "auto")}`);
-  if (stream.network === "kcp" && stream.kcpSettings) parts.push(`mkcp ${String((stream.kcpSettings.header as { type?: string } | undefined)?.type ?? "none")}`);
+  if (stream.network === "kcp") parts.push(`mkcp ${String(stream.finalmask?.udp?.find((mask) => mask.settings.header)?.settings.header ?? "none")}`);
   if (stream.network === "h2" && stream.httpSettings) parts.push(`h2 ${String(stream.httpSettings.path ?? "/")}`);
   if (stream.network === "httpupgrade" && stream.httpupgradeSettings) parts.push(`httpupgrade ${String(stream.httpupgradeSettings.path ?? "/")}`);
-  if (stream.network === "hysteria") parts.push(stream.finalmask?.udp?.length ? "hysteria2 · salamander" : "hysteria2");
+  if (stream.network === "hysteria") {
+    const obfs = stream.finalmask?.udp?.find((mask) => mask.type === "salamander");
+    parts.push(obfs ? `hysteria2 · ${obfs.settings.packetSize ? "gecko" : "salamander"}` : "hysteria2");
+  }
   if (stream.security === "reality" && stream.realitySettings?.serverName) parts.push(`reality ${stream.realitySettings.serverName}`);
   if (stream.security === "tls" && stream.tlsSettings?.serverName) parts.push(`tls ${stream.tlsSettings.serverName}`);
   return parts.length ? parts.join(" · ") : undefined;
@@ -1026,7 +1222,7 @@ function finishNode(
   settings: XrayOutbound["settings"],
   stream: XrayStreamSettings | undefined,
   remark: string,
-  warnings: string[],
+  notes: StreamNotes,
 ): ParsedXrayShareLink {
   const outbound: XrayOutbound = { tag, protocol, settings };
   if (stream) outbound.streamSettings = stream;
@@ -1040,7 +1236,9 @@ function finishNode(
       security: stream?.security ?? "none",
       remark: remark.trim(),
       transportDetail: transportDetail(stream),
-      warnings,
+      warnings: notes.warnings,
+      ...(notes.unsupported ? { unsupported: notes.unsupported } : {}),
+      ...(notes.insecureIgnored ? { insecureIgnored: true } : {}),
     },
   };
 }
@@ -1048,6 +1246,17 @@ function finishNode(
 function applySocketOptions(outbound: XrayOutbound, options: NonNullable<XrayStreamSettings["sockopt"]>): void {
   const stream = outbound.streamSettings ??= { network: "tcp", security: "none" };
   stream.sockopt = { ...stream.sockopt, ...options };
+}
+
+/**
+ * Behind a `dialerProxy` the engine knows the server only as 0.0.0.0, and that is what the first hop
+ * would dial. The node then stays on its own port; the front proxy hides that from the local network.
+ */
+function dropPortHopping(outbound: XrayOutbound): void {
+  const finalmask = outbound.streamSettings?.finalmask;
+  if (!finalmask?.udp) return;
+  finalmask.udp = finalmask.udp.filter((mask) => mask.type !== "udphop");
+  if (!finalmask.udp.length) delete finalmask.udp;
 }
 
 function applyUtlsFingerprint(outbound: XrayOutbound, fingerprint: string | undefined): void {
@@ -1125,7 +1334,7 @@ function decodeShadowsocksUserInfo(userInfo: string): { method: string; password
   }
   let decoded: string;
   try {
-    decoded = decodeBase64Content(userInfo);
+    decoded = decodeBase64Content(decodedInfo);
   } catch {
     throw new XrayShareLinkError("MALFORMED", "ss 链接的用户信息既不是 base64 也不是 method:password");
   }
@@ -1139,17 +1348,18 @@ function decodeSocksUserInfo(url: URL): { user: string; pass: string } | undefin
   if (url.password || url.username.includes("%3A") || url.username.includes(":")) {
     return { user: safeDecodeUriComponent(url.username), pass: safeDecodeUriComponent(url.password) };
   }
-  // v2rayN writes socks://base64(user:pass)@host:port.
-  if (looksLikeBase64(url.username)) {
+  // v2rayN writes socks://base64(user:pass)@host:port. URL escapes the "=" padding other clients keep.
+  const user = safeDecodeUriComponent(url.username);
+  if (looksLikeBase64(user)) {
     try {
-      const decoded = decodeBase64Content(url.username);
+      const decoded = decodeBase64Content(user);
       const colon = decoded.indexOf(":");
       if (colon !== -1) return { user: decoded.slice(0, colon), pass: decoded.slice(colon + 1) };
     } catch {
       // Not base64; treat the username as a plain user without a password.
     }
   }
-  return { user: safeDecodeUriComponent(url.username), pass: "" };
+  return { user, pass: "" };
 }
 
 function parsePluginOptions(plugin: string): { name: string; options: Map<string, string> } {
@@ -1205,14 +1415,6 @@ function isTruthyParam(value: string | null | undefined): boolean {
   return normalized === "1" || normalized === "true" || normalized === "tls";
 }
 
-function readSearchParams(link: string): URLSearchParams | undefined {
-  const value = link.trim();
-  const query = value.indexOf("?");
-  if (query === -1) return undefined;
-  const hash = value.indexOf("#", query);
-  return new URLSearchParams(hash === -1 ? value.slice(query + 1) : value.slice(query + 1, hash));
-}
-
 function safeDecodeUriComponent(value: string): string {
   try {
     return decodeURIComponent(value);
@@ -1221,15 +1423,41 @@ function safeDecodeUriComponent(value: string): string {
   }
 }
 
+/** How much `xrayNodeIdentity` overlooks. */
+export type XrayLooseIdentity = boolean | "same-client";
+
 /**
  * What makes two share links the same node: the outbound they generate — endpoint, credentials and
  * transport — without the remark (a `#fragment`, or `ps` inside a VMess payload) and without the
  * panel's own tag. A subscription that renames a node still lists the same node.
+ *
+ * `loose` leaves out what a feed can change, or an older panel converted differently, without it being
+ * another node: the pinned certificate, and Clash `network: http`, which was stored as H2 up to v1.0.24;
+ * and unless it is "same-client", also what up to v1.0.24 was lost (VLESS encryption, gecko packet sizes)
+ * or taken from the wrong field (the uTLS name). Only good for recognising a subscription's own member
+ * again, never for calling two entries duplicates.
  */
-export function xrayNodeIdentity(link: string): string {
+export function xrayNodeIdentity(link: string, options: { loose?: XrayLooseIdentity } = {}): string {
   const parsed = tryParseXrayShareLink(link.trim());
   if (!parsed) return `link:${link.trim().replace(/#.*$/, "")}`;
   const { tag: _tag, ...outbound } = parsed.outbound as XrayOutbound & { tag?: string };
+  const stream = outbound.streamSettings;
+  if (options.loose && stream) {
+    delete stream.tlsSettings?.pinnedPeerCertSha256;
+    const obfuscation = stream.tcpSettings?.header as { request?: { path?: string[] } } | undefined;
+    if (stream.network === "h2" || obfuscation) {
+      const path = obfuscation ? obfuscation.request?.path?.[0] : stream.httpSettings?.path;
+      outbound.streamSettings = { network: "h2", security: stream.security, httpSettings: { path } };
+    }
+  }
+  if (options.loose === true) {
+    delete outbound.settings.encryption;
+    delete stream?.tlsSettings?.fingerprint;
+    delete stream?.realitySettings?.fingerprint;
+    for (const mask of stream?.finalmask?.udp ?? []) {
+      if (mask.settings.packetSize) mask.settings.packetSize = "";
+    }
+  }
   return `outbound:${JSON.stringify(outbound)}`;
 }
 
@@ -1244,7 +1472,15 @@ export function proxyNodeIdentity(proxy: {
   username?: string;
   password?: string;
   shareLink?: string;
-}): string {
-  if (proxy.scheme === "xray") return `xray:${xrayNodeIdentity(proxy.shareLink ?? "")}`;
+}, options: { loose?: XrayLooseIdentity } = {}): string {
+  if (proxy.scheme === "xray") {
+    const outbound = options.loose ? tryParseXrayShareLink(proxy.shareLink ?? "")?.outbound : undefined;
+    // An https proxy is only an xray entry while it has a pinned certificate; up to v1.0.24 it never was.
+    if (outbound?.protocol === "http" && outbound.streamSettings?.security === "tls") {
+      const { address, port, user, pass } = outbound.settings;
+      return `https://${user ?? ""}:${pass ?? ""}@${address}:${port}`;
+    }
+    return `xray:${xrayNodeIdentity(proxy.shareLink ?? "", options)}`;
+  }
   return `${proxy.scheme}://${proxy.username ?? ""}:${proxy.password ?? ""}@${proxy.host}:${proxy.port}`;
 }

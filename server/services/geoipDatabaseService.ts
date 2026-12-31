@@ -2,8 +2,12 @@ import { randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ReadableStream } from "node:stream/web";
 
 import { CLOAKBROWSER_GEOIP_DB_URL } from "../../src/shared/githubMirror";
+import { renameWithRetry } from "./renameWithRetry";
 
 // mmdb files carry this marker in their metadata section near the end. A truncated transfer does
 // not, so a download that dies mid-stream cannot be promoted into a database every later launch
@@ -111,26 +115,26 @@ export class GeoipDatabaseService {
       const output = createWriteStream(tempPath);
       let received = 0;
       try {
-        for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
-          signal.throwIfAborted();
-          received += chunk.byteLength;
-          if (!output.write(chunk)) {
-            await new Promise<void>((resolve, reject) => {
-              output.once("drain", resolve);
-              output.once("error", reject);
-            });
-          }
-          onProgress?.(received);
-        }
+        // pipeline listens for errors for the whole transfer. A disk error between two network chunks
+        // used to find no listener, and an unhandled stream error takes the whole server down with it.
+        // The body goes in as a Node stream so that such an error also ends a stalled network read.
+        await pipeline(
+          Readable.fromWeb(response.body as unknown as ReadableStream<Uint8Array>),
+          async function* countReceived(source: AsyncIterable<Uint8Array>) {
+            for await (const chunk of source) {
+              received += chunk.byteLength;
+              yield chunk;
+              onProgress?.(received);
+            }
+          },
+          output,
+          { signal },
+        );
       } finally {
-        // `end(callback)` fires when the data has been flushed to the OS, not when the file descriptor is
-        // closed. On Windows the rename below then intermittently fails with EPERM because the handle is
-        // still open; waiting for "close" is the event that actually means the file is released.
-        await new Promise<void>((resolve, reject) => {
-          output.once("close", () => resolve());
-          output.once("error", reject);
-          output.end();
-        });
+        // Flushed is not closed: on Windows the rename or removal below intermittently fails with EPERM
+        // while the handle is still open. "close" may already have fired, so it is only awaited when due.
+        output.destroy();
+        if (!output.closed) await new Promise<void>((resolve) => output.once("close", () => resolve()));
       }
 
       if (!(await hasMmdbMetadata(tempPath))) {
@@ -142,24 +146,6 @@ export class GeoipDatabaseService {
       await fs.rm(tempPath, { force: true }).catch(() => undefined);
       if (signal.aborted) throw abortReason(signal);
       throw error;
-    }
-  }
-}
-
-/**
- * `fs.rename` over an existing file transiently fails on Windows (EPERM/EACCES) while an antivirus or
- * indexer still holds the previous handle. The database is a cache, so a short bounded retry is right:
- * it either lands or the caller reports a real download failure.
- */
-async function renameWithRetry(source: string, destination: string): Promise<void> {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      await fs.rename(source, destination);
-      return;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (attempt >= 4 || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
     }
   }
 }

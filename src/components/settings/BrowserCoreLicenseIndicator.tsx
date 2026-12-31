@@ -1,4 +1,4 @@
-import { Building2, CircleAlert, CircleHelp, CircleX, Gift, Layers3, LoaderCircle, ShieldCheck, UserRound, UsersRound, type LucideIcon } from "lucide-react";
+import { Building2, CircleAlert, CircleDashed, CircleHelp, CircleX, Gift, Layers3, LoaderCircle, ShieldCheck, UserRound, UsersRound, type LucideIcon } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
 import { formatTime } from "../../lib/utils";
@@ -13,43 +13,48 @@ const planIcons = new Map<string, LucideIcon>([
   ["scale", Layers3],
 ]);
 
-type LicenseState = "missing" | "saving" | "validating" | "valid" | "invalid" | "unavailable";
+type LicenseState = "missing" | "saving" | "validating" | "unchecked" | "valid" | "invalid" | "unavailable";
 
-function licenseState(license: BrowserCoreLicenseState | undefined, saving: boolean): LicenseState {
+function licenseState(license: BrowserCoreLicenseState | undefined, saving: boolean, suspended: boolean): LicenseState {
   if (saving) return "saving";
   if (!license) return "validating";
   if (!license.active) return "missing";
   if (license.valid === false) return "invalid";
   if (license.valid === true && license.plan?.trim()) return "valid";
-  return license.checkedAt ? "unavailable" : "validating";
+  if (license.checkedAt) return "unavailable";
+  return suspended ? "unchecked" : "validating";
 }
 
 function licenseStateDescription(
   license: BrowserCoreLicenseState | undefined,
+  state: LicenseState,
   t: (key: TranslationKey) => string,
 ): string {
-  const state = licenseState(license, false);
   if (state === "missing") return t("browserCore.licensePlanNone");
   if (state === "invalid") return t("browserCore.licensePlanInvalid");
   if (state === "validating") return t("browserCore.licensePlanValidating");
+  if (state === "unchecked") return t("browserCore.licensePlanUnchecked");
   return state === "valid" ? license!.plan! : t("browserCore.licensePlanUnknown");
 }
 
-export function BrowserCoreLicenseIndicator({ license, saving, source, installed, t }: {
+export function BrowserCoreLicenseIndicator({ license, saving, suspended = false, source, installed, t }: {
   license?: BrowserCoreLicenseState;
   saving: boolean;
+  /** The server validates the running channel's key only, so on another card no verdict is on its way. */
+  suspended?: boolean;
   source?: string;
   installed?: boolean;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }) {
-  const state = licenseState(license, saving);
+  const state = licenseState(license, saving, suspended);
   const pending = state === "saving" || state === "validating";
   const Icon = pending ? LoaderCircle
     : state === "missing" ? CircleAlert
     : state === "invalid" ? CircleX
     : state === "unavailable" ? CircleHelp
+    : state === "unchecked" ? CircleDashed
     : planIcons.get(license!.plan!.trim().toLowerCase()) ?? ShieldCheck;
-  const description = saving ? t("browserCore.savingLicense") : licenseStateDescription(license, t);
+  const description = saving ? t("browserCore.savingLicense") : licenseStateDescription(license, state, t);
   const label = state === "valid" ? `${t("browserCore.licensePlan")}: ${description}` : description;
   const tone = state === "invalid" ? "invalid" : state === "missing" || state === "unavailable" || installed === false ? "warning" : state === "valid" ? "valid" : "neutral";
   const showDetails = !pending && state !== "missing";

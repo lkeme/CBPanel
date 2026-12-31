@@ -90,7 +90,7 @@ export async function publishRelease({ directory, repository, refName, sha, vers
   const { assets } = await prepareRelease(directory, { repository, tag, sha, version, requiredKinds });
   if (!token) throw new Error("GITHUB_TOKEN is required to publish the release.");
   const apiBase = `https://api.github.com/repos/${repository}`;
-  async function request(endpoint, { method = "GET", body, allowMissing = false, upload = false } = {}) {
+  async function request(endpoint, { method = "GET", body, upload = false } = {}) {
     const response = await fetchImpl(upload ? endpoint : `${apiBase}${endpoint}`, {
       method,
       headers: {
@@ -101,7 +101,6 @@ export async function publishRelease({ directory, repository, refName, sha, vers
       },
       ...(body === undefined ? {} : { body: upload ? body : JSON.stringify(body) }),
     });
-    if (allowMissing && response.status === 404) return undefined;
     if (!response.ok) throw new Error(`GitHub ${method} ${endpoint}: HTTP ${response.status} ${await response.text()}`);
     if (response.status === 204) return undefined;
     return response.json();
@@ -123,12 +122,14 @@ export async function publishRelease({ directory, repository, refName, sha, vers
     // A suffixed tag (`v1.2.3-rc.1`) is a prerelease and must never become "latest".
     prerelease: tag !== `v${version}`,
   };
-  let release = await request(`/releases/tags/${tag}`, { allowMissing: true });
-  if (release && !release.draft) {
+  // `GET /releases/tags/{tag}` only knows published releases, so a draft left by a failed attempt has to be
+  // looked up in the list.
+  const existing = (await list("/releases")).filter((item) => item.tag_name === tag);
+  if (existing.some((item) => !item.draft)) {
     // A published release is immutable from this workflow's perspective.
     throw new Error(`Release ${tag} is already published.`);
   }
-  release ??= await request("/releases", { method: "POST", body: { ...description, draft: true } });
+  const release = existing[0] ?? await request("/releases", { method: "POST", body: { ...description, draft: true } });
 
   // A previous attempt may have stopped mid-upload; reuse the draft but drop partial assets.
   for (const asset of await list(`/releases/${release.id}/assets`)) {

@@ -34,15 +34,8 @@ export function DesktopTitlebar({
 
   return (
     <header className="desktop-titlebar">
-      <div
-        className="titlebar-drag-region"
-        data-tauri-drag-region
-        onDoubleClick={(event) => {
-          event.preventDefault();
-          event.stopPropagation();
-          runWindowCommand("toggleMaximize");
-        }}
-      >
+      {/* Tauri maximizes on a double click of a drag region; a handler here would undo it. */}
+      <div className="titlebar-drag-region" data-tauri-drag-region>
         <AppMark className="titlebar-app-mark app-icon-mark" dragRegion />
         <span data-tauri-drag-region>{brandLabel}</span>
         {versions?.wrapper && <small className="titlebar-versions" data-tauri-drag-region>| {versions.wrapper}</small>}

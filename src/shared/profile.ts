@@ -14,6 +14,9 @@ import { resolveLocalizedText, type Translator } from "./reportText";
 import { networkCheckCountryCode } from "./networkCheckDisplay";
 import { WATERMARK_STYLES, buildWatermarkScript, type WatermarkStyle } from "./watermark";
 import { buildVoicesScript, voicesSeed } from "./voices";
+import { coerceFields, oneOf, stringItems } from "./profileCoercion";
+import { type ProxyRemoval, assertProxyNotRemoved, normalizeProxyRemoval, pendingProxyRemoval, proxyRemovalText } from "./proxyRemoval";
+import { SECRET_MASK, maskChromiumArg, maskSensitiveText, maskSensitiveValues } from "./secretMasking";
 import {
   XRAY_IP_STRATEGIES,
   XRAY_UTLS_PREFERENCES,
@@ -23,6 +26,8 @@ import {
   maskXrayShareLink,
   parseXrayShareLink,
   tryParseXrayShareLink,
+  xrayInsecureIgnored,
+  xrayUnsupportedReason,
 } from "./xray";
 
 export type ProfileMode = "persistent" | "ephemeral";
@@ -83,6 +88,11 @@ export interface ProxySettings {
   ipStrategy: XrayIpStrategy;
   /** The node's own uTLS ClientHello, or "" to inherit the global Xray setting. */
   utlsFingerprint: XrayUtlsPreference;
+  /**
+   * Set when the library proxy this environment used was removed. It blocks every launch until the
+   * user picks another proxy or turns the proxy off; see `pendingProxyRemoval`.
+   */
+  removed?: ProxyRemoval;
 }
 
 export type ProxyUrlParts = Pick<ProxySettings, "scheme" | "host" | "port" | "username" | "password">;
@@ -121,11 +131,11 @@ export interface RuntimeSettings {
   /** Page overlay that identifies this environment. `off` injects nothing at all. */
   watermark: WatermarkStyle;
   /**
-   * Shapes `speechSynthesis.getVoices()` into a stable per-environment subset. On by default like
-   * `geoip`, not off like `watermark`: the raw host list is identical in every environment, so
-   * leaving it alone is an anti-leak gap rather than a visible feature.
+   * Shapes `speechSynthesis.getVoices()` into a stable per-environment subset. Off by default: the
+   * replaced method can be told from the native one (see `buildVoicesScript`), which marks an
+   * environment as modified more reliably than a voice list shared with the host's other environments.
    */
-  voices: boolean;
+  voiceSubset: boolean;
   /**
    * A launch input, not a stored setting: the directories come from the environment's bound
    * extensions, resolved by the extension service immediately before the browser starts. It is
@@ -339,8 +349,8 @@ export interface ProfilePreflightXrayEngine {
   binaryPath?: string;
   version?: string;
   detail?: string;
-  /** The front proxy the profile names, resolved: a missing or disabled one is a launch failure. */
-  preProxy?: { id: string; name?: string; ok: boolean; detail?: string };
+  /** The front proxy the profile names, resolved: a missing, disabled or itself chained one is a launch failure. */
+  preProxy?: { id: string; name?: string; ok: boolean; detail?: string | LocalizedText; insecureIgnored?: boolean };
 }
 
 export interface ProfilePreflightReport {
@@ -774,11 +784,7 @@ export function defaultProfile(input: Partial<BrowserProfile> = {}): BrowserProf
       geoip: true,
       searchEngine: "",
       watermark: "off",
-      // On for the same reason as geoip: the host reports one identical voice list to every
-      // environment, which is a correlation signal and a platform mismatch for macos/linux profiles.
-      // A stored row that predates the field lands here too: mergeProfile drops undefined input and
-      // keeps this base value.
-      voices: true,
+      voiceSubset: false,
       extensionPaths: [],
       extraArgs: [],
     },
@@ -811,39 +817,68 @@ function normalizeWatermarkStyle(value: unknown): WatermarkStyle {
   return typeof value === "string" && WATERMARK_STYLE_VALUES.has(value) ? (value as WatermarkStyle) : "off";
 }
 
-// A non-boolean `voices` from a hand-edited file or a share string must never reach the launcher: only
-// a real boolean is accepted, everything else falls back to the profile's own value (`true` unless the
-// stored row explicitly turned shaping off).
-function normalizeVoicesToggle(value: unknown, fallback: boolean): boolean {
+// A non-boolean value from a hand-edited file or a share string must never reach the launcher: only a
+// real boolean is accepted, everything else falls back to the profile's own value.
+function normalizeVoiceSubsetToggle(value: unknown, fallback: boolean): boolean {
   return typeof value === "boolean" ? value : fallback;
+}
+
+/**
+ * Up to 1.0.24 this toggle was stored as `voices`, defaulted to on, and was saved with every profile, so
+ * a stored `true` does not say whether anyone chose it. The old key is dropped instead of carried over:
+ * those profiles, and backups or share strings from those builds, start from the undetectable state.
+ */
+function withoutRetiredVoicesToggle(runtime: Partial<RuntimeSettings> | undefined): Partial<RuntimeSettings> {
+  const { voices: _retired, ...rest } = (runtime ?? {}) as Partial<RuntimeSettings> & { voices?: unknown };
+  return rest;
 }
 
 export function mergeProfile(base: BrowserProfile, input: Partial<BrowserProfile>): BrowserProfile {
   const cleanInput = omitUndefined(input);
+  const runtime = coerceFields(base.runtime, withoutRetiredVoicesToggle(cleanInput.runtime));
+  const viewport = coerceFields(base.viewport, cleanInput.viewport);
+  const fingerprint = coerceFields(base.fingerprint, cleanInput.fingerprint);
   return {
     ...base,
-    ...cleanInput,
-    tags: Array.isArray(cleanInput.tags) ? cleanInput.tags : base.tags,
-    proxy: { ...base.proxy, ...omitUndefined(cleanInput.proxy ?? {}) },
-    fingerprint: { ...base.fingerprint, ...omitUndefined(cleanInput.fingerprint ?? {}) },
+    ...coerceFields(base, cleanInput),
+    mode: oneOf(cleanInput.mode, ["persistent", "ephemeral"], base.mode),
+    tags: stringItems(cleanInput.tags, base.tags),
+    proxy: {
+      ...base.proxy,
+      ...coerceFields(base.proxy, cleanInput.proxy),
+      // Any other truthy value has always meant "on"; reading it as "off" would launch without the proxy.
+      enabled: Boolean(cleanInput.proxy?.enabled ?? base.proxy.enabled),
+    },
+    fingerprint: {
+      ...base.fingerprint,
+      ...fingerprint,
+      // This field and `searchEngine` have a validator that names a wrong type; only `normalizeProfile`,
+      // which every stored and imported profile passes, replaces one.
+      maxTouchPoints: fingerprint.maxTouchPoints ?? cleanInput.fingerprint?.maxTouchPoints ?? base.fingerprint.maxTouchPoints,
+      webrtcIp: oneOf(fingerprint.webrtcIp, ["off", "auto", "custom"], base.fingerprint.webrtcIp),
+    },
     runtime: {
       ...base.runtime,
-      ...omitUndefined(cleanInput.runtime ?? {}),
-      watermark: normalizeWatermarkStyle(cleanInput.runtime?.watermark ?? base.runtime.watermark),
-      voices: normalizeVoicesToggle(cleanInput.runtime?.voices, base.runtime.voices),
+      ...runtime,
+      searchEngine: runtime.searchEngine ?? cleanInput.runtime?.searchEngine ?? base.runtime.searchEngine,
+      watermark: normalizeWatermarkStyle(runtime.watermark ?? base.runtime.watermark),
+      voiceSubset: normalizeVoiceSubsetToggle(cleanInput.runtime?.voiceSubset, base.runtime.voiceSubset),
       // The manual path list is gone: a stored profile that still carries one drops it here rather
       // than reaching the launch switches. Extension directories are resolved at launch time by the
       // extension service, so the only stored source of them is the binding table.
       extensionPaths: [],
-      extraArgs: Array.isArray(cleanInput.runtime?.extraArgs)
-        ? cleanInput.runtime.extraArgs
-        : base.runtime.extraArgs,
+      extraArgs: stringItems(runtime.extraArgs, base.runtime.extraArgs),
     },
-    viewport: { ...base.viewport, ...omitUndefined(cleanInput.viewport ?? {}) },
-    advanced: { ...base.advanced, ...omitUndefined(cleanInput.advanced ?? {}) },
+    viewport: {
+      ...base.viewport,
+      ...viewport,
+      mode: oneOf(viewport.mode, ["fixed", "native"], base.viewport.mode),
+      colorScheme: oneOf(viewport.colorScheme, ["light", "dark", "no-preference"], base.viewport.colorScheme),
+    },
+    advanced: { ...base.advanced, ...coerceFields(base.advanced, cleanInput.advanced) },
     verification: {
       ...base.verification,
-      ...omitUndefined(cleanInput.verification ?? {}),
+      ...coerceFields(base.verification, cleanInput.verification),
       detectionChecks: normalizeDetectionChecks(cleanInput.verification?.detectionChecks),
     },
   };
@@ -865,6 +900,7 @@ export function normalizeProfile(input: Partial<BrowserProfile>): BrowserProfile
       ...profile.runtime,
       launcher: "playwright-context",
       headless: false,
+      searchEngine: typeof profile.runtime.searchEngine === "string" ? profile.runtime.searchEngine : "",
     },
     updatedAt: profile.updatedAt || nowIso(),
     verification: {
@@ -917,6 +953,7 @@ function normalizeFingerprintSettings(fingerprint: FingerprintSettings): Fingerp
   return {
     ...rest,
     platform: normalizeFingerprintPlatform(rest.platform),
+    maxTouchPoints: typeof rest.maxTouchPoints === "string" ? rest.maxTouchPoints : "",
   };
 }
 
@@ -1057,17 +1094,6 @@ export function applyProfilePreset(profile: BrowserProfile, presetId: ProfilePre
   }
 
   return normalizeProfile(next);
-}
-
-export function linesFromText(value: string): string[] {
-  return value
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-}
-
-export function textFromLines(value: string[]): string {
-  return value.join("\n");
 }
 
 export function defaultDetectionChecks(): DetectionCheckRecord[] {
@@ -1211,8 +1237,10 @@ export function normalizeXrayUtlsPreference(value: unknown): XrayUtlsPreference 
 export function normalizeProxySettings(proxy: ProxySettings): ProxySettings {
   const scheme = normalizeProxyScheme(proxy.scheme) ?? "http";
   const shareLink = typeof proxy.shareLink === "string" ? proxy.shareLink.trim() : "";
+  const { removed: _removed, ...settings } = proxy;
   const normalized: ProxySettings = {
-    ...proxy,
+    ...settings,
+    raw: cleanProxyRaw(proxy),
     scheme,
     shareLink,
     preProxyId: typeof proxy.preProxyId === "string" ? proxy.preProxyId.trim() : "",
@@ -1229,7 +1257,24 @@ export function normalizeProxySettings(proxy: ProxySettings): ProxySettings {
     normalized.username = "";
     normalized.password = "";
   }
-  return normalized;
+  const removed = pendingProxyRemoval({ ...normalized, removed: normalizeProxyRemoval(proxy.removed) });
+  return removed ? { ...normalized, removed } : normalized;
+}
+
+const DISABLED_PROXY_LABEL = "未启用";
+
+/**
+ * Exports up to 1.0.24 wrote the display label for "no proxy" into `raw`, where it outranks a valid
+ * host and port. A second export cycle read the label as a host name and stored its punycode form.
+ * Any other text that is no proxy URL is dropped only when host and port can take over.
+ */
+function cleanProxyRaw(proxy: ProxySettings): string {
+  const raw = proxy.raw.trim();
+  if (!raw) return proxy.raw;
+  if (raw === DISABLED_PROXY_LABEL || /^(?:http:\/\/)?xn--drrp55bchk\/?$/i.test(raw)) return "";
+  if (parseProxyUrlInput(raw) || !proxy.host.trim() || !proxy.port.trim()) return proxy.raw;
+  const scheme = raw.match(/^([a-z][a-z0-9+.-]*):\/\//i)?.[1];
+  return !scheme || normalizeProxyScheme(scheme) ? "" : proxy.raw;
 }
 
 /** Whether a launch through this proxy has to go through the Xray engine rather than straight to CloakBrowser. */
@@ -1294,6 +1339,17 @@ function xrayProxyUrl(proxy: Pick<ProxySettings, "shareLink">): string | undefin
   return `xray://${host}:${parsed.summary.port}`;
 }
 
+/**
+ * The port as written. A parsed URL reports none when it equals the scheme's default, so `:80` and
+ * `:443` have to be read from the text; a URL that names no port still has none.
+ */
+function explicitUrlPort(url: URL, text: string): string {
+  if (url.port) return url.port;
+  const authority = text.slice(text.indexOf("://") + 3).split(/[/?#\\]/, 1)[0];
+  const port = authority.slice(authority.lastIndexOf("@") + 1).match(/:(\d+)$/)?.[1];
+  return port ? String(Number(port)) : "";
+}
+
 export function parseProxyUrlInput(value: string): ProxyUrlParts | undefined {
   const trimmed = value.trim();
   if (!trimmed) return undefined;
@@ -1302,14 +1358,15 @@ export function parseProxyUrlInput(value: string): ProxyUrlParts | undefined {
     const raw = trimmed.includes("://") ? trimmed : `http://${trimmed}`;
     const url = new URL(raw);
     const scheme = normalizeProxyScheme(url.protocol.replace(":", ""));
-    if (!scheme || !url.hostname || !url.port) {
+    const port = explicitUrlPort(url, raw);
+    if (!scheme || !url.hostname || !port) {
       return undefined;
     }
 
     return {
       scheme,
       host: url.hostname,
-      port: url.port,
+      port,
       username: decodeURIComponent(url.username.replace(/%(?![0-9A-Fa-f]{2})/g, "%25")),
       password: decodeURIComponent(url.password.replace(/%(?![0-9A-Fa-f]{2})/g, "%25")),
     };
@@ -1319,9 +1376,10 @@ export function parseProxyUrlInput(value: string): ProxyUrlParts | undefined {
 }
 
 export function proxyUrlFromParts(proxy: ProxyUrlParts): string {
-  const host = proxy.host.trim();
+  const address = proxy.host.trim();
   const port = proxy.port.trim();
-  if (!host || !port) return "";
+  if (!address || !port) return "";
+  const host = address.includes(":") && !address.startsWith("[") ? `[${address}]` : address;
   const scheme = normalizeProxyScheme(proxy.scheme);
   if (!scheme) return "";
   // The node's credentials live in the share link, never in the URL.
@@ -1344,9 +1402,8 @@ export function buildProxyUrl(proxy: ProxySettings): string | undefined {
     const parsed = parseProxyUrlInput(raw);
     return parsed ? proxyUrlFromParts(parsed) : undefined;
   }
-  if (!proxy.host.trim() || !proxy.port.trim()) return undefined;
-
-  return proxyUrlFromParts(proxy);
+  const url = proxyUrlFromParts(proxy);
+  return parseProxyUrlInput(url) ? url : undefined;
 }
 
 export function buildProxyOption(proxy: ProxySettings): string | RuntimeProxyOption | undefined {
@@ -1421,29 +1478,21 @@ export function geoipInjectsWebrtcExitIp(
 }
 
 export function maskProxyUrl(proxyUrl: string | undefined): string {
-  if (!proxyUrl) return "未启用";
+  if (!proxyUrl) return DISABLED_PROXY_LABEL;
   try {
-    const url = new URL(proxyUrl.includes("://") ? proxyUrl : `http://${proxyUrl}`);
-    if (url.username || url.password) {
-      url.username = url.username ? decodeURIComponent(url.username) : "";
-      url.password = url.password ? "****" : "";
-    }
-    return url.toString().replace(/\/$/, "");
+    const text = proxyUrl.includes("://") ? proxyUrl : `http://${proxyUrl}`;
+    const url = new URL(text);
+    if (url.username) url.username = decodeURIComponent(url.username);
+    const auth = url.username || url.password ? `${url.username}${url.password ? `:${SECRET_MASK}` : ""}@` : "";
+    const port = explicitUrlPort(url, text);
+    return `${url.protocol}//${auth}${url.hostname}${port ? `:${port}` : ""}${url.pathname}${url.search}${url.hash}`.replace(/\/$/, "");
   } catch {
-    return proxyUrl.replace(/\/\/([^:@/]+):([^@/]+)@/, "//$1:****@");
+    return proxyUrl.replace(/\/\/([^:@/]+):([^@/]+)@/, `//$1:${SECRET_MASK}@`);
   }
 }
 
 export function maskProxyUrlForDisplay(proxyUrl: string | undefined): string {
-  if (!proxyUrl) return "未启用";
-  try {
-    const url = new URL(proxyUrl.includes("://") ? proxyUrl : `http://${proxyUrl}`);
-    if (url.username) url.username = decodeURIComponent(url.username);
-    if (url.password) url.password = "****";
-    return url.toString().replace(/\/$/, "");
-  } catch {
-    return proxyUrl.replace(/\/\/([^:@/]+):([^@/]+)@/, "//$1:****@");
-  }
+  return maskProxyUrl(proxyUrl);
 }
 
 export function maskProfileSecrets(profile: BrowserProfile): BrowserProfile {
@@ -1451,10 +1500,11 @@ export function maskProfileSecrets(profile: BrowserProfile): BrowserProfile {
     ...profile,
     proxy: {
       ...profile.proxy,
-      raw: maskProxyUrl(profile.proxy.raw),
-      password: profile.proxy.password ? "****" : "",
+      raw: profile.proxy.raw.trim() ? maskProxyUrl(profile.proxy.raw) : "",
+      password: profile.proxy.password ? SECRET_MASK : "",
       shareLink: maskXrayShareLink(profile.proxy.shareLink ?? ""),
     },
+    runtime: { ...profile.runtime, extraArgs: profile.runtime.extraArgs.map(maskChromiumArg) },
     advanced: {
       launchOptionsJson: maskAdvancedJsonString(profile.advanced.launchOptionsJson),
       contextOptionsJson: maskAdvancedJsonString(profile.advanced.contextOptionsJson),
@@ -1468,7 +1518,7 @@ function maskAdvancedJsonString(value: string): string {
   try {
     return JSON.stringify(maskSensitiveValues(JSON.parse(trimmed)), null, 2);
   } catch {
-    return value.replace(/("(?:password|token|secret|credential)"\s*:\s*")([^"]*)(")/gi, "$1****$3");
+    return maskSensitiveText(value);
   }
 }
 
@@ -1513,22 +1563,24 @@ function chromiumArgKey(arg: string): string {
   return arg.trim().split("=", 1)[0].toLowerCase();
 }
 
-/**
- * Whether the profile asks for pass-through, whether through a raw arg or through a seed field that
- * holds one of the reserved values. The seed reaches the binary the same way, so both are the same
- * state for the mixed-mode finding.
- */
-function fingerprintOffRawArg(profile: Pick<BrowserProfile, "runtime">): string | undefined {
+/** The value of the `--fingerprint` argument in effect: the wrapper keeps the last one it is given. */
+function fingerprintArgValue(profile: Pick<BrowserProfile, "runtime">): string | undefined {
   return profile.runtime.extraArgs
-    .map((arg) => arg.trim())
-    .find((arg) => {
-      const [key, value = ""] = arg.split("=", 2);
-      return key.toLowerCase() === "--fingerprint" && FINGERPRINT_OFF_VALUES.has(value.trim().toLowerCase());
-    });
+    .map((arg) => arg.trim().split("=", 2))
+    .filter(([key, value = ""]) => key.toLowerCase() === "--fingerprint" && value.trim())
+    .at(-1)?.[1]?.trim();
 }
 
-function fingerprintOffFromSeed(profile: Pick<BrowserProfile, "fingerprint">): boolean {
-  return FINGERPRINT_OFF_VALUES.has(profile.fingerprint.seed.trim().toLowerCase());
+function isFingerprintOff(value: string): boolean {
+  return FINGERPRINT_OFF_VALUES.has(value.trim().toLowerCase());
+}
+
+/**
+ * Whether the launch asks for pass-through, through a raw arg or through a seed field that holds one
+ * of the reserved values. Chromium Args follow the generated seed flag, so an argument decides alone.
+ */
+function fingerprintOff(profile: Pick<BrowserProfile, "runtime" | "fingerprint">): boolean {
+  return isFingerprintOff(fingerprintArgValue(profile) ?? profile.fingerprint.seed);
 }
 
 /**
@@ -1536,13 +1588,8 @@ function fingerprintOffFromSeed(profile: Pick<BrowserProfile, "fingerprint">): b
  * values (those are the Fingerprint Off quick argument, not an identity).
  */
 export function explicitFingerprintArg(profile: Pick<BrowserProfile, "runtime">): string | undefined {
-  const arg = profile.runtime.extraArgs
-    .map((value) => value.trim())
-    .find((value) => {
-      const [key, raw = ""] = value.split("=", 2);
-      return key.toLowerCase() === "--fingerprint" && raw.trim() && !FINGERPRINT_OFF_VALUES.has(raw.trim().toLowerCase());
-    });
-  return arg?.split("=", 2)[1]?.trim() || undefined;
+  const value = fingerprintArgValue(profile);
+  return value && !isFingerprintOff(value) ? value : undefined;
 }
 
 /**
@@ -1560,13 +1607,11 @@ export type IdentitySource =
 export function identitySource(profile: Pick<BrowserProfile, "mode" | "runtime" | "fingerprint">): IdentitySource {
   // Pass-through outranks everything: the binary strips the seed and the platform spoofing, so no seed
   // file is read and no stored value applies.
-  if (fingerprintOffRawArg(profile) || fingerprintOffFromSeed(profile)) {
-    return { kind: "passthrough" };
-  }
+  if (fingerprintOff(profile)) return { kind: "passthrough" };
   const arg = explicitFingerprintArg(profile);
   if (arg) return { kind: "arg", value: arg };
   const stored = profile.fingerprint.seed.trim();
-  if (stored && !FINGERPRINT_OFF_VALUES.has(stored.toLowerCase())) return { kind: "stored", value: stored };
+  if (stored) return { kind: "stored", value: stored };
   return profile.mode === "persistent" ? { kind: "persistent-file" } : { kind: "ephemeral-random" };
 }
 
@@ -1593,7 +1638,7 @@ function rawArgsOverridingGenerated(profile: BrowserProfile): string[] {
   for (const arg of raw) {
     const key = chromiumArgKey(arg);
     // Pass-through has its own finding; it is not an accidental duplicate of the seed flag.
-    if (key === "--fingerprint" && FINGERPRINT_OFF_VALUES.has((arg.split("=", 2)[1] ?? "").trim().toLowerCase())) continue;
+    if (key === "--fingerprint" && fingerprintOff(profile)) continue;
     if (generated.has(key)) overridden.add(key);
   }
   return [...overridden];
@@ -1605,7 +1650,7 @@ function rawArgsOverridingGenerated(profile: BrowserProfile): string[] {
  * apply, so the browser reports the real machine's fingerprint.
  */
 function fingerprintOffConflicts(profile: BrowserProfile): string[] {
-  if (!fingerprintOffRawArg(profile) && !fingerprintOffFromSeed(profile)) return [];
+  if (!fingerprintOff(profile)) return [];
   const sources: string[] = [];
   if (profile.runtime.geoip) sources.push("GeoIP");
   if (profile.fingerprint.timezone.trim()) sources.push("timezone");
@@ -1793,6 +1838,7 @@ export function buildLaunchPreview(
 ): LaunchPreview {
   const issue = upstreamOptionIssues(profile)[0];
   if (issue) throw new Error(issue.message);
+  assertProxyNotRemoved(profile.proxy);
   const advanced = profile.advanced;
   const proxy = buildProxyUrl(profile.proxy);
   const proxyOption = buildProxyOption(profile.proxy);
@@ -1876,6 +1922,8 @@ export function preflightProfile(
     pushPreflight(items, { id: issue.id, category: "runtime", severity: "fail", title: localizedText(issue.title), detail: localizedText(issue.detail), actions: [openTabAction(issue.target, "preflightItem.action.adjustRuntimeOption")] });
   }
   const proxyUrl = buildProxyUrl(profile.proxy);
+  const removal = pendingProxyRemoval(profile.proxy);
+  const removalText = removal && proxyRemovalText(removal);
   const webrtcMode = effectiveWebrtcIpMode(profile, proxyUrl);
   let preview: LaunchPreview | undefined;
   let launch: SessionLaunchPlan | undefined;
@@ -1937,8 +1985,10 @@ export function preflightProfile(
       category: "runtime",
       severity: "fail",
       title: localizedText("preflightItem.launchPreview.title"),
-      detail: externalText((error as Error).message),
-      actions: [openTabAction("advanced", "preflightItem.action.checkJson")],
+      detail: removalText ? localizedText(removalText.key, removalText.params) : externalText((error as Error).message),
+      actions: [removalText
+        ? openTabAction("proxy", "preflightItem.action.completeProxy")
+        : openTabAction("advanced", "preflightItem.action.checkJson")],
     });
   }
 
@@ -2017,19 +2067,38 @@ export function preflightProfile(
 
   if (profile.proxy.enabled) {
     const xrayNode = describeXrayProxy(profile.proxy);
+    const unsupported = xrayUnsupportedReason(profile.proxy);
+    const insecureIgnored = xrayInsecureIgnored(profile.proxy);
+    const preProxy = environment.xrayEngine?.preProxy;
     pushPreflight(items, {
       id: "proxy-config",
       category: "network",
-      severity: proxyUrl ? "pass" : "fail",
+      severity: !proxyUrl || unsupported ? "fail" : insecureIgnored || preProxy?.insecureIgnored ? "warn" : "pass",
       title: localizedText("preflightItem.proxyConfig.title"),
-      detail: proxyUrl
+      detail: unsupported
+        ? localizedText("preflightItem.proxyConfig.detail.unsupported", { reason: localizedText(`xray.unsupported.${unsupported}`) })
+        : proxyUrl && insecureIgnored
+        ? localizedText("preflightItem.proxyConfig.detail.insecureIgnored", {
+            proxy: maskProxyUrl(proxyUrl),
+            node: xrayNode ?? "",
+            notice: localizedText("xray.insecureIgnored"),
+          })
+        : proxyUrl && preProxy?.insecureIgnored
+        ? localizedText("preflightItem.proxyConfig.detail.preProxyInsecureIgnored", {
+            proxy: maskProxyUrl(proxyUrl),
+            name: preProxy.name ?? preProxy.id,
+            notice: localizedText("xray.insecureIgnored"),
+          })
+        : proxyUrl
         ? xrayNode
           ? localizedText("preflightItem.proxyConfig.detail.xrayNode", { proxy: maskProxyUrl(proxyUrl), node: xrayNode })
           : localizedText("preflightItem.proxyConfig.detail.configured", { proxy: maskProxyUrl(proxyUrl) })
-        : profile.proxy.scheme === "xray"
-          ? localizedText("preflightItem.proxyConfig.detail.unparsable", { message: xrayShareLinkProblem(profile.proxy.shareLink) })
-          : localizedText("preflightItem.proxyConfig.detail.incomplete"),
-      actions: proxyUrl ? undefined : [openTabAction("proxy", "preflightItem.action.completeProxy")],
+        : removalText
+          ? localizedText(removalText.key, removalText.params)
+          : profile.proxy.scheme === "xray"
+            ? localizedText("preflightItem.proxyConfig.detail.unparsable", { message: xrayShareLinkProblem(profile.proxy.shareLink) })
+            : localizedText("preflightItem.proxyConfig.detail.incomplete"),
+      actions: proxyUrl && !unsupported ? undefined : [openTabAction("proxy", "preflightItem.action.completeProxy")],
     });
     // A hard requirement (node or chain) is reported even without engine information; a plain proxy
     // routed through the engine by settings is reported when the environment says it will be.
@@ -2303,14 +2372,20 @@ function generateLaunchCodeFromPreview(profile: BrowserProfile, preview: LaunchP
   // claim the panel does less than it does. Each entry is empty when its feature is off, exactly like
   // the launcher: the snippet then shows no injection call at all, and a profile with both off stays
   // byte-identical to the pre-shaping output.
+  const identity = identitySource(profile);
+  const identityValue = identity.kind === "arg" || identity.kind === "stored" ? identity.value : "";
   const initScripts = [
     buildWatermarkScript(profile.name, profile.runtime.watermark),
     buildVoicesScript(
-      voicesSeed(profile.fingerprint.seed, profile.id),
+      voicesSeed(identityValue, profile.id),
       profile.fingerprint.locale,
-      profile.runtime.voices,
+      profile.runtime.voiceSubset === true,
     ),
   ].filter(Boolean);
+  // The panel seeds the subset from the identity of the running browser; a pasted snippet cannot know it.
+  const voicesNote = profile.runtime.voiceSubset && !identityValue
+    ? "\n// The voice subset below is fixed. CBPanel derives it from each launch's identity instead."
+    : "";
   const contextInjections = initScripts
     .map((script) => `\nawait context.addInitScript(${initScriptLiteral(script)});`)
     .join("");
@@ -2324,7 +2399,7 @@ function generateLaunchCodeFromPreview(profile: BrowserProfile, preview: LaunchP
 
   return `import { ${preview.importName} } from '${preview.importPath}';
 
-const context = await ${preview.importName}(${optionsJson});${contextInjections}${firstPage}
+const context = await ${preview.importName}(${optionsJson});${voicesNote}${contextInjections}${firstPage}
 
 // await context.close();`;
 }
@@ -2425,6 +2500,8 @@ export function auditProfile(profile: BrowserProfile): ProfileAuditReport {
     pushAudit(items, { id: issue.id, category: "runtime", severity: "fail", title: localizedText(issue.title), detail: localizedText(issue.detail) });
   }
   const proxy = buildProxyUrl(profile.proxy);
+  const removal = pendingProxyRemoval(profile.proxy);
+  const removalText = removal && proxyRemovalText(removal);
   const webrtcMode = effectiveWebrtcIpMode(profile, proxy);
 
   pushAudit(items, {
@@ -2442,11 +2519,13 @@ export function auditProfile(profile: BrowserProfile): ProfileAuditReport {
   pushAudit(items, {
     id: "proxy",
     category: "network",
-    severity: proxy ? "pass" : "warn",
+    severity: proxy ? "pass" : removalText ? "fail" : "warn",
     title: localizedText("profileAudit.proxy.title"),
     detail: proxy
       ? localizedText("profileAudit.proxy.detail.configured", { proxy: maskProxyUrl(proxy) })
-      : localizedText("profileAudit.proxy.detail.missing"),
+      : removalText
+        ? localizedText(removalText.key, removalText.params)
+        : localizedText("profileAudit.proxy.detail.missing"),
   });
 
   pushAudit(items, {
@@ -2510,7 +2589,7 @@ export function auditProfile(profile: BrowserProfile): ProfileAuditReport {
   }
 
   const seedArg = buildFingerprintArgs(profile).reverse().find((arg) => arg.split("=")[0] === "--fingerprint");
-  const seedDisabled = seedArg === "--fingerprint=off";
+  const seedDisabled = fingerprintOff(profile);
   pushAudit(items, {
     id: "fingerprint-seed",
     category: "identity",
@@ -2628,23 +2707,6 @@ function maskLaunchPreview(preview: LaunchPreview): LaunchPreview {
   };
 }
 
-function maskSensitiveValues(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(maskSensitiveValues);
-  if (!value || typeof value !== "object") return value;
-
-  const result: Record<string, unknown> = {};
-  for (const [key, item] of Object.entries(value)) {
-    if (/password|token|secret|credential/i.test(key)) {
-      result[key] = "****";
-    } else if (key === "proxy" && typeof item === "string") {
-      result[key] = maskProxyUrl(item);
-    } else {
-      result[key] = maskSensitiveValues(item);
-    }
-  }
-  return result;
-}
-
 function getRuntimeQuickArg(id: RuntimeQuickArgId): RuntimeQuickArg {
   const quickArg = RUNTIME_QUICK_ARGS.find((item) => item.id === id);
   if (!quickArg) throw new Error(`Unknown runtime quick arg: ${id}`);
@@ -2752,7 +2814,7 @@ function pushXrayEnginePreflight(
         ? preProxy.ok
           ? localizedText("preflightItem.xrayPreProxy.detail.linked", { name: preProxy.name ?? preProxy.id })
           : preProxy.detail
-            ? externalText(preProxy.detail)
+            ? typeof preProxy.detail === "string" ? externalText(preProxy.detail) : preProxy.detail
             : localizedText("preflightItem.xrayPreProxy.detail.unavailable")
         : localizedText("preflightItem.xrayPreProxy.detail.unknown"),
       actions: preProxy && !preProxy.ok ? [openTabAction("proxy", "preflightItem.action.adjustPreProxy")] : undefined,

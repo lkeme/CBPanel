@@ -4,9 +4,51 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { translate, type TranslationKey } from "../../i18n";
+import type { ExtensionEntity } from "../../shared/entities";
 import { defaultProfile, setRuntimeQuickArg } from "../../shared/profile";
+import { click, find, findAll, mount } from "../../testing/reactDom";
 import { TooltipProvider } from "../ui/tooltip";
 import { ExtensionBindingPanel } from "./ProfileEditorAdvancedPanels";
+
+function extension(id: string, status: ExtensionEntity["status"] = "enabled"): ExtensionEntity {
+  return {
+    id, name: id, status, sourceKind: "local-directory", sourceUrl: "", localPath: `/extensions/${id}`,
+    version: "1.0", description: "", installState: "installed", updatePolicy: "pinned",
+    permissions: [], hostPermissions: [], permissionRisks: [], createdAt: "", updatedAt: "",
+  };
+}
+
+test("the editor shows only the disabled badge in the title and keeps the binding controls available", async () => {
+  const changes: [string, boolean][] = [];
+  const render = (extensions: ExtensionEntity[], boundExtensionIds: string[]) => React.createElement(ExtensionBindingPanel, {
+    extensions, boundExtensionIds, busy: "", draft: defaultProfile(), draftIsNew: false, t,
+    setDraftExtensionBinding: async ({ id }, bound) => { changes.push([id, bound]); },
+  });
+  const off = extension("off", "disabled");
+  const panel = await mount(render([extension("available"), off, extension("hidden", "disabled")], ["off"]));
+  const rows = () => findAll((element) => element.className.split(" ").includes("extension-binding-row"));
+  const toggle = (row: Element) => find((element) => element.className.includes("binding-toggle"), row);
+  const [available, disabled] = rows();
+  assert.equal(rows().length, 2);
+  const badge = find((element) => element.className === "entity-badge", panel.container);
+  assert.equal(badge.textContent, t("status.disabled"));
+  assert.ok(find((element) => element.className === "extension-binding-title", disabled).contains(badge));
+  assert.equal(findAll((element) => element.className === "extension-binding-note", disabled).length, 0);
+  assert.match(disabled.className, /is-disabled/);
+  assert.doesNotMatch(panel.container.textContent ?? "", /已安装|已绑定|未绑定/);
+  assert.equal(toggle(available).getAttribute("aria-label"), "绑定");
+  assert.equal(toggle(disabled).getAttribute("aria-label"), "解绑");
+  await click(toggle(available));
+  await click(toggle(disabled));
+  assert.deepEqual(changes, [["available", true], ["off", false]]);
+
+  await panel.render(render([off], []));
+  assert.equal(rows().length, 0);
+  assert.ok(find((element) => element.tagName === "STRONG" && element.textContent === t("editor.noEnabledExtensions")));
+  await panel.render(render([extension("off")], ["off"]));
+  assert.doesNotMatch(rows()[0].textContent ?? "", /已绑定|已停用/);
+  assert.equal(toggle(rows()[0]).getAttribute("aria-label"), "解绑");
+});
 
 // The identity read-out moved to the launch tab, and the manual path list is gone (directories come from
 // the extension library alone), so this file covers the one panel that remains: the extension library.

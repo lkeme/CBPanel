@@ -1,7 +1,11 @@
 import React from "react";
+import { flushSync } from "react-dom";
 import { HelpCircle, X } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
+import { DraftInput, DraftNumberInput } from "./DraftInput";
+import { LinesTextarea } from "./LinesTextarea";
+import { useModalLayer } from "./modalLayers";
 import { Switch } from "./switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./tooltip";
 
@@ -25,29 +29,30 @@ export function Drawer({
   // role="dialog" takes its name from the author, so the heading has to be linked explicitly:
   // an unassociated <h2> leaves the drawer announced as a bare dialog.
   const titleId = React.useId();
-  // Escape closes, matching the scrim and the header button. The listener sits on window because
-  // focus is on <body> right after the drawer opens, so a handler on the panel would never fire.
-  // Nested popovers stopPropagation while they are open, so Escape dismisses the innermost first.
+  const panelRef = React.useRef<HTMLElement>(null);
   const closeRef = React.useRef(close);
   closeRef.current = close;
-  React.useEffect(() => {
-    function handleKeyDown(event: KeyboardEvent) {
-      if (event.key === "Escape") closeRef.current();
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  // Fields commit on blur, which Escape does not cause. Flushing it renders the committed value first,
+  // so the `close` called below decides about the draft as it is on screen.
+  function requestClose() {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && panelRef.current?.contains(active)) flushSync(() => active.blur());
+    closeRef.current();
+  }
+  // Escape closes, matching the scrim and the header button. Nested popovers stopPropagation while they
+  // are open and dialogs register above the drawer, so Escape dismisses the innermost first.
+  useModalLayer("drawer", requestClose);
   return (
     <div className="drawer-layer" role="dialog" aria-modal="true" aria-labelledby={titleId}>
-      <button className="drawer-scrim" aria-label={t("actions.close")} onClick={close} type="button" />
-      <section className="drawer-panel">
+      <button className="drawer-scrim" aria-label={t("actions.close")} onClick={requestClose} type="button" />
+      <section className="drawer-panel" ref={panelRef}>
         <header className="drawer-header">
           <div className="drawer-title-block">
             <h2 id={titleId}>{title}</h2>
             {subtitle && <p>{subtitle}</p>}
           </div>
           {actions}
-          <button className="icon-button" aria-label={t("actions.close")} title={t("actions.close")} onClick={close} type="button">
+          <button className="icon-button" aria-label={t("actions.close")} title={t("actions.close")} onClick={requestClose} type="button">
             <X size={18} />
           </button>
         </header>
@@ -151,7 +156,7 @@ export function NumberField({
 }) {
   return (
     <Field label={label}>
-      <input min={min} max={max} type="number" value={value} onChange={(event) => onChange(Number(event.target.value))} />
+      <DraftNumberInput min={min} max={max} value={value} onCommit={onChange} />
     </Field>
   );
 }
@@ -251,14 +256,17 @@ export function BooleanSegmented({
   );
 }
 
+/** Elements that are, or pass their props on to, exactly one native control. */
+const LABELLED_CONTROLS = new Set<unknown>(["input", "select", "textarea", DraftInput, DraftNumberInput, LinesTextarea]);
+
 function labelSingleNativeControl(
   children: React.ReactNode,
   labelId: string,
   generatedControlId: string,
 ): { children: React.ReactNode; controlId?: string } {
-  if (!React.isValidElement(children) || typeof children.type !== "string") return { children };
-  if (!["input", "select", "textarea"].includes(children.type)) return { children };
-  const child = children as React.ReactElement<Record<string, unknown>, string>;
+  if (!React.isValidElement(children)) return { children };
+  if (!LABELLED_CONTROLS.has(children.type)) return { children };
+  const child = children as React.ReactElement<Record<string, unknown>>;
   const props = child.props as {
     "aria-label"?: string;
     "aria-labelledby"?: string;

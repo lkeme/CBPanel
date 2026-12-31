@@ -38,6 +38,27 @@ test("runtime-only cleanup does not inflate the browser-data removal count", asy
   await fs.rm(directory, { recursive: true, force: true });
 });
 
+test("the Xray engine's files go with the environment, and a failure there is only a warning", async () => {
+  const directory = await makeTempDir();
+  const browserDataDir = path.join(directory, "browser-data");
+  const removedEngineData: string[] = [];
+  const service = new EnvironmentDataService({
+    browserDataDir,
+    removeEngineData: async (id) => {
+      removedEngineData.push(id);
+      if (id === "profile-locked") throw new Error("log locked");
+    },
+  });
+  await writeEnvironmentData(browserDataDir, "profile-doomed");
+
+  const result = await service.removeEnvironmentData(["profile-doomed", "profile-locked", "profile-held", ".."], new Set(["profile-held"]));
+
+  assert.deepEqual(removedEngineData, ["profile-doomed", "profile-locked"]);
+  assert.deepEqual(result.removed, ["profile-doomed"]);
+  assert.match(result.warnings.join("\n"), /profile-locked: log locked/);
+  await fs.rm(directory, { recursive: true, force: true });
+});
+
 test("browser-data success remains counted when runtime cleanup fails", async () => {
   const directory = await makeTempDir();
   const browserDataDir = path.join(directory, "browser-data");

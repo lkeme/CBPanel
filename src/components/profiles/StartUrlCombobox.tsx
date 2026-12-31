@@ -8,6 +8,7 @@ import {
   ChoiceOption,
   clampChoiceIndex,
   closeOnFocusLeave,
+  focusChoiceTrigger,
   isComposingInput,
 } from "../ui/choice-list";
 import { buildStartUrlOptions, planStartUrlKeyPress } from "./startUrlPresets";
@@ -112,6 +113,7 @@ export function StartUrlCombobox({
         <button
           aria-label={presetLabel}
           title={presetLabel}
+          onMouseDown={focusChoiceTrigger}
           onClick={() => {
             const nextOpen = !open || !showAllPresets;
             if (nextOpen) openPresets(true);
@@ -127,6 +129,7 @@ export function StartUrlCombobox({
           {visiblePresets.map((preset) => (
             <ChoiceOption
               active={activeIndex === visiblePresets.indexOf(preset) || (activeIndex < 0 && preset.url === selectedUrl)}
+              keepFocus
               key={preset.id}
               onClick={() => {
                 onChange(preset.url);

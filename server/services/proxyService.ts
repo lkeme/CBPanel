@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import { buildConnector, ProxyAgent, Socks5ProxyAgent, fetch as undiciFetch } from "undici";
+import { buildConnector, ProxyAgent, Socks5ProxyAgent, fetch as undiciFetch, type Response as UndiciResponse } from "undici";
 import type { NetworkCheckResult, NetworkGeoResult, NetworkTraceResult } from "../../src/shared/entities";
 import { buildProxyUrl, defaultProfile, type ProxySettings } from "../../src/shared/profile";
 import {
@@ -73,7 +73,7 @@ export class ProxyService {
       request: ProxyTraceRequest,
       signal: AbortSignal,
     ) => Promise<string | Partial<ProxyTraceResponse>>;
-    geoLookup?: (ip: string, signal: AbortSignal) => Promise<NetworkGeoResult | undefined>;
+    geoLookup?: (ip: string, signal: AbortSignal, proxyUrl: string) => Promise<NetworkGeoResult | undefined>;
     readLaunchGeo?: (dbPath: string | undefined, ip: string) => Promise<LaunchGeoDbLookup>;
   } = {}) {}
 
@@ -82,7 +82,7 @@ export class ProxyService {
     const traceSettings = options.traceSettings ?? DEFAULT_APP_SETTINGS.networkTrace;
     const deadline = probeDeadline(traceSettings.timeoutSeconds, options.signal);
     const exit = await this.resolveExit(proxyUrl, traceSettings, deadline);
-    const enrichedGeo = await this.lookupGeo(exit.ip, deadline, exit.values.needsGeo === true);
+    const enrichedGeo = await this.lookupGeo(proxyUrl, exit.ip, deadline, exit.values.needsGeo === true);
     options.signal?.throwIfAborted();
     const geo = mergeGeo(exit.values.geo, enrichedGeo);
 
@@ -177,23 +177,7 @@ export class ProxyService {
         signal.throwIfAborted();
         return normalizeTraceResponse(response, request.url);
       }
-      const socks = /^socks5:\/\//i.test(proxyUrl);
-      // Keep DNS on the proxy. Bind the deadline to the socket as well as fetch so
-      // cancellation interrupts SOCKS negotiation even before a tunnel exists.
-      const agent = socks
-        ? new Socks5ProxyAgent(proxyUrl, {
-          connect: buildConnector({ signal, timeout: 0 }),
-          requestTls: { signal, timeout: 0 },
-          connectTimeout: 0,
-        })
-        : new ProxyAgent(proxyUrl);
-      try {
-        const result = await undiciFetch(request.url, {
-          dispatcher: agent,
-          method: request.method,
-          redirect: socks ? "manual" : "follow",
-          signal,
-        });
+      return await fetchThroughProxy(proxyUrl, request.url, { method: request.method }, signal, async (result) => {
         if (!result.ok) throw new Error(`出口检测失败：HTTP ${result.status}`);
         return {
           url: result.url || request.url,
@@ -201,9 +185,7 @@ export class ProxyService {
           text: await result.text(),
           headers: headersToRecord(result.headers),
         };
-      } finally {
-        void agent.destroy().catch(() => undefined);
-      }
+      });
     } catch (error) {
       const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
       throw normalizeProxyCheckError(signal.aborted ? signal.reason : cause);
@@ -211,13 +193,14 @@ export class ProxyService {
   }
 
   private async lookupGeo(
+    proxyUrl: string,
     ip: string,
     signal: AbortSignal,
     enabled: boolean,
   ): Promise<NetworkGeoResult | undefined> {
     if (!enabled || signal.aborted) return undefined;
     try {
-      return await (this.options.geoLookup ?? fetchIpSbGeo)(ip, signal);
+      return await (this.options.geoLookup ?? fetchIpSbGeo)(ip, signal, proxyUrl);
     } catch {
       return undefined;
     }
@@ -528,9 +511,10 @@ function extractFirstIp(value: string): string | undefined {
   for (const candidate of ipv4Matches) {
     if (isIP(candidate)) return candidate;
   }
-  const ipv6Matches = value.match(/\b(?:[a-f0-9]{1,4}:){2,}[a-f0-9]{0,4}\b/gi) ?? [];
-  for (const candidate of ipv6Matches) {
-    if (isIP(candidate)) return candidate;
+  // Whole words only: cut out of "std::string", "d::" would be a valid address.
+  for (const word of value.split(/[^0-9A-Za-z:.]+/)) {
+    const candidate = word.replace(/\.+$/, "");
+    if (candidate !== "::" && isIP(candidate) === 6) return candidate;
   }
   return undefined;
 }
@@ -610,16 +594,45 @@ function mergeGeo(
   return compactGeo({ ...(base ?? {}), ...(enrichment ?? {}) });
 }
 
-async function fetchIpSbGeo(ip: string, signal: AbortSignal): Promise<NetworkGeoResult | undefined> {
-  const result = await undiciFetch(`https://api.ip.sb/geoip/${encodeURIComponent(ip)}`, {
+/** One request through the proxy under test, on a connection of its own. */
+async function fetchThroughProxy<T>(
+  proxyUrl: string,
+  url: string,
+  init: { method?: string; headers?: Record<string, string> },
+  signal: AbortSignal,
+  read: (response: UndiciResponse) => Promise<T>,
+): Promise<T> {
+  const socks = /^socks5:\/\//i.test(proxyUrl);
+  // Keep DNS on the proxy. Bind the deadline to the socket as well as fetch so
+  // cancellation interrupts SOCKS negotiation even before a tunnel exists.
+  const agent = socks
+    ? new Socks5ProxyAgent(proxyUrl, {
+      connect: buildConnector({ signal, timeout: 0 }),
+      requestTls: { signal, timeout: 0 },
+      connectTimeout: 0,
+    })
+    : new ProxyAgent(proxyUrl);
+  try {
+    return await read(await undiciFetch(url, {
+      ...init,
+      dispatcher: agent,
+      redirect: socks ? "manual" : "follow",
+      signal,
+    }));
+  } finally {
+    void agent.destroy().catch(() => undefined);
+  }
+}
+
+// Through the proxy, never directly: asked from the user's own address, the service could tie it to
+// every exit it is asked about.
+async function fetchIpSbGeo(ip: string, signal: AbortSignal, proxyUrl: string): Promise<NetworkGeoResult | undefined> {
+  const payload = await fetchThroughProxy(proxyUrl, `https://api.ip.sb/geoip/${encodeURIComponent(ip)}`, {
     headers: {
       "accept": "application/json",
       "user-agent": "CBPanel Network Trace",
     },
-    signal,
-  });
-  if (!result.ok) return undefined;
-  const payload = await result.json() as unknown;
+  }, signal, async (result) => (result.ok ? await result.json() as unknown : undefined));
   if (!payload || typeof payload !== "object") return undefined;
   const record = payload as Record<string, unknown>;
   return compactGeo({

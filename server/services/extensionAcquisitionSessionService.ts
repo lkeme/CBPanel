@@ -16,6 +16,7 @@ import {
   type ExtensionAcquisitionSessionView,
   type ExtensionArtifactProviderId,
   selectedExtensionArtifactProvider,
+  type ExtensionPermissionApproval,
   type ExtensionPreflightReport,
 } from "../../src/shared/extensionAcquisition";
 import { normalizeSettings, type AppSettings } from "../../src/shared/settings";
@@ -41,6 +42,8 @@ import {
   type ExtensionPackagePreflightResult,
 } from "./extensionPackagePreflight";
 import { ExtensionProviderError } from "./providerHttpClient";
+import { canAdoptStoreIdentity, isUnprovenLocalCopy } from "./extensionService";
+import { removeTree } from "./extensionFileOps";
 import { extensionPermissionIncreases } from "./extensionPermissionDiff";
 
 const DEFAULT_SESSION_TTL_MS = 15 * 60_000;
@@ -91,6 +94,8 @@ export interface ExtensionAcquisitionSessionServiceOptions {
     observation: Omit<ExtensionUpdateState, "checkedAt">,
     expectedUpdatedAt?: string,
   ) => Promise<ExtensionEntity>;
+  /** Sessions whose files a commit recovery still needs; the startup sweep leaves them alone. */
+  retainedSessionIds?: () => Promise<ReadonlySet<string>>;
   now?: () => number;
   sessionTtlMs?: number;
   maxSessions?: number;
@@ -105,8 +110,8 @@ type AcquisitionSession = {
   view: ExtensionAcquisitionSessionView;
   targetExtensionId?: string;
   targetUpdatedAt?: string;
-  permissionApprovalToken?: string;
-  addedPermissions: string[];
+  /** One approval per target; a token only ever stands for the exact permission set it was issued with. */
+  permissionApprovals: Map<string, ExtensionPermissionApproval>;
   cancelRequested?: boolean;
   expiryRequested?: boolean;
   root: string;
@@ -185,13 +190,20 @@ export class ExtensionAcquisitionSessionService {
     // is rejected when it is a link above; canonicalize it here so every child operation is anchored to the
     // actual directory without preserving a legitimate system-level path alias.
     this.acquisitionRoot = await fs.realpath(this.acquisitionRoot);
+    const retained = await this.options.retainedSessionIds?.() ?? new Set<string>();
     for (const entry of await fs.readdir(this.acquisitionRoot, { withFileTypes: true })) {
+      if (retained.has(entry.name)) continue;
       const candidate = path.join(this.acquisitionRoot, entry.name);
-      const stats = await fs.lstat(candidate);
-      if (stats.isDirectory() && !stats.isSymbolicLink()) {
-        await fs.rm(candidate, { recursive: true, force: true });
-      } else {
-        await fs.rm(candidate, { force: true });
+      try {
+        const stats = await fs.lstat(candidate);
+        if (stats.isDirectory() && !stats.isSymbolicLink()) {
+          await removeTree(candidate);
+        } else {
+          await fs.rm(candidate, { force: true });
+        }
+      } catch (error) {
+        // Derived files another process still holds are no reason to refuse to start.
+        console.error(`Extension acquisition leftover ${entry.name} could not be removed.`, error);
       }
     }
     this.initialized = true;
@@ -256,7 +268,7 @@ export class ExtensionAcquisitionSessionService {
       reservationReleased: false,
       controller: new AbortController(),
       catalog,
-      addedPermissions: [],
+      permissionApprovals: new Map(),
       lockTail: Promise.resolve(),
       };
       this.sessions.set(sessionId, session);
@@ -293,7 +305,7 @@ export class ExtensionAcquisitionSessionService {
     const session = this.requireSession(sessionId);
     return this.withSessionLock(session, async () => {
       if (session.view.status === "committing") {
-        throw new ExtensionAcquisitionError("ACQUISITION_SESSION_NOT_READY", "An extension acquisition commit is already in progress.");
+        throw commitPendingError(session);
       }
       if (session.view.status === "consumed") {
         throw new ExtensionAcquisitionError("ACQUISITION_SESSION_CONSUMED", "This extension acquisition was already consumed.");
@@ -336,10 +348,15 @@ export class ExtensionAcquisitionSessionService {
       if (session.view.status === "consumed") {
         throw new ExtensionAcquisitionError("ACQUISITION_SESSION_CONSUMED", "This extension acquisition was already consumed.");
       }
+      if (session.view.status === "committing") throw commitPendingError(session);
       if (session.view.status !== "ready" || !session.verification || !session.package || !session.conflicts || !session.view.report) {
         throw new ExtensionAcquisitionError("ACQUISITION_SESSION_NOT_READY", "This extension acquisition is not ready to confirm.");
       }
       const normalizedRequest = normalizeConfirmRequest(request);
+      let approval = session.view.purpose === "update" && session.targetExtensionId
+        ? session.permissionApprovals.get(session.targetExtensionId)
+        : undefined;
+      if (session.view.purpose === "install") session.targetUpdatedAt = undefined;
       if (
         session.view.purpose === "install"
         && normalizedRequest.disposition === "upgrade"
@@ -348,21 +365,14 @@ export class ExtensionAcquisitionSessionService {
         const target = await this.options.repository.getExtension(normalizedRequest.targetExtensionId);
         if (!target) throw new ExtensionAcquisitionError("ACQUISITION_CONFLICT_TARGET_INVALID", "The selected extension no longer exists.");
         session.targetUpdatedAt = target.updatedAt;
-        session.addedPermissions = target.installState === "metadata-only"
-          ? []
-          : computeAddedPermissions(target, session.package);
-        if (session.addedPermissions.length > 0) {
-          session.permissionApprovalToken ??= randomBytes(24).toString("base64url");
-          session.view.report = {
-            ...session.view.report,
-            permissionApproval: {
-              token: session.permissionApprovalToken,
-              added: [...session.addedPermissions],
-            },
-          };
-        }
+        // The row may have changed since the report was built; the report then carries the new question.
+        approval = issuePermissionApproval(session, target, session.package);
+        session.view.report = {
+          ...session.view.report,
+          conflicts: withPermissionApprovals(session, session.view.report.conflicts),
+        };
       }
-      assertServerIssuedTarget(session, normalizedRequest);
+      assertServerIssuedTarget(session, normalizedRequest, approval);
       this.transition(session, "committing", { error: undefined });
       const prepared: PreparedExtensionAcquisition = {
         sessionId: session.view.sessionId,
@@ -378,8 +388,8 @@ export class ExtensionAcquisitionSessionService {
         report: session.view.report,
         catalog: session.catalog,
         conflictCandidates: session.conflicts.map((candidate) => ({ ...candidate })),
-        permissionApprovalToken: session.permissionApprovalToken,
-        addedPermissions: [...session.addedPermissions],
+        permissionApprovalToken: approval?.token,
+        addedPermissions: [...(approval?.added ?? [])],
       };
       try {
         const extension = await this.options.commitPrepared(prepared, normalizedRequest);
@@ -461,16 +471,20 @@ export class ExtensionAcquisitionSessionService {
       });
       session.package = packageFacts;
       this.throwIfStopped(session);
-      const conflicts = await this.resolveConflicts(session.view.storeId, verification.developerSpkiSha256);
+      const conflicts = await this.resolveConflicts(session.view.storeId, verification);
       session.conflicts = conflicts;
       const target = session.targetExtensionId
         ? await this.options.repository.getExtension(session.targetExtensionId)
         : undefined;
-      const addedPermissions = target && target.installState !== "metadata-only"
-        ? computeAddedPermissions(target, packageFacts)
-        : [];
-      session.addedPermissions = addedPermissions;
-      if (addedPermissions.length > 0) session.permissionApprovalToken ??= randomBytes(24).toString("base64url");
+      const permissionApproval = target ? issuePermissionApproval(session, target, packageFacts) : undefined;
+      if (session.view.purpose === "install") {
+        for (const candidate of conflicts) {
+          const extension = candidate.eligible
+            ? await this.options.repository.getExtension(candidate.extensionId)
+            : undefined;
+          if (extension) issuePermissionApproval(session, extension, packageFacts);
+        }
+      }
       if (session.view.purpose === "update" && session.targetExtensionId) {
         const currentTarget = await this.options.repository.getExtension(session.targetExtensionId);
         if (!currentTarget || (session.targetUpdatedAt && currentTarget.updatedAt !== session.targetUpdatedAt)) {
@@ -509,10 +523,9 @@ export class ExtensionAcquisitionSessionService {
         artifact: artifact.download,
         verification,
         packageFacts,
-        conflicts,
+        conflicts: session.view.purpose === "install" ? withPermissionApprovals(session, conflicts) : conflicts,
         durationMs: Math.max(0, this.now() - startedAt),
-        permissionApprovalToken: session.permissionApprovalToken,
-        addedPermissions,
+        permissionApproval,
       });
       // Conflict resolution and update-observation bookkeeping above contain
       // several awaits. A channel change can therefore abort the session after
@@ -562,8 +575,9 @@ export class ExtensionAcquisitionSessionService {
 
   private async resolveConflicts(
     storeId: string,
-    developerKeySha256: string,
+    verification: Crx3VerificationFacts,
   ): Promise<ExtensionAcquisitionConflictCandidate[]> {
+    const developerKeySha256 = verification.developerSpkiSha256;
     const extensions = await this.options.repository.listExtensions();
     const candidates: ExtensionAcquisitionConflictCandidate[] = [];
     const knownDifferentDeveloper = extensions.some((extension) => (
@@ -620,6 +634,8 @@ export class ExtensionAcquisitionSessionService {
         matchBy,
         eligible,
         ...(blockingReason ? { blockingReason } : {}),
+        ...(eligible && canAdoptStoreIdentity(extension) ? { adoptsStoreIdentity: true } : {}),
+        ...(eligible && await isUnprovenLocalCopy(extension, verification) ? { unprovenCopy: true } : {}),
       });
     }
     return candidates.sort((left, right) => (
@@ -883,6 +899,7 @@ function normalizeConfirmRequest(input: ExtensionAcquisitionSessionConfirmReques
 function assertServerIssuedTarget(
   session: AcquisitionSession,
   request: ExtensionAcquisitionSessionConfirmRequest,
+  approval: ExtensionPermissionApproval | undefined,
 ): void {
   const conflicts = session.conflicts ?? [];
   if (session.view.purpose === "update") {
@@ -899,8 +916,8 @@ function assertServerIssuedTarget(
   if (mismatch) {
     throw new ExtensionAcquisitionError("ACQUISITION_IDENTITY_CONFLICT", "The store id is already associated with a different developer identity.");
   }
-  if (session.addedPermissions.length > 0) {
-    if (!session.permissionApprovalToken || request.permissionApprovalToken !== session.permissionApprovalToken) {
+  if (approval) {
+    if (request.permissionApprovalToken !== approval.token) {
       throw new ExtensionAcquisitionError("ACQUISITION_PERMISSION_INCREASE", "Explicit approval is required for the added permissions shown in the preflight report.");
     }
   } else if (request.permissionApprovalToken !== undefined) {
@@ -932,8 +949,7 @@ function buildReport(input: {
   packageFacts: ExtensionPackagePreflightResult;
   conflicts: ExtensionAcquisitionConflictCandidate[];
   durationMs: number;
-  permissionApprovalToken?: string;
-  addedPermissions: string[];
+  permissionApproval?: ExtensionPermissionApproval;
 }): ExtensionPreflightReport {
   const optionalFacts = input.packageFacts as ExtensionPackagePreflightResult & {
     optionalPermissions?: string[];
@@ -984,11 +1000,8 @@ function buildReport(input: {
     optionalHostPermissions: [...(optionalFacts.optionalHostPermissions ?? [])],
     permissionRisks: input.packageFacts.permissionRisks.map((risk) => ({ ...risk })),
     discrepancies: input.packageFacts.discrepancies.map((item) => ({ ...item })),
-    ...(input.addedPermissions.length > 0 && input.permissionApprovalToken ? {
-      permissionApproval: {
-        token: input.permissionApprovalToken,
-        added: [...input.addedPermissions],
-      },
+    ...(input.permissionApproval ? {
+      permissionApproval: { ...input.permissionApproval, added: [...input.permissionApproval.added] },
     } : {}),
     ...(input.session.catalog ? {
       catalog: {
@@ -1000,11 +1013,34 @@ function buildReport(input: {
   };
 }
 
-function computeAddedPermissions(
+function issuePermissionApproval(
+  session: AcquisitionSession,
   target: ExtensionEntity,
   packageFacts: ExtensionPackagePreflightResult,
-): string[] {
-  return extensionPermissionIncreases(target, packageFacts);
+): ExtensionPermissionApproval | undefined {
+  const added = target.installState === "metadata-only" ? [] : extensionPermissionIncreases(target, packageFacts);
+  if (added.length === 0) {
+    session.permissionApprovals.delete(target.id);
+    return undefined;
+  }
+  const issued = session.permissionApprovals.get(target.id);
+  // extensionPermissionIncreases sorts, so equal sets compare equal position by position.
+  if (issued && issued.added.length === added.length && issued.added.every((value, index) => value === added[index])) {
+    return issued;
+  }
+  const approval = { token: randomBytes(24).toString("base64url"), added };
+  session.permissionApprovals.set(target.id, approval);
+  return approval;
+}
+
+function withPermissionApprovals(
+  session: AcquisitionSession,
+  conflicts: readonly ExtensionAcquisitionConflictCandidate[],
+): ExtensionAcquisitionConflictCandidate[] {
+  return conflicts.map(({ permissionApproval: _previous, ...candidate }) => {
+    const approval = session.permissionApprovals.get(candidate.extensionId);
+    return approval ? { ...candidate, permissionApproval: { ...approval, added: [...approval.added] } } : candidate;
+  });
 }
 
 function artifactProviderEnabled(settings: AppSettings, providerId: ExtensionArtifactProviderId): boolean {
@@ -1046,6 +1082,13 @@ function normalizeSessionFailure(
     return new ExtensionAcquisitionError(error.code, error.message);
   }
   return new ExtensionAcquisitionError(fallbackCode);
+}
+
+/** A commit that only the next start can settle must not look like one that is about to finish. */
+function commitPendingError(session: AcquisitionSession): ExtensionAcquisitionError {
+  return session.view.error?.code === "ACQUISITION_RECONCILIATION_REQUIRED"
+    ? new ExtensionAcquisitionError("ACQUISITION_RECONCILIATION_REQUIRED", session.view.error.message)
+    : new ExtensionAcquisitionError("ACQUISITION_SESSION_NOT_READY", "An extension acquisition commit is already in progress.");
 }
 
 function publicSessionError(error: ExtensionAcquisitionError): { code: ExtensionAcquisitionErrorCode; message: string } {

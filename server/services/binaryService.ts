@@ -8,7 +8,10 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { unzipSync } from "fflate";
 import * as tar from "tar";
+import { assertLinksContained, isExecutableMode, isSymlinkMode, zipUnixModes } from "./archiveUnixMetadata";
 import { safeJoin } from "./archiveUtils";
+import { applyGithubMirrorFetch } from "./githubMirrorFetch";
+import { renameWithRetry } from "./renameWithRetry";
 import { PrivateCoreReleaseService, parsePrivateRepositoryUrl } from "./privateCoreReleaseService";
 import {
   type CloakBrowserDiagnostics,
@@ -107,6 +110,8 @@ export type BinaryServiceOptions = {
   hasActiveSessions?: () => boolean;
   readPrivateToken?: () => Promise<string | undefined>;
   savePrivateToken?: (token: string) => Promise<void>;
+  /** The GitHub mirror prefix to use now, so `auto-best` follows the probe service's measured winner. */
+  resolveMirrorPrefix?: () => Promise<string | undefined>;
 };
 
 const UNSAFE_IMPORT_ARCHIVE = "CloakBrowser import archive contains an unsafe path.";
@@ -128,6 +133,7 @@ const CLOAKBROWSER_DEFAULT_BASE_URL = "https://cloakbrowser.dev";
 // Deliberately outside the `chromium-<version>[-pro]` shape listManagedCacheCandidates matches, so
 // a staging directory is never mistaken for an installed build.
 const IMPORT_STAGING_PREFIX = "import-staging-";
+const PRIVATE_STAGING_PREFIX = "private-staging-";
 // Provenance lives inside the build it describes, not in settings. Every path that removes a build —
 // pruneToSingleBuild, clearCache, an import replacing its target — takes this with it, so there is no
 // way to be left claiming a local build that is no longer on disk. A settings field would outlive the
@@ -163,6 +169,9 @@ const BUILTIN_ENV_KEY_SET = new Set<string>(BUILTIN_ENV_KEYS);
 // The wrapper caches a successful validation on disk for 24h and falls back to the stale copy when
 // the server is unreachable, so this only bounds how often CBPanel asks the wrapper again.
 const LICENSE_REFRESH_TTL_MS = 60 * 60 * 1000;
+// The wrapper never stores a rejection or an unavailable answer, because both can change at any moment:
+// a renewed key keeps its value. Polled reads ask again after this long; an explicit action does so at once.
+const LICENSE_RETRY_TTL_MS = 60 * 1000;
 
 type BrowserCoreTarget = {
   // The cache layout this configuration produces — the cached `cacheTier` derivation, never the
@@ -197,6 +206,12 @@ type BrowserCoreEnvResolution = {
 };
 
 const IMPORT_PROVENANCE_FILE = "cbpanel-import.json";
+const PREPARED_BUILD_FILE = "cbpanel-prepared.json";
+
+// What names an official build on disk: the wrapper's own version marker, which decides what launches,
+// and the record CBPanel keeps of the last offline import. `pending` means that import landed while it
+// could not be activated, so the marker still names the build it is waiting to replace.
+type OfficialBuildSelection = { marker?: string; prepared?: string; pending: boolean };
 
 export class BinaryService {
   private readonly fetchImpl: typeof fetch;
@@ -222,6 +237,9 @@ export class BinaryService {
   // operation is in flight belong to other request contexts, and an instance field would hand them the
   // target channel's cache, license and env as if it were the running one.
   private readonly targetSettingsScope = new AsyncLocalStorage<AppSettings>();
+  // Marks the calls made by the exclusive operation itself, which is what may write the process env while
+  // it downloads: see applyBrowserCoreEnv.
+  private readonly operationScope = new AsyncLocalStorage<true>();
   private privateConfigurationQueue: Promise<void> = Promise.resolve();
   private configurationRevision = 0;
 
@@ -241,6 +259,7 @@ export class BinaryService {
   private async runExclusively<T extends { info: PublicBinaryInfo }>(
     type: BrowserCoreOperationType,
     run: () => Promise<T>,
+    options: { mirrored?: boolean } = {},
   ): Promise<T> {
     let acquired = false;
     try {
@@ -253,7 +272,10 @@ export class BinaryService {
     this.operationAbort = abort;
     let result: T;
     try {
-      result = await this.withAbortableFetch(abort.signal, run);
+      result = await this.operationScope.run(true, async () => {
+        if (options.mirrored) await this.applyMirrorFetch();
+        return this.withAbortableFetch(abort.signal, run);
+      });
     } catch (error) {
       if (this.operation?.status === "running") this.finishOperation("failed", "CloakBrowser core operation failed.", (error as Error).message);
       if (abort.signal.aborted) {
@@ -293,10 +315,18 @@ export class BinaryService {
     try {
       return await work();
     } finally {
-      // Unwinds only this layer. applyGithubMirrorFetch may have stacked on top during the operation; it
-      // re-installs itself on the next cloakbrowser() call, whose guard notices globalThis.fetch moved.
+      // Unwinds only this layer. A launch may have stacked its mirror wrapper on top during the
+      // operation; the next launch or official install applies the mirror settings again.
       globalThis.fetch = base;
     }
+  }
+
+  // The SDK fetches an official build's checksum manifest through globalThis.fetch, which is where the
+  // GitHub mirror is applied. Runs before withAbortableFetch captures its base, or the wrapper would be
+  // stacked on that layer and dropped with it. A mirror that cannot be resolved means a direct request.
+  private async applyMirrorFetch(): Promise<void> {
+    const settings = normalizeSettings(await this.options.readSettings());
+    applyGithubMirrorFetch(settings, await this.options.resolveMirrorPrefix?.().catch(() => undefined));
   }
 
   // Aborts the in-flight operation's requests rather than just releasing the guard: releasing while
@@ -336,13 +366,13 @@ export class BinaryService {
     let published = false;
     let movedOld = false;
     try {
-      if (hadTarget) { await fs.rename(targetDir, backupDir); movedOld = true; }
-      await fs.rename(input.stagingDir, targetDir);
+      if (hadTarget) { await renameWithRetry(targetDir, backupDir); movedOld = true; }
+      await renameWithRetry(input.stagingDir, targetDir);
       published = true;
       const executablePath = path.join(input.version, path.relative(input.stagingDir, input.executable));
       await fs.writeFile(temporaryPointer, `${JSON.stringify({ channel: "private", mode: input.mode, version: input.version, executablePath }, null, 2)}\n`, "utf8");
       this.operationAbort?.signal.throwIfAborted();
-      await fs.rename(temporaryPointer, currentPath);
+      await renameWithRetry(temporaryPointer, currentPath);
       await this.options.saveSettings?.({ binary: {
         privateReleaseVersion: input.version,
         ...(input.activate ? { coreChannel: "private", coreChannelMode: input.mode } : {}),
@@ -354,12 +384,12 @@ export class BinaryService {
       if (oldPointer) await fs.writeFile(currentPath, oldPointer);
       else await fs.rm(currentPath, { force: true });
       if (published) await fs.rm(targetDir, { recursive: true, force: true });
-      if (movedOld) await fs.rename(backupDir, targetDir);
+      if (movedOld) await renameWithRetry(backupDir, targetDir);
       throw error;
     } finally { await fs.rm(temporaryPointer, { force: true }).catch(() => undefined); }
     // Cleanup follows publication. A cleanup failure must not turn a valid active build into a failure.
     for (const entry of await fs.readdir(input.root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name === input.version || entry.name.startsWith("private-staging-") || entry.name.startsWith(IMPORT_STAGING_PREFIX)) continue;
+      if (!entry.isDirectory() || entry.name === input.version || entry.name.startsWith(PRIVATE_STAGING_PREFIX) || entry.name.startsWith(IMPORT_STAGING_PREFIX)) continue;
       if (!/^\d+(?:\.\d+){3,4}$/.test(entry.name) && !/^chromium-\d+(?:\.\d+){3,4}-pro$/.test(entry.name) && !entry.name.startsWith("replacing-")) continue;
       await fs.rm(path.join(input.root, entry.name), { recursive: true, force: true }).catch(() => this.log("warn", "Could not remove a superseded private core directory."));
     }
@@ -373,7 +403,7 @@ export class BinaryService {
       const root = this.channelCacheRoot(settings);
       const selected = target.channel === "private" ? await this.readPrivateBuild(settings) : await this.readOfficialBuild(settings);
       const baseline = this.sdkBinaryInfo(runtime, undefined, "stable");
-      return { ...baseline, version: selected?.version ?? "", platform: runtimePlatformTag(), binaryPath: selected?.executablePath ?? path.join(root, "not-installed", path.basename(managedExecutableRelativePath(runtimePlatformTag()))), cacheDir: selected?.directory ?? root, installed: Boolean(selected), tier: selected ? "pro" : undefined, downloadUrl: "", licenseRequired: target.channel === "official" && !target.licenseKey, licenseValid: target.channel === "official" ? this.validationFor(target.licenseKey)?.info?.valid : undefined };
+      return { ...baseline, version: selected?.version ?? "", platform: runtimePlatformTag(), binaryPath: selected?.executablePath ?? path.join(root, "not-installed", path.basename(managedExecutableRelativePath(runtimePlatformTag()))), cacheDir: selected?.directory ?? root, installed: Boolean(selected), tier: selected ? "pro" : undefined, downloadUrl: "", licenseRequired: target.channel === "official" && !target.licenseKey, licenseValid: target.channel === "official" ? this.reportedValidation(target)?.info?.valid : undefined };
     }
     const info = await this.withCustomBinaryOverride(this.sdkBinaryInfo(runtime, target.pinnedVersion, target.releaseChannel));
     return {
@@ -383,6 +413,15 @@ export class BinaryService {
         ? undefined
         : this.validationFor(target.licenseKey)?.info?.valid,
     };
+  }
+
+  // What a launch decides on. A rejected key refuses the launch, so the rejection is confirmed with the
+  // license server first: the key may have been renewed since.
+  async readLaunchInfo(): Promise<CloakBinaryInfo> {
+    const info = await this.readInfo();
+    if (info.licenseValid !== false) return info;
+    await this.refreshLicenseValidation();
+    return this.readInfo();
   }
 
   async readPublicInfo(): Promise<PublicBinaryInfo> {
@@ -434,7 +473,7 @@ export class BinaryService {
       return { binaryPath: result.target.cacheDir ?? "", info: result.info, target: result.target, activated: result.activated };
     }
     const result = await this.withTargetSettings(channelSettings(active, channel, "online"), () =>
-      this.runExclusively("install", () => this.installExclusive()));
+      this.runExclusively("install", () => this.installExclusive(), { mirrored: true }));
     const activated = await this.activateTarget(channel, "online");
     return { binaryPath: result.binaryPath, info: await this.readPublicInfo(), target: await this.readTargetInfo(channel, "online"), activated };
   }
@@ -467,6 +506,7 @@ export class BinaryService {
       if (!readyBuilds.some((directory) => isSameDirectory(directory, downloadedDir))) {
         await this.clearImportProvenance(downloadedDir);
       }
+      await this.forgetPreparedBuild();
       await this.pruneToSingleBuild(downloadedDir);
       this.finishOperation("succeeded", "Installed CloakBrowser Chromium.", binaryPath);
       return { binaryPath, info: await this.readPublicInfo() };
@@ -487,7 +527,7 @@ export class BinaryService {
       return { version: result.version, info: result.info, target: result.target, activated: result.activated };
     }
     const result = await this.withTargetSettings(channelSettings(active, channel, "online"), () =>
-      this.runExclusively("update", () => this.updateExclusive()));
+      this.runExclusively("update", () => this.updateExclusive(), { mirrored: true }));
     const activated = await this.activateTarget(channel, "online");
     return { version: result.version, info: await this.readPublicInfo(), target: await this.readTargetInfo(channel, "online"), activated };
   }
@@ -526,12 +566,10 @@ export class BinaryService {
       return { channel, channelMode: mode, installed: Boolean(build), version: build?.version, cacheDir: build?.directory };
     }
     const root = this.channelCacheRoot(settings);
-    let prepared: { version?: string } = {};
-    try { prepared = JSON.parse(await fs.readFile(path.join(root, "cbpanel-prepared.json"), "utf8")); } catch { /* Optional. */ }
     const candidates = (await listManagedCacheCandidates(root, managedExecutableRelativePath(runtimePlatformTag()))).filter((build) => build.pro);
     // Same selection an activation performs, so "installed" here means "this is the build enabling the
     // channel would launch" — the pin is only a selector in online mode.
-    const selected = this.selectOfficialBuild(candidates, mode === "online" ? this.managedTarget(settings).pinnedVersion : undefined, prepared.version);
+    const selected = this.selectOfficialBuild(candidates, mode === "online" ? this.managedTarget(settings).pinnedVersion : undefined, await this.officialBuildSelection(root, settings));
     return { channel, channelMode: mode, installed: Boolean(selected), version: selected?.version, cacheDir: selected?.directory };
   }
 
@@ -556,32 +594,23 @@ export class BinaryService {
   // instead of fetching a build. Launches cannot observe the window — every cache-writing operation holds
   // `exclusiveOperation`, which `assertCanLaunch` refuses — and `withTargetSettings` re-derives the
   // running channel's env in its `finally`.
+  //
+  // Reads can observe it, and the panel polls during an operation. A read therefore leaves the env alone
+  // while a download it does not belong to is running: writing the running channel's values there would
+  // hand `ensureBinary` the private executable, or switch off the auto-update flag an explicit update
+  // sets for its own duration.
   private async applyBrowserCoreEnv(): Promise<void> {
     const settings = await this.readManagedSettings();
-    const binary = settings.binary;
-    const envValues = this.managedEnvValues(settings);
-    const target = this.managedTarget(settings);
-    const privateExecutable = await this.activeChannelExecutable(settings);
-    const officialOfflineExecutable = target.channel === "official" && target.channelMode === "offline" ? (await this.readOfficialBuild(settings))?.executablePath : undefined;
-    const desiredBuiltins: Record<(typeof BUILTIN_ENV_KEYS)[number], string | undefined> = {
-      CLOAKBROWSER_BINARY_PATH: envValues.binaryPath ?? (target.channel === "private" || target.channelMode === "offline" ? privateExecutable ?? officialOfflineExecutable ?? path.join(this.channelCacheRoot(settings), "not-installed", path.basename(managedExecutableRelativePath(runtimePlatformTag()))) : undefined),
-      CLOAKBROWSER_CACHE_DIR:
-        this.officialSharedCacheRoot(settings),
-      CLOAKBROWSER_DOWNLOAD_URL: undefined,
-      CLOAKBROWSER_AUTO_UPDATE: envValues.autoUpdate,
-      CLOAKBROWSER_SKIP_CHECKSUM: undefined,
-      CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS: envValues.geoipTimeoutSeconds,
-      CLOAKBROWSER_VERSION: target.channel === "private" || target.channelMode === "offline" ? undefined : envValues.version,
-      CLOAKBROWSER_LICENSE_KEY: target.channel === "private" ? undefined : envValues.licenseKey,
-      CLOAKBROWSER_RELEASE_CHANNEL: envValues.releaseChannel,
-    };
+    const desiredBuiltins = await this.desiredBuiltinEnv(settings);
+    const downloading = this.exclusiveOperation === "install" || this.exclusiveOperation === "update";
+    if (downloading && !this.operationScope.getStore()) return;
 
     for (const [key, value] of Object.entries(desiredBuiltins)) {
       writeProcessEnv(key, value);
     }
 
     const desiredCustom = new Map(
-      binary.customEnvVars
+      settings.binary.customEnvVars
         .filter((item) => !BUILTIN_ENV_KEY_SET.has(item.key))
         .map((item) => [item.key, item.enabled ? envStringValue(item.value) : undefined] as const),
     );
@@ -596,6 +625,25 @@ export class BinaryService {
     }
     this.appliedCustomEnvKeys.clear();
     for (const key of desiredCustom.keys()) this.appliedCustomEnvKeys.add(key);
+  }
+
+  private async desiredBuiltinEnv(settings: AppSettings): Promise<Record<(typeof BUILTIN_ENV_KEYS)[number], string | undefined>> {
+    const envValues = this.managedEnvValues(settings);
+    const target = this.managedTarget(settings);
+    const privateExecutable = await this.activeChannelExecutable(settings);
+    const officialOfflineExecutable = target.channel === "official" && target.channelMode === "offline" ? (await this.readOfficialBuild(settings))?.executablePath : undefined;
+    return {
+      CLOAKBROWSER_BINARY_PATH: envValues.binaryPath ?? (target.channel === "private" || target.channelMode === "offline" ? privateExecutable ?? officialOfflineExecutable ?? path.join(this.channelCacheRoot(settings), "not-installed", path.basename(managedExecutableRelativePath(runtimePlatformTag()))) : undefined),
+      CLOAKBROWSER_CACHE_DIR:
+        this.officialSharedCacheRoot(settings),
+      CLOAKBROWSER_DOWNLOAD_URL: undefined,
+      CLOAKBROWSER_AUTO_UPDATE: envValues.autoUpdate,
+      CLOAKBROWSER_SKIP_CHECKSUM: undefined,
+      CLOAKBROWSER_GEOIP_TIMEOUT_SECONDS: envValues.geoipTimeoutSeconds,
+      CLOAKBROWSER_VERSION: target.channel === "private" || target.channelMode === "offline" ? undefined : envValues.version,
+      CLOAKBROWSER_LICENSE_KEY: target.channel === "private" ? undefined : envValues.licenseKey,
+      CLOAKBROWSER_RELEASE_CHANNEL: envValues.releaseChannel,
+    };
   }
 
   private async updateExclusive(): Promise<{ version: string | null; info: PublicBinaryInfo }> {
@@ -657,6 +705,7 @@ export class BinaryService {
         const resolvedDir = managedBuildDirOf(binaryPath, current.platform);
         if (!readyBuilds.some((directory) => isSameDirectory(directory, resolvedDir))) downloadedDir = resolvedDir;
         version = compareVersions(refreshed.version, current.version) > 0 ? refreshed.version : null;
+        await this.forgetPreparedBuild();
       }
       this.setOperationProgress("finalizing", "Refreshing browser core state.", 100, 100);
       if (downloadedDir) await this.clearImportProvenance(downloadedDir);
@@ -712,6 +761,12 @@ export class BinaryService {
     } catch {
       this.log("warn", "Could not remove a stale import marker from the downloaded build directory.");
     }
+  }
+
+  // An online install or update is the operator's newer choice, so the record of an earlier import must
+  // not outlive it. Best effort: the wrapper's marker already outranks an activated import.
+  private async forgetPreparedBuild(): Promise<void> {
+    await fs.rm(path.join(this.managedCacheRoot(), PREPARED_BUILD_FILE), { force: true }).catch(() => undefined);
   }
 
   // A marker left naming a directory that no longer exists is worse than no marker: the wrapper's
@@ -959,19 +1014,29 @@ export class BinaryService {
   private async clearOfficialBuilds(settings: AppSettings): Promise<string[]> {
     const official = channelSettings(settings, "official", "online");
     const root = this.channelCacheRoot(official);
+    await removeStagingLeftovers(root);
     const executable = managedExecutableRelativePath(runtimePlatformTag());
-    let prepared: { version?: string } = {};
-    try { prepared = JSON.parse(await fs.readFile(path.join(root, "cbpanel-prepared.json"), "utf8")); } catch { /* Optional. */ }
     const candidates = await listManagedCacheCandidates(root, executable);
+    const selection = await this.officialBuildSelection(root, official);
+    const pinnedVersion = this.managedTarget(official).pinnedVersion;
+    const running = normalizeSettings(await this.options.readSettings()).binary;
+    const runningOffline = running.coreChannel === "official" && running.coreChannelMode === "offline";
     // 0.7 only writes the Pro layout, so a Pro build is the keeper whenever one exists. A legacy cache
     // holding nothing but a free build still has a build in use, and that one is not superseded either.
-    const keeper = this.selectOfficialBuild(candidates.filter((build) => build.pro), this.managedTarget(official).pinnedVersion, prepared.version)
-      ?? this.selectOfficialBuild(candidates, undefined, prepared.version);
+    const pro = candidates.filter((build) => build.pro);
+    // Two selections, because they differ in two states: an import still waiting for its activation is
+    // not what launches, and offline mode launches the marker's build whatever the online pin names.
+    const selected = [
+      this.selectOfficialBuild(pro, runningOffline ? undefined : pinnedVersion, { ...selection, pending: false }),
+      this.selectOfficialBuild(pro, pinnedVersion, selection),
+    ].filter((build) => build !== undefined);
+    const fallback = this.selectOfficialBuild(candidates, undefined, selection);
+    const keepers = selected.length ? selected : fallback ? [fallback] : [];
     const removed: string[] = [];
     for (const candidate of candidates) {
       // With no resolvable build there is nothing to keep, and removing everything would be the
       // all-or-nothing clear this deliberately replaces.
-      if (!keeper || isSameDirectory(candidate.directory, keeper.directory)) continue;
+      if (!keepers.length || keepers.some((keeper) => isSameDirectory(candidate.directory, keeper.directory))) continue;
       try {
         await fs.rm(candidate.directory, { recursive: true, force: true });
         await this.clearMarkersNaming(candidate.version, runtimePlatformTag(), candidate.pro);
@@ -989,6 +1054,7 @@ export class BinaryService {
   // (`current.json`) names the one in use. Anything else there is superseded.
   private async clearPrivateBuilds(settings: AppSettings): Promise<string[]> {
     const root = this.channelCacheRoot({ ...settings, binary: { ...settings.binary, coreChannel: "private" } });
+    await removeStagingLeftovers(root);
     const keeper = await this.readPrivateBuild({ ...settings, binary: { ...settings.binary, coreChannel: "private" } });
     if (!keeper) return [];
     const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
@@ -1147,7 +1213,8 @@ export class BinaryService {
       const root = this.channelCacheRoot({ ...settings, binary: { ...settings.binary, coreChannel: "private" } }, platform);
       const archiveKind = archiveKindFromPath(archive.name);
       await fs.mkdir(root, { recursive: true });
-      const stagingDir = await fs.mkdtemp(path.join(root, "private-staging-"));
+      await removeStagingLeftovers(root, STAGING_STALE_AFTER_MS);
+      const stagingDir = await fs.mkdtemp(path.join(root, PRIVATE_STAGING_PREFIX));
       const archivePath = path.join(root, `${path.basename(archive.name)}.${process.pid}.${Date.now()}.download`);
       try {
         this.operationAbort?.signal.throwIfAborted();
@@ -1159,6 +1226,7 @@ export class BinaryService {
         await flattenSingleSubdir(stagingDir);
         const executable = await findFile(stagingDir, path.basename(managedExecutableRelativePath(platform)), 5);
         if (!executable) throw Object.assign(new Error("Private release does not contain a Chromium executable."), { status: 400, code: "PRIVATE_RELEASE_EXECUTABLE_MISSING" });
+        await assertLinksContained(stagingDir, UNSAFE_IMPORT_ARCHIVE);
         await fs.chmod(executable, 0o755).catch(() => undefined);
         await (this.options.removeQuarantine ?? removeMacQuarantine)(stagingDir);
         const executableVersion = await (this.options.readExecutableVersion ?? readExecutableVersion)(executable);
@@ -1195,8 +1263,9 @@ export class BinaryService {
       const current = normalizeSettings(await this.options.readSettings());
       const candidate = { ...current, binary: { ...current.binary, coreChannel: channel, coreChannelMode: mode } };
       const restoringNetwork = channel === current.binary.coreChannel && mode === "online";
-      let marker: { file: string; previous?: Buffer; version: string } | undefined;
+      let marker: { file: string; previous?: FileSnapshot; version: string } | undefined;
       let selectedVersion: string | undefined;
+      let activatedImport: { root: string; version: string } | undefined;
       if (channel === "private") {
         const build = await this.readPrivateBuild(candidate);
         selectedVersion = build?.version;
@@ -1206,17 +1275,17 @@ export class BinaryService {
         const root = this.channelCacheRoot(candidate);
         const candidates = (await listManagedCacheCandidates(root, managedExecutableRelativePath(runtimePlatformTag()))).filter((build) => build.pro);
         const target = this.managedTarget(candidate);
-        let prepared: { version?: string } = {};
-        try { prepared = JSON.parse(await fs.readFile(path.join(root, "cbpanel-prepared.json"), "utf8")); } catch { /* Corrupted or absent prepared metadata falls back to cached builds. */ }
+        const selection = await this.officialBuildSelection(root, candidate);
         // Offline activation suspends the pin, so it is only a selector in online mode — the one place
         // this differs from `channelStates`, which always describes the online configuration.
         const pinnedVersion = mode === "online" ? target.pinnedVersion : undefined;
-        const selected = this.selectOfficialBuild(candidates, pinnedVersion, prepared.version);
+        const selected = this.selectOfficialBuild(candidates, pinnedVersion, selection);
         if (!selected && !target.customBinaryPath && !restoringNetwork) throw Object.assign(new Error("Prepare an official core before activating the official channel."), { status: 409, code: "BROWSER_CORE_MISSING" });
         if (selected) {
           selectedVersion = selected.version;
-          const file = path.join(root, `${target.releaseChannel === "preview" ? "latest_pro_version_preview" : "latest_pro_version"}_${runtimePlatformTag()}`);
-          marker = { file, version: selected.version, previous: await fs.readFile(file).catch(() => undefined) };
+          const file = officialMarkerPath(root, target.releaseChannel, runtimePlatformTag());
+          if (selection.pending && selected.version === selection.prepared) activatedImport = { root, version: selected.version };
+          marker = { file, version: selected.version, previous: await snapshotFile(file) };
         }
       }
       if (expectedVersion !== undefined && selectedVersion !== expectedVersion) throw Object.assign(new Error("The prepared browser core changed. Refresh the core status before activating it."), { status: 409, code: "BROWSER_CORE_ACTIVATION_CONTEXT_CHANGED" });
@@ -1225,9 +1294,11 @@ export class BinaryService {
         if (marker) await fs.writeFile(marker.file, marker.version, "utf8");
         await this.options.saveSettings?.({ binary: { coreChannel: channel, coreChannelMode: mode, lastUpdateCheck: undefined } });
       } catch (error) {
-        if (marker?.previous) await fs.writeFile(marker.file, marker.previous); else if (marker) await fs.rm(marker.file, { force: true });
+        if (marker) await restoreFile(marker.file, marker.previous);
         throw error;
       }
+      // The marker names the import now, so the record stops outranking whatever replaces it later.
+      if (activatedImport) await writePreparedBuild(activatedImport.root, activatedImport.version, false).catch(() => undefined);
       this.updateCheck = undefined;
       await this.applyBrowserCoreEnv();
       if (channel === "official") await this.pruneToSingleBuild();
@@ -1467,19 +1538,28 @@ export class BinaryService {
     const stagingDir = path.join(cacheRoot, `${IMPORT_STAGING_PREFIX}${process.pid}-${randomUUID()}`);
     try {
       this.setOperationProgress("extracting", "Extracting import archive into a staging directory.");
-      await removeStaleImportStagingDirs(cacheRoot, stagingDir);
+      await removeStagingLeftovers(cacheRoot, STAGING_STALE_AFTER_MS);
       await fs.mkdir(stagingDir, { recursive: true });
       await writeArchiveEntries(await fs.readFile(analysis.filePath), stagingDir, archiveKindFromPath(analysis.fileName), analysis.filePath);
       await flattenSingleSubdir(stagingDir);
       this.setOperationProgress("validating", "Validating imported Chromium executable.");
       // The macOS executable is named Chromium inside the app bundle, not chrome — searching for the
       // Linux name there made every macOS import fail as "no Chromium executable".
-      const chromePath = await findFile(stagingDir, path.basename(managedExecutableRelativePath(analysis.platform)), 4);
-      if (!chromePath) {
+      const executable = managedExecutableRelativePath(analysis.platform);
+      // An official build is only ever looked up at the fixed path, so the directory holding that path
+      // is what gets published; whatever else the archive carries beside it stays in staging. A private
+      // build records its executable's own location and is published as extracted.
+      const buildRoot = targetChannel === "private" ? stagingDir : await findBuildRoot(stagingDir, executable, 4);
+      const chromePath = targetChannel === "private"
+        ? await findFile(stagingDir, path.basename(executable), 4)
+        : buildRoot && path.join(buildRoot, executable);
+      if (!buildRoot || !chromePath) {
         throw Object.assign(new Error("Imported package does not contain a Chromium executable."), { status: 400 });
       }
+      await assertLinksContained(buildRoot, UNSAFE_IMPORT_ARCHIVE);
       await fs.chmod(chromePath, 0o755).catch(() => undefined);
-      await (this.options.removeQuarantine ?? removeMacQuarantine)(stagingDir);
+      // Only the tree checked above: this follows links, and one beside the build may lead anywhere.
+      await (this.options.removeQuarantine ?? removeMacQuarantine)(buildRoot);
       if (targetChannel === "private") {
         const executableVersion = await (this.options.readExecutableVersion ?? readExecutableVersion)(chromePath);
         if (executableVersion && !releaseVersionMatches(analysis.importedVersion, executableVersion)) {
@@ -1492,7 +1572,7 @@ export class BinaryService {
       // which is the one state the update guard cannot survive. Both flattenSingleSubdir and the
       // executable search have already run, so this file cannot disturb either.
       await fs.writeFile(
-        path.join(stagingDir, IMPORT_PROVENANCE_FILE),
+        path.join(buildRoot, IMPORT_PROVENANCE_FILE),
         `${JSON.stringify({
           source: "offline-import",
           channel: targetChannel,
@@ -1526,31 +1606,32 @@ export class BinaryService {
       const backupDir = `${analysis.targetCacheDir}.replacing-${randomUUID()}`;
       const hadTarget = await pathExists(analysis.targetCacheDir);
       const shouldActivate = !this.options.hasActiveSessions?.() && !target.customBinaryPath;
-      const markerPath = path.join(cacheRoot, `${target.releaseChannel === "preview" ? "latest_pro_version_preview" : "latest_pro_version"}_${analysis.platform}`);
-      const previousMarker = await fs.readFile(markerPath).catch(() => undefined);
-      const preparedPath = path.join(cacheRoot, "cbpanel-prepared.json");
-      const previousPrepared = await fs.readFile(preparedPath).catch(() => undefined);
+      const markerPath = officialMarkerPath(cacheRoot, target.releaseChannel, analysis.platform);
+      const previousMarker = await snapshotFile(markerPath);
+      const preparedPath = path.join(cacheRoot, PREPARED_BUILD_FILE);
+      const previousPrepared = await snapshotFile(preparedPath);
       let published = false;
       let movedOld = false;
       try {
         this.operationAbort?.signal.throwIfAborted();
-        if (hadTarget) { await fs.rename(analysis.targetCacheDir, backupDir); movedOld = true; }
-        await fs.rename(stagingDir, analysis.targetCacheDir);
+        if (hadTarget) { await renameWithRetry(analysis.targetCacheDir, backupDir); movedOld = true; }
+        await renameWithRetry(buildRoot, analysis.targetCacheDir);
         published = true;
-        await fs.writeFile(preparedPath, `${JSON.stringify({ channel: "official", mode: "offline", version: analysis.importedVersion })}\n`, "utf8");
+        await writePreparedBuild(cacheRoot, analysis.importedVersion, !shouldActivate);
         if (shouldActivate) {
           await fs.writeFile(markerPath, analysis.importedVersion, "utf8");
           await this.options.saveSettings?.({ binary: { coreChannel: "official", coreChannelMode: "offline", lastUpdateCheck: undefined } });
           this.updateCheck = undefined;
         }
       } catch (error) {
-        if (previousMarker) await fs.writeFile(markerPath, previousMarker); else await fs.rm(markerPath, { force: true });
-        if (previousPrepared) await fs.writeFile(preparedPath, previousPrepared); else await fs.rm(preparedPath, { force: true });
+        await restoreFile(markerPath, previousMarker);
+        await restoreFile(preparedPath, previousPrepared);
         if (published) await fs.rm(analysis.targetCacheDir, { recursive: true, force: true });
-        if (movedOld) await fs.rename(backupDir, analysis.targetCacheDir);
+        if (movedOld) await renameWithRetry(backupDir, analysis.targetCacheDir);
         throw error;
       }
       await fs.rm(backupDir, { recursive: true, force: true }).catch(() => undefined);
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
       // Every import writes the marker. The managed cache holds one build, so there is nothing an
       // import could decline to activate into.
       this.setOperationProgress("finalizing", "Refreshing browser core state.", 100, 100);
@@ -1628,7 +1709,10 @@ export class BinaryService {
       this.updateCheck ??= settings.binary.lastUpdateCheck;
       this.updateCheckLoaded = true;
     }
-    const env = this.runtimeEnv(settings);
+    // Derived rather than read back from process.env, which holds the target channel's values while an
+    // operation on the other channel is downloading.
+    const builtinEnv = await this.desiredBuiltinEnv(settings);
+    const env = this.runtimeEnv(settings, builtinEnv.CLOAKBROWSER_BINARY_PATH);
     const status = info.installed ? "installed" : "not-installed";
     const importedBuild = await this.importedBuild(info);
     // Opportunistic: a read never waits on the license server. The panel is polled, so the derived
@@ -1675,7 +1759,7 @@ export class BinaryService {
       importedBuild,
       portable: this.options.portable,
       cacheManagedByCBPanel: isCacheManagedByCbpanel(env),
-      restartRequired: this.runtimeRestartRequired(),
+      restartRequired: this.runtimeRestartRequired(builtinEnv),
       detail: info.installed ? undefined : target.channel === "private"
         ? "Private CloakBrowser Chromium is not installed."
         : "CloakBrowser Chromium is not installed.",
@@ -1754,6 +1838,13 @@ export class BinaryService {
     return this.licenseValidation?.key === resolved ? this.licenseValidation : undefined;
   }
 
+  // The verdict a read may report. Offline mode never asks the license server, so a rejection from before
+  // it could never be withdrawn; it counts as no verdict there, which is also what a restart leaves.
+  private reportedValidation(target: BrowserCoreTarget): NonNullable<BinaryService["licenseValidation"]> | undefined {
+    const validation = this.validationFor(target.licenseKey);
+    return target.channelMode === "offline" && validation?.info?.valid === false ? undefined : validation;
+  }
+
   private licenseDerivation(settings: AppSettings): BrowserCoreLicenseDerivation {
     if (settings.binary.coreChannel === "private") return { cacheTier: "pro", planIsFree: false };
     // planIsFree only ever changes pinnedVersion / versionMode, and neither is read here, so resolving
@@ -1776,7 +1867,7 @@ export class BinaryService {
         plan: "private",
       };
     }
-    const cached = this.validationFor(target.licenseKey);
+    const cached = this.reportedValidation(target);
     const active = Boolean(target.licenseKey);
     return {
       configured: Boolean(settings.binary.licenseKey.trim()) || active,
@@ -1794,10 +1885,10 @@ export class BinaryService {
   // channel has validation suspended.
   private officialLicenseState(settings: AppSettings): BrowserCoreOfficialLicenseState {
     const official = channelSettings(settings, "official", settings.binary.coreChannel === "official" ? settings.binary.coreChannelMode : "online");
-    const key = this.resolvedTarget(official, false).licenseKey;
-    const cached = this.validationFor(key);
+    const target = this.resolvedTarget(official, false);
+    const cached = this.reportedValidation(target);
     return {
-      configured: Boolean(settings.binary.licenseKey.trim()) || Boolean(key),
+      configured: Boolean(settings.binary.licenseKey.trim()) || Boolean(target.licenseKey),
       valid: cached?.info?.valid,
       plan: cached?.info?.plan,
     };
@@ -1819,6 +1910,8 @@ export class BinaryService {
   // the read that scheduled it has already returned, so writing process.env there would land outside
   // that read's control — and applyBrowserCoreEnv has always been the caller's job, not a
   // side effect of reporting a plan.
+  //
+  // Everything else is an explicit action, so only a valid verdict is reused there.
   private async refreshLicenseValidation(options: { background?: boolean } = {}): Promise<void> {
     const settings = this.targetSettingsScope.getStore() ?? normalizeSettings(await this.options.readSettings());
     if (settings.binary.coreChannel === "private" || settings.binary.coreChannelMode === "offline") return;
@@ -1836,7 +1929,8 @@ export class BinaryService {
       return;
     }
     const cached = this.licenseValidation;
-    if (cached?.key === key && Date.now() - cached.at < LICENSE_REFRESH_TTL_MS) return;
+    const ttl = cached?.info?.valid ? LICENSE_REFRESH_TTL_MS : options.background ? LICENSE_RETRY_TTL_MS : 0;
+    if (cached?.key === key && Date.now() - cached.at < ttl) return;
     const runtime = options.background ? this.cloakbrowserModule : await this.cloakbrowser();
     if (!runtime) return;
 
@@ -1902,14 +1996,11 @@ export class BinaryService {
     await this.persistUpdateCheck();
   }
 
-  private runtimeEnv(settings: AppSettings): BrowserCoreEnvRuntimeValue[] {
+  private runtimeEnv(settings: AppSettings, activeBinaryPath: string | undefined): BrowserCoreEnvRuntimeValue[] {
     const binary = settings.binary;
     const values = new Map<string, BrowserCoreEnvRuntimeValue>();
     const cacheDir = this.officialSharedCacheRoot(settings);
     const envValues = this.managedEnvValues(settings);
-    const activeBinaryPath = settings.binary.coreChannel === "private" || settings.binary.coreChannelMode === "offline"
-      ? process.env.CLOAKBROWSER_BINARY_PATH
-      : envValues.binaryPath;
 
     this.setRuntimeEnv(values, {
       key: "CLOAKBROWSER_BINARY_PATH",
@@ -2074,10 +2165,8 @@ export class BinaryService {
     const officialSettings = channelSettings(settings, "official", "online");
     const officialRoot = this.channelCacheRoot(officialSettings);
     const target = this.managedTarget(officialSettings);
-    let prepared: { version?: string } = {};
-    try { prepared = JSON.parse(await fs.readFile(path.join(officialRoot, "cbpanel-prepared.json"), "utf8")); } catch { /* Optional. */ }
     const candidates = (await listManagedCacheCandidates(officialRoot, managedExecutableRelativePath(runtimePlatformTag()))).filter((build) => build.pro);
-    const official = this.selectOfficialBuild(candidates, target.pinnedVersion, prepared.version);
+    const official = this.selectOfficialBuild(candidates, target.pinnedVersion, await this.officialBuildSelection(officialRoot, officialSettings));
     const privateBuild = await this.readPrivateBuild({ ...settings, binary: { ...settings.binary, coreChannel: "private" } }).catch(() => undefined);
     return {
       official: official ? { installed: true, version: official.version } : { installed: false },
@@ -2085,23 +2174,41 @@ export class BinaryService {
     };
   }
 
-  // The official build an activation would select: the pinned version, otherwise the prepared one,
-  // otherwise the newest. Shared with `activateChannel` so "can this be enabled" and "enable it" cannot
-  // disagree about which build that is.
-  private selectOfficialBuild<T extends { version: string }>(candidates: T[], pinnedVersion: string | undefined, preparedVersion: string | undefined): T | undefined {
-    return candidates.find((build) => build.version === (pinnedVersion ?? preparedVersion))
-      ?? (pinnedVersion ? undefined : [...candidates].sort((a, b) => compareVersions(b.version, a.version))[0]);
+  // The official build an activation would select: the pinned version, otherwise the one the wrapper's
+  // marker names, otherwise the last import, otherwise the newest. Only an import still waiting for its
+  // activation comes before the marker. Shared with `activateChannel` so "can this be enabled" and
+  // "enable it" cannot disagree about which build that is.
+  private selectOfficialBuild<T extends { version: string }>(candidates: T[], pinnedVersion: string | undefined, selection: OfficialBuildSelection): T | undefined {
+    if (pinnedVersion) return candidates.find((build) => build.version === pinnedVersion);
+    const { marker, prepared, pending } = selection;
+    for (const version of pending ? [prepared, marker] : [marker, prepared]) {
+      const build = version && candidates.find((candidate) => candidate.version === version);
+      if (build) return build;
+    }
+    return [...candidates].sort((a, b) => compareVersions(b.version, a.version))[0];
+  }
+
+  private async officialBuildSelection(root: string, settings: AppSettings, platform = runtimePlatformTag()): Promise<OfficialBuildSelection> {
+    const markerPath = officialMarkerPath(root, this.managedTarget(settings).releaseChannel, platform);
+    const preparedPath = path.join(root, PREPARED_BUILD_FILE);
+    const marker = (await fs.readFile(markerPath, "utf8").catch(() => "")).trim() || undefined;
+    // Corrupted or absent metadata falls back to the marker and the cached builds.
+    let record: { version?: unknown; pending?: unknown } = {};
+    try { record = JSON.parse(await fs.readFile(preparedPath, "utf8")) ?? {}; } catch { /* Optional. */ }
+    const prepared = typeof record.version === "string" ? record.version : undefined;
+    if (!prepared || typeof record.pending === "boolean") return { marker, prepared, pending: record.pending === true };
+    // Up to 1.0.24 the record did not say whether the import had been activated. An activation writes the
+    // marker after the record, so only a record newer than the marker is still waiting for one.
+    const [preparedStat, markerStat] = await Promise.all([preparedPath, markerPath].map((file) => fs.stat(file).catch(() => undefined)));
+    return { marker, prepared, pending: Boolean(preparedStat && markerStat && preparedStat.mtimeMs > markerStat.mtimeMs) };
   }
 
   private async readOfficialBuild(settings: AppSettings, platform = runtimePlatformTag()): Promise<{ executablePath: string; version: string; directory: string } | undefined> {
     const root = this.channelCacheRoot({ ...settings, binary: { ...settings.binary, coreChannel: "official" } }, platform);
     const executable = managedExecutableRelativePath(platform);
     const candidates = await listManagedCacheCandidates(root, executable);
-    let prepared: { version?: string } = {};
-    try { prepared = JSON.parse(await fs.readFile(path.join(root, "cbpanel-prepared.json"), "utf8")); } catch { /* Metadata is optional on legacy caches. */ }
-    const markerName = this.managedTarget(settings).releaseChannel === "preview" ? "latest_pro_version_preview" : "latest_pro_version";
-    const marker = await fs.readFile(path.join(root, `${markerName}_${platform}`), "utf8").catch(() => "");
-    const selected = candidates.find((item) => item.version === marker.trim()) ?? candidates.find((item) => item.version === prepared.version) ?? candidates.sort((a, b) => compareVersions(b.version, a.version))[0];
+    // What launches, not what an activation would select: a pending import has not replaced it yet.
+    const selected = this.selectOfficialBuild(candidates, undefined, { ...await this.officialBuildSelection(root, settings, platform), pending: false });
     return selected ? { executablePath: path.join(selected.directory, executable), version: selected.version, directory: selected.directory } : undefined;
   }
 
@@ -2121,9 +2228,9 @@ export class BinaryService {
     return this.cloakbrowserModule;
   }
 
-  private runtimeRestartRequired(): boolean {
+  private runtimeRestartRequired(builtinEnv: Record<(typeof BUILTIN_ENV_KEYS)[number], string | undefined>): boolean {
     if (!this.loadedBuiltinEnv) return false;
-    if (BUILTIN_ENV_KEYS.some((key) => this.loadedBuiltinEnv?.get(key) !== process.env[key])) return true;
+    if (BUILTIN_ENV_KEYS.some((key) => this.loadedBuiltinEnv?.get(key) !== builtinEnv[key])) return true;
     if (!this.loadedCustomEnv) return false;
     const currentCustom = captureCloakBrowserEnv();
     const keys = new Set([...this.loadedCustomEnv.keys(), ...currentCustom.keys()]);
@@ -2282,7 +2389,7 @@ export class BinaryService {
 
     await fs.rm(info.cacheDir, { recursive: true, force: true });
     await fs.mkdir(path.dirname(info.cacheDir), { recursive: true });
-    await fs.rename(compatible.directory, info.cacheDir);
+    await renameWithRetry(compatible.directory, info.cacheDir);
     return {
       ...info,
       installed: true,
@@ -2950,7 +3057,9 @@ function archiveKindFromPath(filePath: string): BrowserCoreArchiveKind | undefin
 
 function normalizeImportedVersion(importedVersion: string | undefined, currentVersion: string): string | undefined {
   if (!importedVersion) return undefined;
-  return versionsShareChromiumBuild(currentVersion, importedVersion) ? currentVersion : importedVersion;
+  // Only the installed version may complete a shorter archive version. The other way round the archive
+  // names a revision the installed build's version does not carry, and that must not be discarded.
+  return currentVersion.startsWith(`${importedVersion}.`) ? currentVersion : importedVersion;
 }
 
 function versionsShareChromiumBuild(left: string, right: string): boolean {
@@ -3135,13 +3244,43 @@ async function writeArchiveEntries(
 }
 
 async function writeZipEntries(zipBytes: Uint8Array, outputDir: string): Promise<void> {
-  const entries = unzipSync(zipBytes);
+  // Windows builds hold no links, and creating one there needs a privilege the panel does not have.
+  const unixModes = process.platform === "win32" ? [] : zipUnixModes(zipBytes);
+  const modes = new Map<string, number>();
+  let entryIndex = 0;
+  const entries = unzipSync(zipBytes, {
+    filter: (file) => {
+      modes.set(file.name, unixModes[entryIndex] ?? 0);
+      entryIndex += 1;
+      return true;
+    },
+  });
+  const links = new Map<string, string>();
   for (const [entryName, entryBytes] of Object.entries(entries)) {
     const normalizedName = entryName.replace(/\\/g, "/");
     if (!normalizedName || normalizedName.endsWith("/")) continue;
     const targetPath = safeJoin(outputDir, normalizedName, UNSAFE_IMPORT_ARCHIVE);
     await fs.mkdir(path.dirname(targetPath), { recursive: true });
+    const mode = modes.get(entryName) ?? 0;
+    if (isSymlinkMode(mode)) {
+      links.set(targetPath, Buffer.from(entryBytes).toString("utf8"));
+      continue;
+    }
     await fs.writeFile(targetPath, entryBytes);
+    if (isExecutableMode(mode)) await fs.chmod(targetPath, 0o755);
+  }
+  await createLinks(links);
+}
+
+// Links come last, over parents that already exist as real directories, so nothing is ever written
+// through one. Where they lead is checked on the finished tree by assertLinksContained.
+async function createLinks(links: Map<string, string>): Promise<void> {
+  for (const [linkPath, target] of links) {
+    try {
+      await fs.symlink(target, linkPath);
+    } catch (error) {
+      throw Object.assign(new Error(UNSAFE_IMPORT_ARCHIVE, { cause: error }), { status: 400 });
+    }
   }
 }
 
@@ -3151,14 +3290,35 @@ async function extractTarArchive(archivePath: string, outputDir: string): Promis
   // tar calls the filter synchronously from a stream write, so a throw escapes as an uncaught
   // exception instead of rejecting this promise. The refusal is raised afterwards so a tampered
   // archive fails the import outright — half-installing a core is worse than refusing it.
+  //
+  // tar itself skips an entry it cannot write, and drops or rewrites a link that leads out of the
+  // directory, with nothing but a warning. Either way the tree is not the one the archive describes.
+  //
+  // Symbolic links are taken out and created afterwards, as for a zip. tar refuses one whose target goes
+  // through a link it has already created, so whether a macOS framework extracted would depend on where
+  // the archive lists `Versions/Current`. Windows builds hold no links, so there tar keeps handling them.
+  const links = new Map<string, string>();
   let unsafeEntry: string | undefined;
+  let entryFailure: Error | undefined;
   await tar.extract({
     file: archivePath,
     cwd: outputDir,
-    filter: (entryPath) => {
+    onwarn: (code, message, data) => {
+      if (code !== "TAR_ENTRY_ERROR" && !(code === "TAR_ENTRY_INFO" && data?.linkpath)) return;
+      // Typed as a string, but a failed write arrives as the filesystem's own error.
+      const cause: unknown = message;
+      entryFailure ??= cause instanceof Error && "syscall" in cause
+        ? cause
+        : Object.assign(new Error(UNSAFE_IMPORT_ARCHIVE), { status: 400 });
+    },
+    filter: (entryPath, entry) => {
       try {
-        safeJoin(outputDir, entryPath.replace(/\/+$/, "") || ".", UNSAFE_IMPORT_ARCHIVE);
-        return true;
+        const targetPath = safeJoin(outputDir, entryPath.replace(/\/+$/, "") || ".", UNSAFE_IMPORT_ARCHIVE);
+        // The last entry for a path is the one that counts.
+        links.delete(targetPath);
+        if (process.platform === "win32" || !("type" in entry) || entry.type !== "SymbolicLink") return true;
+        links.set(targetPath, entry.linkpath ?? "");
+        return false;
       } catch {
         unsafeEntry ??= entryPath;
         return false;
@@ -3168,6 +3328,13 @@ async function extractTarArchive(archivePath: string, outputDir: string): Promis
   if (unsafeEntry !== undefined) {
     throw Object.assign(new Error(UNSAFE_IMPORT_ARCHIVE), { status: 400 });
   }
+  if (entryFailure) throw entryFailure;
+  for (const linkPath of links.keys()) {
+    await fs.mkdir(path.dirname(linkPath), { recursive: true });
+    // Fails on a directory, which then refuses the link that would replace it.
+    await fs.rm(linkPath, { force: true }).catch(() => undefined);
+  }
+  await createLinks(links);
 }
 
 async function flattenSingleSubdir(directory: string): Promise<void> {
@@ -3177,41 +3344,35 @@ async function flattenSingleSubdir(directory: string): Promise<void> {
   if (entries[0].name.endsWith(".app")) return;
   const children = await fs.readdir(subdir);
   for (const child of children) {
-    await fs.rename(path.join(subdir, child), path.join(directory, child));
+    await renameWithRetry(path.join(subdir, child), path.join(directory, child));
   }
   await fs.rmdir(subdir);
 }
 
-// Import staging is renamed onto its target, so nothing should survive a completed run. A process
-// killed between mkdir and rename would otherwise leave a full extracted Chromium behind forever;
-// clearing the cache root's leftovers keeps that self-healing. The age floor and the current-run
-// exclusion matter: a concurrent import's staging directory is live, and deleting it mid-extraction
-// would either strand a half-written build or destroy the version it is replacing. The floor is
-// generous because a directory's own mtime stops moving once extraction descends into subdirectories,
-// so elapsed time is not a reliable measure of how long an import has been running — and a leftover
-// simply waits for a later import instead.
-const IMPORT_STAGING_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
+// Staging is renamed onto its target and a downloaded archive is deleted after extraction, so nothing
+// should survive a completed run. A process killed in between would otherwise leave a full extracted
+// Chromium or its archive behind forever; clearing the cache root's leftovers keeps that self-healing.
+//
+// An install or import passes an age floor, because a second process sharing this cache directory may be
+// extracting right now. The floor is generous: a directory's own mtime stops moving once extraction
+// descends into subdirectories, so elapsed time is not a reliable measure of how long a run has been
+// going — and a leftover simply waits for a later one instead. An explicit clear passes none: it holds
+// the exclusive guard, so nothing in this process is live.
+const STAGING_STALE_AFTER_MS = 24 * 60 * 60 * 1000;
+const PRIVATE_DOWNLOAD_PATTERN = /^cloakbrowser-.+\.\d+\.\d+\.download$/;
 
-async function removeStaleImportStagingDirs(cacheRoot: string, currentStagingDir: string): Promise<void> {
-  let entries: Array<import("node:fs").Dirent>;
-  try {
-    entries = await fs.readdir(cacheRoot, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  const current = path.resolve(currentStagingDir);
-  const staleBefore = Date.now() - IMPORT_STAGING_STALE_AFTER_MS;
+async function removeStagingLeftovers(cacheRoot: string, minimumAgeMs = 0): Promise<void> {
+  const entries = await fs.readdir(cacheRoot, { withFileTypes: true }).catch(() => []);
+  const staleBefore = Date.now() - minimumAgeMs;
   for (const entry of entries) {
-    if (!entry.isDirectory() || !entry.name.startsWith(IMPORT_STAGING_PREFIX)) continue;
-    const directory = path.join(cacheRoot, entry.name);
-    if (path.resolve(directory) === current) continue;
-    try {
-      const stat = await fs.stat(directory);
-      if (stat.mtimeMs > staleBefore) continue;
-    } catch {
-      continue;
-    }
-    await fs.rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    const leftover = entry.isDirectory()
+      ? entry.name.startsWith(IMPORT_STAGING_PREFIX) || entry.name.startsWith(PRIVATE_STAGING_PREFIX)
+      : entry.isFile() && PRIVATE_DOWNLOAD_PATTERN.test(entry.name);
+    if (!leftover) continue;
+    const leftoverPath = path.join(cacheRoot, entry.name);
+    const stat = await fs.stat(leftoverPath).catch(() => undefined);
+    if (!stat || (minimumAgeMs > 0 && stat.mtimeMs > staleBefore)) continue;
+    await fs.rm(leftoverPath, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -3226,6 +3387,23 @@ async function findFile(directory: string, fileName: string, depth: number): Pro
     if (!entry.isDirectory()) continue;
     const found = await findFile(path.join(directory, entry.name), fileName, depth - 1);
     if (found) return found;
+  }
+  return undefined;
+}
+
+// The shallowest directory under `directory` with a regular file at `executableRelativePath`.
+async function findBuildRoot(directory: string, executableRelativePath: string, depth: number): Promise<string | undefined> {
+  let level = [directory];
+  for (let remaining = depth; remaining >= 0 && level.length; remaining -= 1) {
+    const next: string[] = [];
+    for (const candidate of level) {
+      const stat = await fs.lstat(path.join(candidate, executableRelativePath)).catch(() => undefined);
+      if (stat?.isFile()) return candidate;
+      for (const entry of await fs.readdir(candidate, { withFileTypes: true })) {
+        if (entry.isDirectory()) next.push(path.join(candidate, entry.name));
+      }
+    }
+    level = next;
   }
   return undefined;
 }
@@ -3251,6 +3429,37 @@ function channelSettings(settings: AppSettings, channel: BrowserCoreChannel, mod
 function managedBuildDirOf(binaryPath: string, platform: string): string {
   const suffix = path.sep + managedExecutableRelativePath(platform);
   return binaryPath.endsWith(suffix) ? binaryPath.slice(0, -suffix.length) : path.dirname(binaryPath);
+}
+
+function officialMarkerPath(cacheRoot: string, releaseChannel: BrowserCoreReleaseChannel, platform: string): string {
+  return path.join(cacheRoot, `${releaseChannel === "preview" ? "latest_pro_version_preview" : "latest_pro_version"}_${platform}`);
+}
+
+type FileSnapshot = { content: Buffer; atimeMs: number; mtimeMs: number };
+
+async function snapshotFile(file: string): Promise<FileSnapshot | undefined> {
+  try {
+    const { atimeMs, mtimeMs } = await fs.stat(file);
+    return { content: await fs.readFile(file), atimeMs, mtimeMs };
+  } catch {
+    return undefined;
+  }
+}
+
+// Puts the marker or the import record back as it was, its time included: for a record written by 1.0.24
+// officialBuildSelection tells a waiting import from an activated one by which of the two files is newer.
+async function restoreFile(file: string, previous: FileSnapshot | undefined): Promise<void> {
+  if (!previous) {
+    await fs.rm(file, { force: true });
+    return;
+  }
+  await fs.writeFile(file, previous.content);
+  // In seconds rather than as a Date: 1.0.24 wrote both files within a millisecond of each other.
+  await fs.utimes(file, previous.atimeMs / 1000, previous.mtimeMs / 1000).catch(() => undefined);
+}
+
+async function writePreparedBuild(cacheRoot: string, version: string, pending: boolean): Promise<void> {
+  await fs.writeFile(path.join(cacheRoot, PREPARED_BUILD_FILE), `${JSON.stringify({ channel: "official", mode: "offline", version, pending })}\n`, "utf8");
 }
 
 // Mirrors the wrapper's getBinaryPath. Keyed on the platform the wrapper reports, not the host's

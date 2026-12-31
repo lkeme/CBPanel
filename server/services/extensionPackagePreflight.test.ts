@@ -159,7 +159,7 @@ test("package preflight rejects malformed or semantically invalid Manifests and 
     },
     {
       name: "host-port",
-      bytes: jsonBytes({ name: "Bad", version: "1.0.0", manifest_version: 3, host_permissions: ["https://example.com:443/*"] }),
+      bytes: jsonBytes({ name: "Bad", version: "1.0.0", manifest_version: 3, host_permissions: ["https://example.com:70000/*"] }),
     },
     {
       name: "mv2-malformed-host-permission",
@@ -171,7 +171,7 @@ test("package preflight rejects malformed or semantically invalid Manifests and 
         name: "Bad",
         version: "1.0.0",
         manifest_version: 3,
-        content_scripts: [{ matches: ["https://example.com:443/*"] }],
+        content_scripts: [{ matches: ["https://example.com:/*"], js: ["manifest.json"] }],
       }),
     },
   ];
@@ -351,25 +351,79 @@ test("package preflight validates versioned CSP, minimum Chrome version, and exa
   assert.equal(mv2.manifestVersion, 2);
 });
 
-test("package preflight rejects extension-spoofed icon bytes", async (t) => {
+test("package preflight reports no icon for mislabelled or oversized bytes", async (t) => {
   const directory = await temporaryDirectory(t);
-  const stagingDir = path.join(directory, "spoofed-icon");
-  await assert.rejects(
-    preflightExtensionPackage({
-      zipBytes: packageZip({
-        "manifest.json": jsonBytes({
-          name: "Spoofed icon",
-          version: "1.0.0",
-          manifest_version: 3,
-          icons: { 128: "icon.png" },
-        }),
-        "icon.png": strToU8("<script>not png</script>"),
+  const png = Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+  const oversized = new Uint8Array(600 * 1024);
+  oversized.set(png);
+  for (const [name, bytes] of [
+    ["script", strToU8("<script>not png</script>")],
+    ["jpeg", Uint8Array.of(0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9)],
+    ["oversized", oversized],
+  ] as const) {
+    const result = await preflightExtensionPackage({
+      zipBytes: zipSync({
+        "manifest.json": jsonBytes({ name: "Icon", version: "1.0.0", manifest_version: 3, icons: { 128: "icon.png" } }),
+        "icon.png": bytes,
+      }, { level: 0 }),
+      stagingDir: path.join(directory, name),
+    });
+    assert.equal(result.icon, undefined);
+  }
+});
+
+test("package preflight accepts manifest forms that Chrome loads", async (t) => {
+  const directory = await temporaryDirectory(t);
+  const result = await preflightExtensionPackage({
+    zipBytes: packageZip({
+      "manifest.json": jsonBytes({
+        name: "Cross-browser",
+        version: "1.0.0",
+        manifest_version: 3,
+        options_page: "index.html#/options",
+        options_ui: { page: "index.html?view=options#top" },
+        action: { default_popup: "popup.html?ctx=popup" },
+        side_panel: { default_path: "index.html#/panel" },
+        chrome_url_overrides: { newtab: "index.html#/newtab" },
+        background: { service_worker: "worker.js", scripts: ["worker.js"] },
+        host_permissions: ["http://localhost:3000/*", "http://[::1]:8080/*", "*://*.example.com:*/*"],
+        externally_connectable: { matches: ["http://localhost:3000/*"] },
       }),
-      stagingDir,
+      ".vite/manifest.json": jsonBytes({ "src/main.ts": { file: "main.js" } }),
+      "assets/manifest.json": jsonBytes({ short_name: "Web app" }),
+      "index.html": strToU8("<html></html>"),
+      "popup.html": strToU8("<html></html>"),
+      "worker.js": strToU8(""),
     }),
-    (error: unknown) => error instanceof ExtensionPackagePreflightError,
-  );
-  assert.equal(await exists(stagingDir), false);
+    stagingDir: path.join(directory, "accepted"),
+  });
+  assert.equal(result.name, "Cross-browser");
+  assert.deepEqual(result.hostPermissions, ["http://localhost:3000/*", "http://[::1]:8080/*", "*://*.example.com:*/*"]);
+});
+
+test("page queries are not a way around the resource checks", async (t) => {
+  const directory = await temporaryDirectory(t);
+  const cases: Array<[string, Record<string, unknown>]> = [
+    ["missing-page", { options_page: "missing.html#/options" }],
+    ["fragment-only", { options_page: "#/options" }],
+    ["escaping-page", { options_page: "../outside.html?x" }],
+    ["script-query", { background: { service_worker: "worker.js?v=1" } }],
+    ["icon-query", { icons: { 128: "worker.js?v=1" } }],
+    ["scripts-only", { background: { scripts: ["worker.js"] } }],
+  ];
+  for (const [name, manifest] of cases) {
+    await assert.rejects(
+      preflightExtensionPackage({
+        zipBytes: packageZip({
+          "manifest.json": jsonBytes({ name: "Bad", version: "1.0.0", manifest_version: 3, ...manifest }),
+          "worker.js": strToU8(""),
+        }),
+        stagingDir: path.join(directory, name),
+      }),
+      (error: unknown) => error instanceof ExtensionPackagePreflightError,
+      name,
+    );
+  }
 });
 
 test("package preflight treats absent or equal catalog facts as non-discrepant", async (t) => {

@@ -1,4 +1,5 @@
 import type { BrowserProfile } from "../../src/shared/profile";
+import type { ProfileImportResult } from "../../src/shared/profileImport";
 import type {
   BrowserEnvironment,
   ExtensionEntity,
@@ -53,6 +54,24 @@ export type ExtensionAcquisitionDatabaseCommitInput = {
   environmentBindings: ExtensionBindingMetadata[];
 };
 
+/** What one reading of a subscription changes, computed by the service and applied in one transaction. */
+export type ProxySubscriptionPlan = {
+  /** The address that was read; the plan is refused when the subscription names another one by now. */
+  url: string;
+  creates: Array<Partial<ProxyEntity>>;
+  updates: Array<{ id: string; patch: Partial<ProxyEntity> }>;
+  /** Members to delete, skipped when any entry of `creates` cannot be stored. */
+  removals: string[];
+};
+
+export type ProxySubscriptionPlanResult = {
+  /** One entry per `creates` item, in order: the stored proxy, or why it was refused. */
+  created: Array<ProxyEntity | Error>;
+  removed: number;
+  /** How many of the removed proxies an environment used, directly or as the front proxy of its chain. */
+  detached: number;
+};
+
 export interface ProfileRepository {
   listProfiles(): Promise<BrowserProfile[]>;
   getProfile(id: string): Promise<BrowserProfile | undefined>;
@@ -60,7 +79,7 @@ export interface ProfileRepository {
   updateProfile(id: string, patch: Partial<BrowserProfile>): Promise<BrowserProfile>;
   duplicateProfile(id: string): Promise<BrowserProfile>;
   deleteProfile(id: string): Promise<void>;
-  importProfiles(profiles: unknown[]): Promise<{ imported: number; profiles: BrowserProfile[] }>;
+  importProfiles(profiles: unknown[]): Promise<ProfileImportResult>;
   exportProfiles(): Promise<{ profiles: BrowserProfile[] }>;
 }
 
@@ -73,6 +92,10 @@ export interface StorageRepository {
   getInfo(): Promise<StorageInfo>;
   exportFullBackupData(): Promise<AppBackupData>;
   restoreFullBackupData(data: AppBackupData): Promise<void>;
+  /** Copies the database to a file that does not exist yet. */
+  writeSnapshot(targetPath: string): Promise<void>;
+  /** Puts back every row of a `writeSnapshot` file, unchanged and unchecked. */
+  restoreSnapshot(sourcePath: string): Promise<void>;
 }
 
 export interface EnvironmentRepository {
@@ -108,7 +131,8 @@ export interface RegistryRepository {
   updateProxy(id: string, patch: Partial<ProxyEntity>): Promise<ProxyEntity>;
   duplicateProxy(id: string): Promise<ProxyEntity>;
   deleteProxy(id: string): Promise<void>;
-  replaceProxyReferences(id: string, targetId?: string): Promise<BrowserEnvironment[]>;
+  /** Without a target the environments cannot launch until the user decides, unless `direct` says they did. */
+  replaceProxyReferences(id: string, targetId?: string, options?: { direct?: boolean }): Promise<BrowserEnvironment[]>;
   saveProxyCheckResult(id: string, result: ProxyEntity["lastCheck"]): Promise<ProxyEntity>;
   /** Proxies named by an environment or chained by another proxy; absent from the map means unused. */
   listProxyUsage(): Promise<Map<string, { environmentIds: string[]; chainedProxyIds: string[] }>>;
@@ -117,6 +141,7 @@ export interface RegistryRepository {
   createProxySubscription(input: Partial<ProxySubscriptionEntity>): Promise<ProxySubscriptionEntity>;
   updateProxySubscription(id: string, patch: Partial<ProxySubscriptionEntity>): Promise<ProxySubscriptionEntity>;
   saveProxySubscriptionRefresh(id: string, result: ProxySubscriptionRefreshResult): Promise<ProxySubscriptionEntity>;
+  applyProxySubscriptionPlan(id: string, plan: ProxySubscriptionPlan): Promise<ProxySubscriptionPlanResult>;
   deleteProxySubscription(id: string, options: { proxies: "keep" | "delete" }): Promise<{ detached: string[]; deleted: string[] }>;
   listExtensions(): Promise<ExtensionEntity[]>;
   getExtension(id: string): Promise<ExtensionEntity | undefined>;

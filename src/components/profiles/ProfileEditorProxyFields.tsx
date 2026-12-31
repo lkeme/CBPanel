@@ -10,7 +10,7 @@ import type { XrayUtlsFingerprint } from "../../shared/xray";
 import { PasswordInput } from "../ui/PasswordInput";
 import { Field, Segmented } from "../ui/form-controls";
 import { SelectMenu } from "../ui/SelectMenu";
-import { IpStrategyField, PreProxyField, UtlsPreferenceField, XrayShareLinkField, proxyOptionMeta } from "./XrayProxyFields";
+import { IpStrategyField, PreProxyField, UtlsPreferenceField, XrayShareLinkField, proxyOptionLabel, proxyOptionMeta } from "./XrayProxyFields";
 
 export type ProxySourceMode = "local" | "managed";
 
@@ -30,15 +30,17 @@ export function ManagedProxyPicker({
   selectedLibraryProxyId: string;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }) {
+  // A disabled proxy means a direct connection, so none can be picked; one already bound is still named.
+  const options = proxies.filter((proxy) => proxy.status !== "disabled" || proxy.id === selectedLibraryProxyId);
   return (
     <Field label={t("form.proxyLibraryRecord")} help={t("tips.proxyLibrary")} wide>
       <SelectMenu
-        disabled={!proxyEnabled || proxies.length === 0}
+        disabled={!proxyEnabled || options.length === 0}
         value={selectedLibraryProxyId}
         placeholder={t("form.proxyLibrary")}
-        options={proxies.map((proxy) => ({
+        options={options.map((proxy) => ({
           value: proxy.id,
-          label: proxy.name,
+          label: proxyOptionLabel(proxy, t),
           meta: proxyOptionMeta(proxy, t, locale),
         }))}
         onChange={applyManagedProxy}

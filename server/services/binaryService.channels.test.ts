@@ -538,7 +538,7 @@ test("channel state and cache clearing agree with the online pin while another c
     const root = path.join(f.root, "cloakbrowser-cache");
     for (const version of ["155.0.8059.39.1", "156.0.8078.47.1"]) {
       const directory = path.join(root, `chromium-${version}-pro`);
-      await fs.mkdir(directory, { recursive: true });
+      await fs.mkdir(path.dirname(path.join(directory, executableName)), { recursive: true });
       await fs.writeFile(path.join(directory, executableName), "fixture");
     }
     await fs.writeFile(path.join(root, `latest_pro_version_${platform}`), "156.0.8078.47.1");

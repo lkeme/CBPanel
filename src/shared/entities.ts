@@ -1,6 +1,6 @@
 import type { CloakBrowserDiagnostics } from "./browserCore";
 import type { BrowserProfile, ProfileMode, ProxyScheme } from "./profile";
-import type { XrayIpStrategy, XrayNodeSummary, XrayUtlsPreference } from "./xray";
+import type { XrayIpStrategy, XrayNodeSummary, XrayUnsupportedReason, XrayUtlsPreference } from "./xray";
 import type {
   ExtensionProvenanceV1,
   ExtensionStoreIdentity,
@@ -155,7 +155,7 @@ export interface ProxyEntity {
 export interface ProxyImportResult {
   imported: ProxyEntity[];
   /** Masked links, never the pasted ones: a failed line may still carry a credential. Capped; see failedTotal. */
-  failed: Array<{ link: string; error: string }>;
+  failed: Array<{ link: string; error: string; unsupported?: XrayUnsupportedReason }>;
   failedTotal: number;
   /** Links already present in the library. */
   skipped: number;
@@ -165,7 +165,7 @@ export interface ProxyImportResult {
   kept?: number;
   /** Members removed because the source no longer lists them (only present for a remembered import). */
   removed?: number;
-  /** Removed nodes whose environment bindings were unbound. */
+  /** Removed nodes an environment used, directly or as a front proxy. Those environments cannot launch until changed. */
   detached?: number;
   /**
    * No member was removed because the feed was incomplete.
@@ -173,6 +173,8 @@ export interface ProxyImportResult {
   removalSkipped?: boolean;
   /** Standalone proxies from an earlier import of the same address that a remembered subscription took over. */
   adopted?: number;
+  /** Stored nodes that ask to skip certificate verification without a pin; they run with verification. */
+  insecureIgnored?: number;
   total: number;
   sourceUrl?: string;
   /** The subscription that was remembered for this import, when the caller asked for one. */
@@ -191,7 +193,7 @@ export interface ProxySubscriptionRefreshResult {
   kept: number;
   /** Members no longer listed after filtering, including replaced connections. */
   removed: number;
-  /** Removed nodes whose environment bindings were unbound. */
+  /** Removed nodes an environment used, directly or as a front proxy. Those environments cannot launch until changed. */
   detached: number;
   /** Listed nodes that already exist as standalone (or another subscription's) proxies and were left alone. */
   skipped: number;
@@ -201,6 +203,8 @@ export interface ProxySubscriptionRefreshResult {
   failed: number;
   /** Node links the body contained. */
   total: number;
+  /** Members that ask to skip certificate verification without a pin; they run with verification. */
+  insecureIgnored?: number;
   /**
    * No member was removed because the feed was incomplete.
    */

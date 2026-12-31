@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test, { after, before } from "node:test";
+import { zipSync } from "fflate";
 import type { BrowserEnvironment, TrashEnvironment } from "../src/shared/entities";
 import type { SessionSummary } from "../src/shared/profile";
 import { startPanelHarness, type PanelHarness } from "./testing/httpHarness";
@@ -294,13 +295,15 @@ test("the browser-data prune refuses with 409 while an environment package impor
   const orphanId = "orphan-during-import";
   const launchCandidate = await createEnvironment("Blocked During Data Import");
   await writeBrowserData(orphanId);
-  // An import whose window is wide enough to send a request into. `extractZipArchive` streams the whole
-  // input through the unzip in chunks, yielding to the event loop between them, so a file of this size
-  // keeps the operation "running" for hundreds of milliseconds — against a single loopback round trip for
-  // the prune below. The archive is invalid and the import is expected to fail; what is pinned is the
+  // An import whose window is wide enough to send a request into. `extractZipArchive` writes one file at a
+  // time, so this many keep the operation "running" for well over a second — against a few loopback round
+  // trips below. The archive has no manifest and the import is expected to fail; what is pinned is the
   // window, exactly as in `environmentPackageService.test.ts`, not the outcome.
   const archivePath = path.join(panel.dataDir, "never-a-valid-package.cbpe");
-  await writeZeroFile(archivePath, 32 * 1024 * 1024);
+  await fs.writeFile(archivePath, zipSync(
+    Object.fromEntries(Array.from({ length: 6_000 }, (_, index) => [`files/${index}`, new Uint8Array(16)])),
+    { level: 0 },
+  ));
 
   const started = await panel.request("POST", "/api/environment-packages/import", { inputPath: archivePath });
   const refused = await panel.request("POST", "/api/storage/browser-data/prune");
@@ -379,16 +382,6 @@ async function settlePackageOperation(operationId: string): Promise<void> {
     await delay(20);
   }
   throw new Error(`Environment package operation ${operationId} did not settle.`);
-}
-
-/** `truncate` rather than a written buffer: the file is only ever read, and the zeros never hit the disk. */
-async function writeZeroFile(filePath: string, bytes: number): Promise<void> {
-  const handle = await fs.open(filePath, "w");
-  try {
-    await handle.truncate(bytes);
-  } finally {
-    await handle.close();
-  }
 }
 
 async function pathExists(inputPath: string): Promise<boolean> {

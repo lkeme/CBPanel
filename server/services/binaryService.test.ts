@@ -1493,22 +1493,26 @@ test("BinaryService clears superseded builds and keeps the one in use", async ()
   const keptDir = path.join(cacheRoot, "chromium-147.0.7700.1-pro");
   const supersededDir = path.join(cacheRoot, "chromium-146.0.7680.177.5-pro");
   const sharedGeoip = path.join(cacheRoot, "geoip", "GeoLite2-City.mmdb");
-  await fs.mkdir(keptDir, { recursive: true });
-  await fs.mkdir(supersededDir, { recursive: true });
+  // A clear looks for the host's own executable and marker, as the wrapper does.
+  const executable = process.platform === "win32" ? "chrome.exe" : process.platform === "darwin" ? path.join("Chromium.app", "Contents", "MacOS", "Chromium") : "chrome";
+  const platform = `${process.platform === "win32" ? "windows" : process.platform}-${process.arch === "ia32" ? "x86" : process.arch}`;
+  await fs.mkdir(path.dirname(path.join(keptDir, executable)), { recursive: true });
+  await fs.mkdir(path.dirname(path.join(supersededDir, executable)), { recursive: true });
   await fs.mkdir(path.dirname(sharedGeoip), { recursive: true });
-  await fs.writeFile(path.join(keptDir, "chrome.exe"), "x");
-  await fs.writeFile(path.join(supersededDir, "chrome.exe"), "x");
+  await fs.writeFile(path.join(keptDir, executable), "x");
+  await fs.writeFile(path.join(supersededDir, executable), "x");
   await fs.writeFile(sharedGeoip, "geoip-db");
-  await fs.writeFile(path.join(cacheRoot, `latest_pro_version_windows-x64`), "147.0.7700.1");
+  await fs.writeFile(path.join(cacheRoot, `latest_pro_version_${platform}`), "147.0.7700.1");
 
   const service = new BinaryService({
     dataDir: directory,
     portable: true,
     readSettings: async () => settings({ cacheDirMode: "custom", customCacheDir: cacheRoot }),
     loadCloakBrowser: async () => fakeCloakBrowserModule({
-      binaryPath: path.join(keptDir, "chrome.exe"),
+      binaryPath: path.join(keptDir, executable),
       cacheDir: keptDir,
       installed: true,
+      platform,
       version: "147.0.7700.1",
     }),
   });
@@ -1519,7 +1523,7 @@ test("BinaryService clears superseded builds and keeps the one in use", async ()
     assert.equal(await exists(keptDir), true, "the build in use is kept");
     assert.equal(await exists(supersededDir), false, "the superseded build is removed");
     assert.equal(await exists(sharedGeoip), true, "shared GeoIP data is untouched");
-    assert.equal((await fs.readFile(path.join(cacheRoot, `latest_pro_version_windows-x64`), "utf8")).trim(), "147.0.7700.1", "the marker for the kept build survives");
+    assert.equal((await fs.readFile(path.join(cacheRoot, `latest_pro_version_${platform}`), "utf8")).trim(), "147.0.7700.1", "the marker for the kept build survives");
   } finally {
     restoreEnv(originalEnv);
   }

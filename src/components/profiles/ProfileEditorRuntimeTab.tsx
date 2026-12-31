@@ -131,6 +131,7 @@ export function ProfileEditorRuntimeTab({
             purpose — a custom search URL is an ordinary value, not a catalogue entry.
           */}
           <CreatableCombobox
+            allowEmpty
             value={draft.runtime.searchEngine}
             options={SEARCH_ENGINE_OPTIONS}
             placeholder={t("placeholder.searchEngine")}

@@ -115,8 +115,8 @@ function toastAppBackupResult(
     extensions: counts?.runtimeExtensions ?? 0,
     warnings: result?.warnings.length ?? 0,
   }));
-  const warning = result?.warnings[0];
-  if (warning) context.toast("info", context.t("appBackup.warning", { message: warning }));
+  // The first few; the count above covers all of them.
+  for (const warning of result?.warnings.slice(0, 5) ?? []) context.toast("info", context.t("appBackup.warning", { message: warning }));
 }
 
 function delay(ms: number): Promise<void> {

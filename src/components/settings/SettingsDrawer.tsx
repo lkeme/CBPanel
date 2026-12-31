@@ -15,9 +15,12 @@ import { AboutTab } from "../about/AboutTab";
 import { BrowserCoreSettingsPanel } from "./BrowserCoreSettingsPanel";
 import { NetworkSettingsPanel } from "./NetworkSettingsPanel";
 import { CopyButton } from "../ui/CopyButton";
+import { DraftInput } from "../ui/DraftInput";
 import { Drawer, Field, InfoTip, NumberField, Segmented, ToggleField } from "../ui/form-controls";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../ui/tabs";
 import { Cpu, Download, Globe, Info, SlidersHorizontal, Trash2, Upload, Wrench } from "lucide-react";
+import type { MouseEvent } from "react";
+import { toast } from "sonner";
 
 export type SettingsTab = "general" | "network" | "browserCore" | "advanced" | "about";
 
@@ -102,6 +105,11 @@ export function SettingsDrawer({
   }
 
   const maintenanceUrl = advancedWebEntryUrl(runtime);
+  // The desktop shell grants no generic "open URL" permission, so a plain link does nothing there.
+  function openMaintenanceEntry(event: MouseEvent<HTMLAnchorElement>) {
+    event.preventDefault();
+    void about.openSidecarEndpoint(runtime?.api.port).catch(() => toast.error(t("browserCore.openLinkFailed")));
+  }
 
   return (
     <Drawer title={t("nav.settings")} close={close} t={t}>
@@ -189,19 +197,15 @@ export function SettingsDrawer({
             <section className="settings-section">
               <h2>{t("settings.fonts")}</h2>
               <Field label={t("settings.uiFont")}>
-                <input
+                <DraftInput
                   value={normalized.appearance.uiFontFamily}
-                  onChange={(event) =>
-                    void saveSettings({ appearance: { ...normalized.appearance, uiFontFamily: event.target.value } })
-                  }
+                  onCommit={(uiFontFamily) => void saveSettings({ appearance: { ...normalized.appearance, uiFontFamily } })}
                 />
               </Field>
               <Field label={t("settings.monoFont")}>
-                <input
+                <DraftInput
                   value={normalized.appearance.monoFontFamily}
-                  onChange={(event) =>
-                    void saveSettings({ appearance: { ...normalized.appearance, monoFontFamily: event.target.value } })
-                  }
+                  onCommit={(monoFontFamily) => void saveSettings({ appearance: { ...normalized.appearance, monoFontFamily } })}
                 />
               </Field>
               <div className="settings-number-grid">
@@ -296,7 +300,7 @@ export function SettingsDrawer({
               {normalized.desktop.advancedWebEntry && (
                 <div className="settings-status-address">
                   <span>{t("settings.advancedWebAddress")}</span>
-                  <a href={maintenanceUrl} target="_blank" rel="noreferrer">
+                  <a href={maintenanceUrl} target="_blank" rel="noreferrer" onClick={openMaintenanceEntry}>
                     {maintenanceUrl}
                   </a>
                   <CopyButton value={maintenanceUrl} t={t} />

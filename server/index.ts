@@ -1,6 +1,7 @@
 import express from "express";
 import fs from "node:fs/promises";
 import http from "node:http";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -10,11 +11,13 @@ import {
   type ProxySettings,
   buildProxyUrl,
   defaultProfile,
+  localizedText,
   maskProfileSecrets,
   normalizeProfile,
   normalizeProxySettings,
   proxyUsesXray,
 } from "../src/shared/profile";
+import { xrayInsecureIgnored, xrayUnsupportedMessage, xrayUnsupportedReason } from "../src/shared/xray";
 import type {
   BrowserEnvironment,
   NetworkCheckResult,
@@ -24,6 +27,7 @@ import type {
   ProxySubscriptionEntity,
   SystemDiagnostics,
 } from "../src/shared/entities";
+import { assertProxyNotRemoved } from "../src/shared/proxyRemoval";
 import { type AppSettings, resolveNetworkTraceProvider } from "../src/shared/settings";
 import {
   payloadTooLargeMessage,
@@ -36,13 +40,17 @@ import {
   readUnbindEnvironmentIds,
   readUploadedArchive,
 } from "./lib/extensionRequest";
+import { watchParentLifetime } from "./lib/parentLifetime";
+import { createApiRequestGuard, parseAllowedHosts } from "./lib/requestGuard";
 import { launchProfileFromRequest, stopProfileFromRequest } from "./lib/sessionRequest";
+import { StartupError, listenError } from "./lib/startupError";
 import { createExtensionAcquisitionRouter } from "./routes/extensionAcquisitionRoutes";
 import { BinaryService, PACKAGE_VERSIONS } from "./services/binaryService";
 import { AppUpdateService } from "./services/appUpdateService";
 import { PrivateCoreSecretStore } from "./services/privateCoreSecretStore";
 import { AppBackupService } from "./services/appBackupService";
 import { DesktopRuntimeService } from "./services/desktopRuntimeService";
+import { acquireDataDirectoryLock, type DataDirectoryLock } from "./services/dataDirectoryLock";
 import { DataMutationCoordinator } from "./services/dataMutationCoordinator";
 import { ExtensionService } from "./services/extensionService";
 import { ExtensionProfileDataService } from "./services/extensionProfileDataService";
@@ -54,6 +62,7 @@ import { ExtensionAcquisitionSessionService } from "./services/extensionAcquisit
 import { createExtensionProviderRegistry } from "./services/extensionProviders/providerRegistry";
 import { GithubMirrorProbeService } from "./services/githubMirrorProbeService";
 import { GeoipDatabaseService } from "./services/geoipDatabaseService";
+import { readLaunchGeoFromDb } from "./services/launchGeoipService";
 import { assertPackagedHumanizeBrowser, assertPackagedHumanizeSource, installPackagedInspectorShim } from "./services/packagedRuntime";
 import { ProxyService } from "./services/proxyService";
 import { ProxyCheckPool } from "./services/proxyCheckPool";
@@ -82,10 +91,17 @@ const SHELL_MODE = process.env.CBPANEL_SHELL === "desktop" ? "desktop" : "web";
 const DESKTOP_TOKEN = process.env.CBPANEL_DESKTOP_TOKEN;
 const API_ONLY = process.env.CBPANEL_API_ONLY === "1";
 const PORTABLE = Boolean(process.env.CBPANEL_PORTABLE);
+const ALLOWED_HOSTS = process.env.CBPANEL_ALLOWED_HOSTS;
+// Set by the desktop shell, whose stdin pipe tells the sidecar that the shell is gone.
+const EXIT_WITH_STDIN = process.env.CBPANEL_EXIT_WITH_STDIN === "1";
+// A restarted shell may meet the previous sidecar while it is still closing browsers.
+const DATA_DIR_LOCK_WAIT_MS = SHELL_MODE === "desktop" ? 15_000 : 3_000;
 const DESKTOP_CORS_HEADERS = "authorization,content-type,x-cbpanel-token,x-cbpanel-conflict-disposition,x-cbpanel-conflict-extension-id";
 const DESKTOP_CORS_METHODS = "GET,POST,PUT,DELETE,OPTIONS";
 const PACKAGED_RUNTIME = Boolean((process as NodeJS.Process & { pkg?: unknown }).pkg);
 const RELEASE_SMOKE = process.env.CBPANEL_RELEASE_SMOKE === "1";
+// A restore that is cut off is recovered at the next start, so this only has to cover an ordinary one.
+const SHUTDOWN_DATA_OPERATION_WAIT_SECONDS = 600;
 const EXTENSION_UPLOAD_LIMIT = "200mb";
 
 // Must run before anything loads cloakbrowser or playwright-core: the packaged Node has no inspector.
@@ -107,6 +123,11 @@ const binaryService = new BinaryService({
   hasActiveSessions: () => activeEnvironmentIds().size > 0,
   readPrivateToken: () => privateCoreSecrets.read(),
   savePrivateToken: (token) => privateCoreSecrets.write(token),
+  // Lazy as well: the probe service is constructed below.
+  resolveMirrorPrefix: async () => {
+    const settings = await repository.getSettings();
+    return (await githubMirrorProbeService.resolvePrefix(settings))?.prefix;
+  },
   // Also lazy, for the same reason: proxyService is constructed below. Injected rather than imported so
   // BinaryService owns only the GeoLite2 cache path and ProxyService owns only the exit probe.
   resolveLaunchGeo: async (proxyUrl) => {
@@ -135,6 +156,11 @@ function activeDataOperation(): string | undefined {
     case "app-backup": return "执行应用备份或恢复";
     case "environment-package": return "导入或导出环境包";
     case "extension-cache-commit": return "提交扩展缓存";
+    default: break;
+  }
+  switch (dataMutationCoordinator.closedReason()) {
+    case "shutdown": return "随 CBPanel 一起关闭";
+    case "recovery": return "等待 CBPanel 重启后恢复";
     default: return undefined;
   }
 }
@@ -146,6 +172,25 @@ function assertNoDataOperationInFlight(): void {
     status: 409,
     code: "ENVIRONMENT_DATA_OPERATION_IN_PROGRESS",
   });
+}
+
+/**
+ * After a restore whose rollback failed, the next start puts the previous database and directories back. Until
+ * then a saved change would be lost with it, and a cleanup would compare rows with directories that do not
+ * belong together and delete the previous data.
+ */
+function refuseChangesUntilRecovered(request: express.Request, response: express.Response, next: express.NextFunction): void {
+  const readsOnly = request.method === "GET" || request.method === "HEAD";
+  if (dataMutationCoordinator.closedReason() !== "recovery" || readsOnly || request.path === "/desktop/shutdown") {
+    next();
+    return;
+  }
+  try {
+    assertNoDataOperationInFlight();
+    next();
+  } catch (error) {
+    sendError(response, error);
+  }
 }
 
 async function withEnvironmentRelationMutation<T>(operation: () => Promise<T>): Promise<T> {
@@ -205,13 +250,14 @@ const extensionAcquisitionSessionService = new ExtensionAcquisitionSessionServic
   commitPrepared: (acquisition, request) => (
     extensionService.commitPreparedAcquisition(acquisition, request)
   ),
+  retainedSessionIds: () => extensionService.pendingCommitSessionIds(),
   recordUpdateObservation: (targetExtensionId, providerId, observation, expectedUpdatedAt) => (
     extensionService.recordRemoteUpdateObservation(targetExtensionId, providerId, observation, expectedUpdatedAt)
   ),
 });
 const sessionService = new SessionService({
   browserDataDir: BROWSER_DATA_DIR,
-  readBinaryInfo: () => binaryService.readInfo(),
+  readBinaryInfo: () => binaryService.readLaunchInfo(),
   extensionService,
   readEnvironment: (id) => repository.getEnvironment(id),
   checkNetwork: (profile) => checkProfileNetwork(profile),
@@ -224,20 +270,27 @@ const sessionService = new SessionService({
   geoipDatabase: {
     ensure: (options) => geoipDatabaseService.ensure(options),
     isPresent: () => geoipDatabaseService.isPresent(),
+    lookup: async (ip) => readLaunchGeoFromDb(await binaryService.resolveGeoipDbPath(), ip),
   },
   // Resolved through closures: xrayService is constructed below, and every call comes from a launch.
   xray: {
     isRequired: (profile) => proxyGoesThroughEngine(profile.proxy),
-    start: (profile, ownerId, onEvent) => startSessionXray(profile, ownerId, onEvent),
+    start: (profile, ownerId, onEvent, signal) => startSessionXray(profile, ownerId, onEvent, signal),
     preflight: (profile) => preflightSessionXray(profile),
   } satisfies SessionXrayBridge,
 });
 const proxyService = new ProxyService();
 const proxyCheckPool = new ProxyCheckPool();
-const proxySubscriptionService = new ProxySubscriptionService({ repository });
+const proxySubscriptionService = new ProxySubscriptionService({
+  repository,
+  // Through a closure: xrayService is constructed below.
+  engineInstalled: async () => (await xrayService.resolveBinary()).source !== "missing",
+});
 const environmentDataService = new EnvironmentDataService({
   browserDataDir: BROWSER_DATA_DIR,
   extensionRuntimeDir: EXTENSION_RUNTIME_DIR,
+  // Through a closure for the same reason.
+  removeEngineData: (id) => xrayService.removeInstanceData(id),
 });
 const environmentPackageService = new EnvironmentPackageService({
   repository,
@@ -378,14 +431,14 @@ function proxySettingsFrom(proxy: ProxyEntity): ProxySettings {
 
 /**
  * The front proxy a chained proxy names, with its credentials. One level only: a front proxy that is
- * itself chained is used as a plain node. Only the main outbound sets a dialerProxy.
+ * itself chained is refused, because dialling it directly would skip its own front proxy.
  */
 async function resolveXrayPreProxy(proxy: ProxySettings): Promise<ProxySettings | undefined> {
   const preProxyId = proxy.preProxyId.trim();
   if (!preProxyId) return undefined;
   const entity = (await repository.listProxies({ includeSecrets: true })).find((item) => item.id === preProxyId);
   if (!entity) {
-    throw Object.assign(new Error("前置代理不存在；请在代理设置中重新选择前置代理。"), {
+    throw Object.assign(new Error("前置代理已不存在（可能已被删除或被订阅移除）；请在代理设置中重新选择前置代理，或选择“不使用前置代理”。"), {
       status: 400,
       code: "XRAY_PRE_PROXY_MISSING",
     });
@@ -396,16 +449,24 @@ async function resolveXrayPreProxy(proxy: ProxySettings): Promise<ProxySettings 
       code: "XRAY_PRE_PROXY_DISABLED",
     });
   }
-  return { ...proxySettingsFrom(entity), preProxyId: "" };
+  if (entity.preProxyId.trim()) {
+    throw Object.assign(new Error(`前置代理“${entity.name}”自身也设置了前置代理，不支持多级代理链；请改用没有前置代理的代理，或清除它的前置代理。`), {
+      status: 409,
+      code: "XRAY_PRE_PROXY_CHAINED",
+      params: { proxy: entity.name },
+    });
+  }
+  return proxySettingsFrom(entity);
 }
 
 async function startSessionXray(
   profile: BrowserProfile,
   ownerId: string,
   onEvent: Parameters<SessionXrayBridge["start"]>[2],
+  signal: AbortSignal,
 ) {
   const preProxy = await resolveXrayPreProxy(profile.proxy);
-  return xrayService.start({ ownerId, proxy: profile.proxy, preProxy, onEvent });
+  return xrayService.start({ ownerId, proxy: profile.proxy, preProxy, onEvent, signal });
 }
 
 async function preflightSessionXray(profile: BrowserProfile): Promise<ProfilePreflightXrayEngine> {
@@ -414,11 +475,19 @@ async function preflightSessionXray(profile: BrowserProfile): Promise<ProfilePre
   const preProxyId = profile.proxy.preProxyId.trim();
   if (preProxyId) {
     try {
-      await resolveXrayPreProxy(profile.proxy);
+      const resolved = await resolveXrayPreProxy(profile.proxy);
       const entity = (await repository.listProxies()).find((item) => item.id === preProxyId);
-      preProxy = { id: preProxyId, name: entity?.name, ok: true };
+      const unsupported = resolved && xrayUnsupportedReason(resolved);
+      preProxy = unsupported
+        ? { id: preProxyId, name: entity?.name, ok: false, detail: xrayUnsupportedMessage(unsupported) }
+        : { id: preProxyId, name: entity?.name, ok: true, ...(resolved && xrayInsecureIgnored(resolved) ? { insecureIgnored: true } : {}) };
     } catch (error) {
-      preProxy = { id: preProxyId, ok: false, detail: (error as Error).message };
+      const { code, params, message } = error as Error & { code?: string; params?: Record<string, string> };
+      preProxy = {
+        id: preProxyId,
+        ok: false,
+        detail: code === "XRAY_PRE_PROXY_CHAINED" ? localizedText("error.preProxyChained", params) : message,
+      };
     }
   }
   return {
@@ -452,6 +521,7 @@ async function withProxyThroughEngine<T>(
   run: (effectiveProxy: Partial<ProxySettings>) => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
+  assertProxyNotRemoved(proxy);
   if (!await proxyGoesThroughEngine(proxy)) return run(proxy);
   const preProxy = await resolveXrayPreProxy(proxy);
   return xrayService.withTemporaryProxy(
@@ -836,11 +906,18 @@ function sendError(response: express.Response, error: unknown): void {
 
 async function createApp(): Promise<express.Express> {
   const app = express();
+  const allowedHosts = parseAllowedHosts(ALLOWED_HOSTS);
   app.use("/api", desktopSidecarCors);
+  // Ahead of the body parser and every route: a refused request must not reach either.
+  app.use("/api", createApiRequestGuard({
+    allowedHosts,
+    isTrustedOrigin: (origin) => SHELL_MODE === "desktop" && isAllowedDesktopOrigin(origin),
+  }));
   // A pasted Clash/mihomo YAML can be far larger than a list of share links; the cap stays in step
   // with the 4 MB a downloaded subscription body may reach.
   app.use(express.json({ limit: "4mb" }));
   app.use("/api", requireDesktopToken);
+  app.use("/api", refuseChangesUntilRecovered);
 
   app.get("/api/state", async (_request, response) => {
     try {
@@ -940,6 +1017,11 @@ async function createApp(): Promise<express.Express> {
   });
 
   app.post("/api/desktop/shutdown", requireDesktopShellToken, (_request, response) => {
+    dataMutationCoordinator.close("shutdown");
+    // The shell kills a sidecar that takes too long; this tells it that a data operation is still running.
+    if (dataMutationCoordinator.activeReason()) {
+      response.setHeader("X-CBPanel-Shutdown-Wait", String(SHUTDOWN_DATA_OPERATION_WAIT_SECONDS));
+    }
     response.status(202).json({ ok: true });
     setImmediate(() => {
       void shutdown().finally(() => process.exit(0));
@@ -1023,6 +1105,7 @@ async function createApp(): Promise<express.Express> {
       response.json({
         imported: result.imported,
         environments: await repository.listEnvironments(),
+        credentialsRequired: result.credentialsRequired,
       });
     } catch (error) {
       sendError(response, error);
@@ -1356,7 +1439,9 @@ async function createApp(): Promise<express.Express> {
   app.post("/api/proxies/:id/replace-references", async (request, response) => {
     try {
       const targetId = typeof request.body?.targetId === "string" && request.body.targetId.trim() ? request.body.targetId : undefined;
-      response.json(await repository.replaceProxyReferences(request.params.id, targetId));
+      // `direct` is the user's explicit choice of launching without a proxy. Leaving both out only unbinds,
+      // and the environments then refuse to launch until a proxy or a direct connection is chosen.
+      response.json(await repository.replaceProxyReferences(request.params.id, targetId, { direct: request.body?.direct === true }));
     } catch (error) {
       sendError(response, error);
     }
@@ -2238,6 +2323,8 @@ async function createFrontendMiddleware(): Promise<express.RequestHandler> {
   const vite = await createViteServer({
     server: {
       middlewareMode: true,
+      // Vite has a host check of its own, which would refuse the page before the panel's guard is asked.
+      allowedHosts: parseAllowedHosts(ALLOWED_HOSTS),
       watch: {
         ignored: isRuntimeDataPath,
       },
@@ -2272,29 +2359,70 @@ function uniquePaths(paths: string[]): string[] {
 
 let server: http.Server;
 let shutdownPromise: Promise<void> | undefined;
+let dataDirectoryLock: DataDirectoryLock | undefined;
 
 async function main(): Promise<void> {
+  if (EXIT_WITH_STDIN) {
+    watchParentLifetime(() => {
+      void shutdown().finally(() => process.exit(0));
+    });
+  }
+  // Before anything reads or cleans up the data directory.
+  dataDirectoryLock = await acquireDataDirectoryLock({ dataDir: DATA_DIR, port: PORT, waitMs: DATA_DIR_LOCK_WAIT_MS });
+  // A server from 1.0.24 or earlier takes no lock; its port is the only sign that it is still running.
+  await assertPortAvailable();
+  const { outcome } = await appBackupService.recoverInterruptedRestore();
+  if (outcome) console.log(`Interrupted full backup restore was ${outcome}.`);
   await repository.initialize();
   await extensionService.initialize();
   await extensionAcquisitionSessionService.initialize();
   const app = await createApp();
   server = http.createServer(app);
-  server.listen(PORT, "127.0.0.1", () => {
-    console.log(`CBPanel running at http://127.0.0.1:${PORT}`);
-    console.log(`Data directory: ${DATA_DIR}`);
+  await new Promise<void>((resolve, reject) => {
+    const onListenError = (error: Error) => reject(listenError(error, HOST, PORT));
+    server.once("error", onListenError);
+    server.listen(PORT, HOST, () => {
+      server.off("error", onListenError);
+      resolve();
+    });
   });
+  console.log(`CBPanel running at http://${HOST}:${PORT}`);
+  console.log(`Data directory: ${DATA_DIR}`);
+  // Only once the port is ours: a second panel on the same data directory must not clear the first one's files.
+  void xrayService.sweepInstanceData();
   proxySubscriptionService.startScheduler();
+}
+
+async function assertPortAvailable(): Promise<void> {
+  const probe = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    probe.once("error", (error) => reject(listenError(error, HOST, PORT)));
+    probe.listen(PORT, HOST, resolve);
+  });
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
 }
 
 async function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
+    dataMutationCoordinator.close("shutdown");
+    const dataOperation = dataMutationCoordinator.activeReason();
+    if (dataOperation) {
+      console.log(`Waiting for a running data operation (${dataOperation}) before exiting.`);
+      void dataDirectoryLock?.markFinishing(dataOperation).catch(() => undefined);
+    }
+    const dataOperationsSettled = dataMutationCoordinator.waitForIdle(SHUTDOWN_DATA_OPERATION_WAIT_SECONDS * 1000);
     proxySubscriptionService.stopScheduler();
     // A first-use GeoIP transfer is the one download that outlives a Stop; nothing will ever read it
     // after shutdown, and leaving it running keeps the process alive until the socket gives up.
     geoipDatabaseService.stop();
-    await sessionService.stopAll();
-    // Sessions release their own engines; this catches check instances and anything a wedged close left.
-    await xrayService.stopAll();
+    try {
+      await sessionService.stopAll();
+      // Sessions release their own engines; this catches check instances and anything a wedged close left.
+      await xrayService.stopAll();
+    } finally {
+      // Every caller exits the process next, which would cut a restore off between files and database.
+      await dataOperationsSettled;
+    }
     repository.close();
     server?.close();
   })();
@@ -2309,6 +2437,6 @@ process.on("SIGTERM", () => {
 });
 
 void main().catch((error) => {
-  console.error(error);
+  console.error(error instanceof StartupError ? error.message : error);
   process.exit(1);
 });

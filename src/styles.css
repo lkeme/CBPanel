@@ -2353,6 +2353,8 @@ button:disabled {
   margin: 0;
   color: var(--foreground-muted);
   overflow-wrap: anywhere;
+  /* The sidecar's last output spans several lines. */
+  white-space: pre-line;
 }
 
 .workspace-header,
@@ -4846,6 +4848,11 @@ textarea {
   will-change: transform, opacity;
 }
 
+/* The panel takes focus only so that the keyboard starts inside the dialog. */
+.modal-panel:focus {
+  outline: 0;
+}
+
 .lazy-fallback-layer .drawer-scrim,
 .lazy-fallback-layer .drawer-panel,
 .lazy-fallback-layer .modal-scrim,
@@ -6715,6 +6722,15 @@ textarea {
   box-shadow: inset 3px 0 0 var(--primary);
 }
 
+.extension-binding-row.is-disabled {
+  color: var(--foreground-muted);
+  background: var(--surface-muted);
+}
+
+.extension-binding-row.is-disabled .extension-binding-icon {
+  filter: grayscale(1);
+}
+
 .extension-binding-main {
   display: grid;
   min-width: 0;
@@ -6743,6 +6759,10 @@ textarea {
   color: var(--foreground-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+
+.extension-binding-title .entity-badge {
+  padding-block: 0;
 }
 
 .extension-binding-meta {
@@ -6814,13 +6834,13 @@ button.extension-binding-path:focus-visible {
 
 /* Bound reads as "currently in effect": the same primary accent as the row's is-bound edge, applied
    to the button that undoes it. Hover fills it, so the destructive direction is legible on approach. */
-.extension-binding-row .binding-toggle.is-bound-action {
+.extension-binding-row.is-bound .binding-toggle {
   color: var(--primary);
   background: var(--primary-soft);
   border-color: color-mix(in srgb, var(--primary) 34%, var(--border));
 }
 
-.extension-binding-row .binding-toggle.is-bound-action:hover {
+.extension-binding-row.is-bound .binding-toggle:hover {
   color: var(--primary-foreground);
   background: var(--primary);
   border-color: var(--primary);
@@ -8007,6 +8027,10 @@ button.about-version-pill:focus-visible {
   grid-column: 1 / -1;
   color: var(--foreground-muted);
   font-size: 12px;
+}
+
+.custom-env-card > .custom-env-error {
+  grid-column: 1 / -1;
 }
 
 .custom-env-add-wrap {
@@ -9260,6 +9284,12 @@ body.is-column-dragging .column-config-row:not(.dragging) {
 
 .proxy-cell.direct {
   color: var(--foreground-soft);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.proxy-cell.blocked {
+  color: var(--warning);
   font-size: 12px;
   font-weight: 650;
 }

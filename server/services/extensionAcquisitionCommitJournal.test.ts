@@ -104,6 +104,7 @@ test("startup reconciliation rolls pre-DB files back and finalizes committed fil
     databaseState: async (record) => record.id === published.id ? "new" : record.id === committed.id ? "new" : "old",
     rollbackFiles: async (record) => { events.push(`rollback:${record.id}`); },
     finalizeFiles: async (record) => { events.push(`finalize:${record.id}`); },
+    discardFiles: async (record) => { events.push(`discard:${record.id}`); },
     cleanupSession: async (record) => { events.push(`cleanup:${record.id}`); },
   });
   assert.deepEqual(events, [
@@ -112,6 +113,59 @@ test("startup reconciliation rolls pre-DB files back and finalizes committed fil
     `finalize:${committed.id}`, `cleanup:${committed.id}`,
   ]);
   assert.deepEqual(await fixture.journal.list(), []);
+});
+
+test("one unresolvable or unreadable journal does not keep the others from reconciling", async (context) => {
+  const fixture = await makeFixture(context);
+  const stuck = await fixture.journal.create(journalInput(fixture));
+  const superseded = await fixture.journal.create(journalInput(fixture, "abcdefghijklmnopqrstuvwxyzABCDEG"));
+  await fs.writeFile(path.join(fixture.journalRoot, "broken.json"), "{", "utf8");
+  const discarded: string[] = [];
+  const failures = await fixture.journal.reconcileAll({
+    databaseState: async (record) => {
+      if (record.id === stuck.id) throw new Error("unresolved");
+      return "superseded";
+    },
+    rollbackFiles: async () => { throw new Error("must not roll back"); },
+    finalizeFiles: async () => { throw new Error("must not finalize"); },
+    discardFiles: async (record) => { discarded.push(record.id); },
+  });
+  assert.deepEqual(discarded, [superseded.id]);
+  assert.deepEqual(failures.map((failure) => failure.fileName).sort(), ["broken.json", `${stuck.id}.json`].sort());
+  assert.deepEqual((await fs.readdir(fixture.journalRoot)).sort(), ["broken.json", `${stuck.id}.json`].sort());
+  assert.deepEqual(await fixture.journal.pending(), { sessionIds: new Set([stuck.sessionId]), unreadable: true });
+});
+
+test("a journal follows its data directory to another path", async (context) => {
+  const fixture = await makeFixture(context);
+  const written = await fixture.journal.create(journalInput(fixture));
+  const moved = path.join(fixture.root, "moved");
+  await fs.mkdir(moved);
+  for (const name of ["journals", "managed", "sessions"]) {
+    await fs.rename(path.join(fixture.root, name), path.join(moved, name));
+  }
+  const roots = {
+    artifactRoot: path.join(moved, "managed", "artifacts"),
+    treeRoot: path.join(moved, "managed", "trees"),
+    sessionRoot: path.join(moved, "sessions"),
+  };
+  const journal = new ExtensionAcquisitionCommitJournal({
+    journalRoot: path.join(moved, "journals"),
+    allowedRoots: Object.values(roots),
+  });
+  await journal.initialize();
+  assert.deepEqual(
+    (await journal.list())[0]?.publications,
+    journalInput({ ...fixture, ...roots }).publications.map((publication) => ({ ...publication, oldFingerprint: undefined })),
+  );
+
+  // A path that names no managed directory stays where it is and is refused as before.
+  const file = path.join(moved, "journals", `${written.id}.json`);
+  await fs.writeFile(file, JSON.stringify({
+    ...written,
+    publications: [{ ...written.publications[0], livePath: path.join(fixture.root, "outside", "current.crx") }, written.publications[1]],
+  }));
+  await assert.rejects(journal.list(), /escapes managed roots/);
 });
 
 test("files-published journal whose DB stayed old rolls back and reconciliation is idempotent", async (context) => {
@@ -123,6 +177,7 @@ test("files-published journal whose DB stayed old rolls back and reconciliation 
     databaseState: async (): Promise<"old"> => "old",
     rollbackFiles: async (): Promise<void> => { rollbacks += 1; },
     finalizeFiles: async (): Promise<void> => { throw new Error("must not finalize"); },
+    discardFiles: async (): Promise<void> => { throw new Error("must not discard"); },
   };
   await fixture.journal.reconcileAll(reconciler);
   await fixture.journal.reconcileAll(reconciler);

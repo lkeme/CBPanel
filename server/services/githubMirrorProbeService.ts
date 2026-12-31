@@ -11,6 +11,7 @@ import {
   BUILTIN_GITHUB_MIRROR_PROVIDERS,
   type AppSettings,
   type GithubMirrorProviderId,
+  type NetworkTraceSettings,
   normalizeNetworkTraceSettings,
 } from "../../src/shared/settings";
 
@@ -34,18 +35,19 @@ export type GithubMirrorProbeServiceOptions = {
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const PROBE_RESULT_TTL_MS = 5 * 60 * 1000;
+// Every mirror failing usually means this machine is offline, which can end at any moment. Long enough
+// that an offline panel or a batch of launches does not probe over and over.
+const FAILED_PROBE_RESULT_TTL_MS = 30 * 1000;
 
 export class GithubMirrorProbeService {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
-  private readonly probeTtlMs: number;
   private readonly probeCache = new Map<string, GithubMirrorProbeResponse & { checkedAtMs: number }>();
   private lastRecommended?: GithubMirrorPrefixResolution & { checkedAtMs: number };
 
   constructor(options: GithubMirrorProbeServiceOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-    this.probeTtlMs = PROBE_RESULT_TTL_MS;
   }
 
   async check(
@@ -54,7 +56,8 @@ export class GithubMirrorProbeService {
   ): Promise<GithubMirrorProbeResponse> {
     const cacheKey = probeCacheKey(settings, request);
     const cached = this.probeCache.get(cacheKey);
-    if (cached && Date.now() - cached.checkedAtMs < this.probeTtlMs) {
+    const ttlMs = cached?.recommendedProviderId ? PROBE_RESULT_TTL_MS : FAILED_PROBE_RESULT_TTL_MS;
+    if (cached && Date.now() - cached.checkedAtMs < ttlMs) {
       return withoutCacheStamp(cached);
     }
 
@@ -64,7 +67,13 @@ export class GithubMirrorProbeService {
     const results = await Promise.all(targets.map((target) => this.checkOne(target, checkedAt)));
     const recommendedProviderId = selectRecommendedGithubMirror(results);
     const recommended = results.find((result) => result.providerId === recommendedProviderId);
-    if (recommended?.ok) {
+    // Only a probe that compared all the saved mirrors has found the best one: not a check of a single
+    // mirror, nor one that included a prefix the operator has not saved.
+    const trace = normalizeNetworkTraceSettings(settings.networkTrace);
+    const providerId = request.providerId ?? trace.githubMirrorProviderId;
+    const comparedSaved = (providerId === "all" || providerId === "auto-best")
+      && probeTrace(settings, request).customGithubMirrorPrefix === trace.customGithubMirrorPrefix;
+    if (recommended?.ok && comparedSaved) {
       this.lastRecommended = {
         providerId: recommended.providerId,
         name: recommended.name,
@@ -99,8 +108,10 @@ export class GithubMirrorProbeService {
       return provider ? { providerId: provider.id, name: provider.name, prefix: provider.prefix } : undefined;
     }
 
-    if (this.lastRecommended && Date.now() - this.lastRecommended.checkedAtMs < this.probeTtlMs) {
-      return this.lastRecommended;
+    const last = this.lastRecommended;
+    const stillSaved = last?.providerId !== "custom" || last.prefix === trace.customGithubMirrorPrefix;
+    if (last && stillSaved && Date.now() - last.checkedAtMs < PROBE_RESULT_TTL_MS) {
+      return last;
     }
 
     const response = await this.check(settings, {
@@ -169,12 +180,7 @@ export class GithubMirrorProbeService {
         signal: AbortSignal.timeout(this.timeoutMs),
       });
       await response.body?.cancel();
-      const contentType = response.headers.get("content-type") ?? "";
-      const length = response.headers.get("content-length");
-      const isBinary = /^(?:application\/(?:octet-stream|x-binary|vnd\.maxmind\.maxmind-db)|binary\/octet-stream|text\/plain)(?:;|$)/i.test(contentType)
-        && (length === null || (Number.isFinite(Number(length)) && Number(length) > 0));
-      if (response.ok && isBinary) return { ok: true, status: response.status };
-      if (response.ok) return { ok: false, status: response.status, error: "Response headers do not identify the probed asset." };
+      if (response.ok) return assetHeadersResult(response);
       if (!HEAD_REJECTED_STATUSES.has(response.status)) {
         return { ok: false, status: response.status, error: `Mirror answered HTTP ${response.status}.` };
       }
@@ -188,12 +194,25 @@ export class GithubMirrorProbeService {
       redirect: "follow",
       signal: AbortSignal.timeout(this.timeoutMs),
     });
-    const bytes = await range.arrayBuffer().catch(() => new ArrayBuffer(0));
-    return range.ok && bytes.byteLength > 0
-      ? { ok: true, status: range.status }
-      : { ok: false, status: range.status, error: `Mirror answered HTTP ${range.status} to a range read.` };
+    // A host that ignores the range is sending the whole database, so only the first chunk is read.
+    const reader = range.body?.getReader();
+    const first = await reader?.read().catch(() => undefined);
+    await reader?.cancel().catch(() => undefined);
+    if (range.ok && first?.value?.byteLength) return assetHeadersResult(range);
+    return { ok: false, status: range.status, error: `Mirror answered HTTP ${range.status} to a range read.` };
   }
 
+}
+
+/** Whether a successful response is the probed asset rather than a landing or block page. */
+function assetHeadersResult(response: Response): { ok: boolean; status: number; error?: string } {
+  const contentType = response.headers.get("content-type") ?? "";
+  const length = response.headers.get("content-length");
+  const isBinary = /^(?:application\/(?:octet-stream|x-binary|vnd\.maxmind\.maxmind-db)|binary\/octet-stream|text\/plain)(?:;|$)/i.test(contentType)
+    && (length === null || (Number.isFinite(Number(length)) && Number(length) > 0));
+  return isBinary
+    ? { ok: true, status: response.status }
+    : { ok: false, status: response.status, error: "Response headers do not identify the probed asset." };
 }
 
 /** Hosts that answer a probe with "this verb is not supported" rather than "this asset is absent". */
@@ -203,11 +222,7 @@ export function mirrorProbeTargets(
   settings: AppSettings,
   request: GithubMirrorProbeRequest = {},
 ): GithubMirrorProbeTarget[] {
-  const trace = normalizeNetworkTraceSettings({
-    ...settings.networkTrace,
-    customGithubMirrorPrefix:
-      request.customGithubMirrorPrefix ?? settings.networkTrace.customGithubMirrorPrefix,
-  });
+  const trace = probeTrace(settings, request);
   const providerId = request.providerId ?? trace.githubMirrorProviderId;
   const customTarget = trace.customGithubMirrorPrefix
     ? {
@@ -235,12 +250,17 @@ export function mirrorProbeTargets(
   return provider ? [{ providerId: provider.id, name: provider.name, prefix: provider.prefix }] : [];
 }
 
-function probeCacheKey(settings: AppSettings, request: GithubMirrorProbeRequest): string {
-  const trace = normalizeNetworkTraceSettings({
+/** The saved trace settings with the request's custom prefix, when it carries one, in place of the saved one. */
+function probeTrace(settings: AppSettings, request: GithubMirrorProbeRequest): NetworkTraceSettings {
+  return normalizeNetworkTraceSettings({
     ...settings.networkTrace,
     customGithubMirrorPrefix:
       request.customGithubMirrorPrefix ?? settings.networkTrace.customGithubMirrorPrefix,
   });
+}
+
+function probeCacheKey(settings: AppSettings, request: GithubMirrorProbeRequest): string {
+  const trace = probeTrace(settings, request);
   return JSON.stringify({
     providerId: request.providerId ?? trace.githubMirrorProviderId,
     customGithubMirrorPrefix: trace.customGithubMirrorPrefix,

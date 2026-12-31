@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:net";
 import test from "node:test";
+import { getGlobalDispatcher, MockAgent, setGlobalDispatcher } from "undici";
 import { DEFAULT_APP_SETTINGS } from "../../src/shared/settings";
 import {
   normalizeProxyCheckError,
@@ -232,6 +233,42 @@ test("ProxyService uses header parser and keeps single selected provider", async
   assert.equal(result.geo?.countryCode, "JP");
 });
 
+test("the geo lookup goes through the proxy under test and never directly", async () => {
+  const connects: string[] = [];
+  const proxy = createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.once("data", (data) => {
+      connects.push(data.toString("latin1").split("\r\n")[0]);
+      socket.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+    });
+  });
+  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+  const previous = getGlobalDispatcher();
+  const direct = new MockAgent();
+  direct.disableNetConnect();
+  let directCalls = 0;
+  direct.get("https://api.ip.sb").intercept({ path: () => { directCalls += 1; return true; } }).reply(200, { country_code: "US" }).persist();
+  setGlobalDispatcher(direct);
+  try {
+    const address = proxy.address();
+    assert.ok(address && typeof address !== "string");
+    const result = await new ProxyService({
+      checkTrace: async () => ({ headers: { "cdn-user-ip": "203.0.113.9" } }),
+    }).check({ enabled: true, raw: `http://127.0.0.1:${address.port}` }, {
+      traceSettings: { ...DEFAULT_APP_SETTINGS.networkTrace, providerId: "netease-nosdn" },
+    });
+    assert.deepEqual(connects, ["CONNECT api.ip.sb:443 HTTP/1.1"]);
+    assert.equal(directCalls, 0);
+    // A lookup the proxy cannot make is skipped; the exit itself was measured.
+    assert.equal(result.ip, "203.0.113.9");
+    assert.equal(result.geo, undefined);
+  } finally {
+    setGlobalDispatcher(previous);
+    await direct.close();
+    proxy.close();
+  }
+});
+
 test("parseCloudflareTrace reads key value trace responses", () => {
   assert.deepEqual(parseCloudflareTrace("ip=18.143.185.28\nloc=SG\ncolo=SIN\nuag=a=b\n"), {
     ip: "18.143.185.28",
@@ -278,6 +315,15 @@ test("header parser extracts NetEase and static resource IP headers", () => {
   });
   assert.equal(staticHeader.ip, "198.51.100.88");
   assert.equal(staticHeader.raw.ipHeader, "x-response-cinfo");
+});
+
+test("header parser recognises IPv6 exits in the forms they are written in", () => {
+  const read = (value: string) => parseHeaderIpTraceResponse({ url: "https://x.test/", text: "", headers: { "cdn-user-ip": value } }).ip;
+  assert.equal(read("2606:4700:4700::1111"), "2606:4700:4700::1111");
+  assert.equal(read("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2:3:4:5:6");
+  assert.equal(read("edge=abc; client=[2001:db8:1:2::5]:443; region=us"), "2001:db8:1:2::5");
+  assert.equal(read("2001:db8::1, 198.51.100.88"), "198.51.100.88", "an IPv4 address still wins");
+  assert.equal(read("std::string at 12:30:45 ::"), undefined);
 });
 
 test("ProxyService rejects incomplete proxy settings", async () => {

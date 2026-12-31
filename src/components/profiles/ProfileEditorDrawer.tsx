@@ -25,6 +25,7 @@ import { ProfileEditorAdvancedTab } from "./ProfileEditorAdvancedTab";
 import { ProfileEditorFingerprintTab } from "./ProfileEditorFingerprintTab";
 import { ProfileEditorIdentityPanel } from "./ProfileEditorIdentityPanel";
 import { ProfileEditorProxyTab } from "./ProfileEditorProxyTab";
+import { type ProxyUrlInput, proxyUrlBlockReason } from "./proxyEditorState";
 import { ProfileEditorRuntimeTab } from "./ProfileEditorRuntimeTab";
 
 export type ProfileEditorTab = "runtime" | "proxy" | "fingerprint" | "advanced";
@@ -56,6 +57,7 @@ export function ProfileEditorDrawer(props: {
   boundExtensionIds: string[];
   proxies: ProxyEntity[];
   proxyCheck: string;
+  proxyUrlInput: ProxyUrlInput;
   proxyLibraryDraftIds: Record<string, string>;
   browserCoreMissing: boolean;
   canStop: boolean;
@@ -72,6 +74,7 @@ export function ProfileEditorDrawer(props: {
   setDraftExtensionBinding: (extension: ExtensionEntity, bound: boolean) => Promise<void>;
   setDraft: (draft: BrowserProfile) => void;
   setDraftProxyLocal: (draftId: string) => void;
+  setProxyUrlInput: (input: ProxyUrlInput) => void;
   stopProfile: () => Promise<void>;
   copyManagedProxyToLocal: () => void;
   launchProfile: () => Promise<void>;
@@ -84,6 +87,8 @@ export function ProfileEditorDrawer(props: {
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }) {
   const { activeTab, canStop, close, draft, draftIsNew, saveDraft, setActiveTab, stopPending, t } = props;
+  const blockReason = proxyUrlBlockReason(draft, props.proxyUrlInput, t);
+  const runBlockReason = props.browserCoreMissing ? t("browserCore.missingAction") : blockReason;
   return (
     <Drawer
       title={draft.name}
@@ -92,7 +97,7 @@ export function ProfileEditorDrawer(props: {
       contentClassName="drawer-editor-shell"
       actions={
         <div className="drawer-actions compact-command-bar">
-          <button className="command primary" disabled={props.busy === "save"} onClick={() => void saveDraft()} type="button">
+          <button className="command primary" disabled={Boolean(blockReason) || props.busy === "save"} onClick={() => void saveDraft()} title={blockReason || undefined} type="button">
             <Save size={15} />
             {t("actions.save")}
           </button>
@@ -104,7 +109,7 @@ export function ProfileEditorDrawer(props: {
             <ClipboardPaste size={15} />
             {t("actions.importConfig")}
           </button>
-          <button className="command" disabled={props.browserCoreMissing || props.busy === "preflight"} onClick={() => void props.checkPreflight()} title={props.browserCoreMissing ? t("browserCore.missingAction") : undefined} type="button">
+          <button className="command" disabled={Boolean(runBlockReason) || props.busy === "preflight"} onClick={() => void props.checkPreflight()} title={runBlockReason || undefined} type="button">
             <ListChecks size={15} />
             {t("actions.preflight")}
           </button>
@@ -119,7 +124,7 @@ export function ProfileEditorDrawer(props: {
               {stopPending ? t("status.stopping") : t("actions.stop")}
             </button>
           ) : (
-            <button className="command success" disabled={props.browserCoreMissing} onClick={() => void props.launchProfile()} title={props.browserCoreMissing ? t("browserCore.missingAction") : undefined} type="button">
+            <button className="command success" disabled={Boolean(runBlockReason)} onClick={() => void props.launchProfile()} title={runBlockReason || undefined} type="button">
               <Play size={15} />
               {t("actions.launch")}
             </button>
@@ -162,6 +167,9 @@ export function ProfileEditorDrawer(props: {
         </div>
 
         <div className="editor-scroll">
+          {/* The proxy tab shows this under the field itself; the other tabs would leave Save disabled
+              with no reason in sight. */}
+          {blockReason && activeTab !== "proxy" && <div className="inline-error" role="alert">{blockReason}</div>}
           <div key={activeTab} className="editor-tab-content motion-tab-content">
             {activeTab === "runtime" && (
               <ProfileEditorRuntimeTab
@@ -189,6 +197,7 @@ export function ProfileEditorDrawer(props: {
                 locale={props.locale}
                 proxies={props.proxies}
                 proxyCheck={props.proxyCheck}
+                proxyUrlInput={props.proxyUrlInput}
                 proxyLibraryDraftIds={props.proxyLibraryDraftIds}
                 checkProxy={props.checkProxy}
                 globalUtlsFingerprint={props.globalUtlsFingerprint}
@@ -199,6 +208,7 @@ export function ProfileEditorDrawer(props: {
                 saveDraftProxyToLibrary={props.saveDraftProxyToLibrary}
                 setDraftProxyLibraryId={props.setDraftProxyLibraryId}
                 setDraftProxyLocal={props.setDraftProxyLocal}
+                setProxyUrlInput={props.setProxyUrlInput}
                 t={t}
               />
             )}

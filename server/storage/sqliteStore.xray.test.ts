@@ -94,12 +94,16 @@ test("binding an environment to an xray proxy carries the engine fields into its
     assert.equal(profile?.proxy.scheme, "xray");
     assert.equal(profile?.proxy.preProxyId, front.id);
 
-    // Deleting the front proxy unwinds every chain that named it.
+    // Deleting the front proxy leaves its id in every chain that named it, which blocks the launch.
     await repository.deleteProxy(front.id);
     const nodeAfter = (await repository.listProxies()).find((proxy) => proxy.id === node.id);
-    assert.equal(nodeAfter?.preProxyId, "");
+    assert.equal(nodeAfter?.preProxyId, front.id);
     const environmentAfter = await repository.getEnvironment(environment.id);
-    assert.equal(environmentAfter?.runtimeProfile.proxy.preProxyId, "");
+    assert.equal(environmentAfter?.runtimeProfile.proxy.preProxyId, front.id);
+    assert.equal((await repository.getProfile(environment.id))?.proxy.preProxyId, front.id);
+
+    // Choosing no front proxy is still possible, and is what ends the chain.
+    await repository.updateProxy(node.id, { preProxyId: "" });
     assert.equal((await repository.getProfile(environment.id))?.proxy.preProxyId, "");
   } finally {
     repository.close();
@@ -107,7 +111,7 @@ test("binding an environment to an xray proxy carries the engine fields into its
   }
 });
 
-test("an environment's own chained proxy setting is unwound when the front proxy is deleted", async () => {
+test("an environment's own chained proxy setting keeps the id of a deleted front proxy until the user clears it", async () => {
   const { repository, directory } = await makeRepository();
   try {
     const front = await repository.createProxy({ name: "Front", scheme: "http", host: "front.example.com", port: "8080" });
@@ -117,7 +121,10 @@ test("an environment's own chained proxy setting is unwound when the front proxy
     }));
     assert.equal(environment.runtimeProfile.proxy.preProxyId, front.id);
     await repository.deleteProxy(front.id);
-    assert.equal((await repository.getEnvironment(environment.id))?.runtimeProfile.proxy.preProxyId, "");
+    assert.equal((await repository.getEnvironment(environment.id))?.runtimeProfile.proxy.preProxyId, front.id);
+    const blocked = (await repository.getProfile(environment.id))!;
+    assert.equal(blocked.proxy.preProxyId, front.id);
+    await repository.updateEnvironment(environment.id, { proxy: { ...blocked.proxy, preProxyId: "" }, proxyId: null });
     assert.equal((await repository.getProfile(environment.id))?.proxy.preProxyId, "");
   } finally {
     repository.close();

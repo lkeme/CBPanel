@@ -10,6 +10,7 @@ import {
   BrowserCoreImportDialog,
   importStateForVersionHint,
   importVersionHintNeedsValidation,
+  useImportAnalysis,
   type BrowserCoreImportDialogState,
 } from "./BrowserCoreImportDialog";
 
@@ -159,3 +160,45 @@ function renderDialog(patch: Partial<BrowserCoreImportAnalysis> = {}): string {
     ),
   );
 }
+
+// A static render runs no effects, so the hook is mounted on the few DOM members React touches for a
+// component that renders nothing.
+test("re-rendering with new callbacks neither restarts nor discards a running analysis", async () => {
+  const { act } = React;
+  const { createRoot } = await import("react-dom/client");
+  const listeners = { addEventListener: () => undefined, removeEventListener: () => undefined };
+  const container = { ...listeners, nodeType: 1, nodeName: "DIV", tagName: "DIV", namespaceURI: "http://www.w3.org/1999/xhtml", ownerDocument: { ...listeners, nodeType: 9 } };
+  const globals = globalThis as { window?: unknown; IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  globals.window = { HTMLIFrameElement: class {} };
+  globals.IS_REACT_ACT_ENVIRONMENT = true;
+  const root = createRoot(container as unknown as Element);
+  try {
+    let state: NonNullable<BrowserCoreImportDialogState> = { filePath: "D:/cloakbrowser-windows-x64.zip", targetChannel: "official" };
+    let requests = 0;
+    let answer!: (value: BrowserCoreImportAnalysis) => void;
+    const pending = new Promise<BrowserCoreImportAnalysis>((resolve) => { answer = resolve; });
+    function Host() {
+      useImportAnalysis({
+        analyzeImport: () => { requests += 1; return pending; },
+        setState: (next) => { state = (typeof next === "function" ? next(state) : next)!; },
+        state,
+      });
+      return null;
+    }
+    for (let render = 0; render < 3; render += 1) await act(async () => root.render(React.createElement(Host)));
+    assert.equal(requests, 1);
+    await act(async () => answer(analysis()));
+    assert.equal(state.analysis?.importedVersion, "146.0.7680.177.5");
+
+    // A new version hint is a new question, and does ask the server again.
+    state = importStateForVersionHint(state, "156.0.8078.47.2")!;
+    await act(async () => root.render(React.createElement(Host)));
+    assert.equal(requests, 2);
+  } finally {
+    await act(async () => root.unmount());
+    if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
+    else Reflect.deleteProperty(globalThis, "window");
+    Reflect.deleteProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT");
+  }
+});

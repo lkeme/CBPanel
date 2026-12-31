@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { unzipSync, zipSync } from "fflate";
 import { APP_BACKUP_KIND } from "../../src/shared/appBackup";
@@ -18,6 +19,8 @@ import type { CatalogSearchPage, CatalogSearchProvider } from "./extensionProvid
 import { ExtensionService } from "./extensionService";
 import { fingerprintManifest } from "./extensionPackagePreflight";
 import { fingerprintStagedExtensionTree } from "./boundedZipAnalyzer";
+import { DataMutationCoordinator } from "./dataMutationCoordinator";
+import { RestoreTransaction, createWorkDirectory } from "./restoreWorkspace";
 
 test("restores and their rollback invalidate old private connection tests without changing credentials", async () => {
   for (const failPublication of [false, true]) {
@@ -583,7 +586,274 @@ test("app backup restore rechecks runtime holds immediately before publishing re
   repository.close();
 });
 
-// What the browser-data prune has to be able to see. restoreFilesystem replaces `browser-data` while the
+test("a backup larger than the extension archive limits restores, and rebuildable caches are left out", async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const service = makeService(directory, repository);
+  const profile = await repository.createProfile({ name: "Heavy Env" });
+  const profileDir = path.join(directory, "browser-data", profile.id, "Default");
+  await fs.mkdir(path.join(profileDir, "Cache"), { recursive: true });
+  await fs.writeFile(path.join(profileDir, "Cache", "data_0"), "cache");
+  await fs.writeFile(path.join(profileDir, "History"), "history");
+  await fs.truncate(path.join(profileDir, "History"), 150 * 1024 * 1024);
+  const backupPath = path.join(directory, "heavy.cbpb");
+
+  await service.exportToBackup({ outputPath: backupPath });
+  await fs.writeFile(path.join(profileDir, "History"), "changed");
+  await service.restoreFromBackup({ inputPath: backupPath });
+
+  assert.equal((await fs.stat(path.join(profileDir, "History"))).size, 150 * 1024 * 1024);
+  assert.equal(await fileExists(path.join(profileDir, "Cache")), false);
+  assert.deepEqual(await fs.readdir(path.join(directory, "backup-work")), []);
+  repository.close();
+});
+
+test("a failed restore puts every directory back and leaves no copy of the browser data behind", async () => {
+  const scene = await makeRestoreScene();
+  const restore = scene.repository.restoreFullBackupData.bind(scene.repository);
+  let calls = 0;
+  scene.repository.restoreFullBackupData = async (data) => {
+    calls += 1;
+    if (calls === 1) throw new Error("fixture commit failure");
+    await restore(data);
+  };
+
+  await assert.rejects(scene.service.restoreFromBackup({ inputPath: scene.backupPath }), /fixture commit failure/);
+
+  await scene.assertState("current");
+  assert.deepEqual(await fs.readdir(path.join(scene.directory, "backup-work")), []);
+  scene.repository.close();
+});
+
+test("a restore whose rollback fails names the preserved data, blocks data operations, and is recovered at the next start", async () => {
+  const scene = await makeRestoreScene();
+  const { restoreFullBackupData: restore, restoreSnapshot } = scene.repository;
+  scene.repository.restoreFullBackupData = async (data) => {
+    await restore.call(scene.repository, data);
+    throw new Error("fixture failure after the commit");
+  };
+  scene.repository.restoreSnapshot = async () => {
+    throw new Error("fixture database failure");
+  };
+  const coordinator = new DataMutationCoordinator();
+  const service = makeService(scene.directory, scene.repository, new Set(), undefined, undefined, coordinator);
+
+  await assert.rejects(service.restoreFromBackup({ inputPath: scene.backupPath }), (error: Error & { code?: string }) => {
+    assert.equal(error.code, "APP_BACKUP_RECOVERY_REQUIRED");
+    assert.ok(error.message.includes(path.join(scene.directory, "backup-work", "restore-")));
+    return true;
+  });
+  assert.throws(() => coordinator.enter("environment-package"), { code: "ENVIRONMENT_DATA_OPERATION_IN_PROGRESS" });
+
+  Object.assign(scene.repository, { restoreFullBackupData: restore, restoreSnapshot });
+  const recovered = await makeService(scene.directory, scene.repository).recoverInterruptedRestore();
+  await recovered.cleanup;
+  assert.equal(recovered.outcome, "rolled-back");
+  await scene.assertState("current");
+  assert.deepEqual(await fs.readdir(path.join(scene.directory, "backup-work")), []);
+  scene.repository.close();
+});
+
+test("a panel whose data directory was moved gets its previous state back when a restore fails", async () => {
+  for (const committed of [false, true]) {
+    const scene = await makeRestoreScene();
+    await addRetainedExtension(scene.repository, scene.directory);
+    scene.repository.close();
+    const moved = `${scene.directory}-moved`;
+    await fs.rename(scene.directory, moved);
+    const repository = new SqlitePanelRepository({ dataDir: moved });
+    const before = await repository.exportFullBackupData();
+    const blocker = new DatabaseSync(path.join(moved, "cbpanel.sqlite"));
+    if (committed) {
+      const restore = repository.restoreFullBackupData.bind(repository);
+      repository.restoreFullBackupData = async (data) => {
+        await restore(data);
+        throw new Error("fixture failure after the commit");
+      };
+    } else {
+      // Refuses every write, so undoing a restore that never reached the database must not need one.
+      blocker.exec("BEGIN IMMEDIATE");
+    }
+
+    await assert.rejects(
+      makeService(moved, repository).restoreFromBackup({ inputPath: path.join(moved, "scene.cbpb") }),
+      committed ? /fixture failure after the commit/ : /database is locked/,
+    );
+    blocker.close();
+
+    assert.deepEqual(await repository.exportFullBackupData(), before);
+    assert.equal(await fs.readFile(path.join(moved, "browser-data", scene.backupId, "Cookies"), "utf8"), "current");
+    assert.deepEqual(await fs.readdir(path.join(moved, "backup-work")), []);
+    repository.close();
+  }
+});
+
+for (const phase of ["files-published", "rolling-back"] as const) {
+  test(`a restore interrupted in ${phase} is settled after the data directory was moved`, async () => {
+    const scene = await makeRestoreScene();
+    await addRetainedExtension(scene.repository, scene.directory);
+    const previous = await scene.repository.exportFullBackupData();
+    const restored = {
+      ...previous,
+      profiles: previous.profiles.filter((profile) => profile.id === scene.backupId),
+      environments: previous.environments.filter((environment) => environment.id === scene.backupId),
+    };
+    const transaction = await RestoreTransaction.begin(
+      await createWorkDirectory(path.join(scene.directory, "backup-work"), "restore-"),
+      {
+        "browser-data": path.join(scene.directory, "browser-data"),
+        extensions: path.join(scene.directory, "extensions"),
+        "extension-artifacts": path.join(scene.directory, "extension-artifacts"),
+        "extension-acquisition-journal": path.join(scene.directory, "extension-acquisition-journal"),
+      },
+      restored,
+      (targetPath) => scene.repository.writeSnapshot(targetPath),
+    );
+    for (const name of ["browser-data", "extensions", "extension-artifacts"] as const) await transaction.publishDirectory(name);
+    await transaction.enter("files-published");
+    if (phase === "rolling-back") {
+      await scene.repository.restoreFullBackupData(restored);
+      await transaction.enter("rolling-back");
+    }
+    scene.repository.close();
+    const moved = `${scene.directory}-moved`;
+    await fs.rename(scene.directory, moved);
+
+    const repository = new SqlitePanelRepository({ dataDir: moved });
+    const recovery = await makeService(moved, repository).recoverInterruptedRestore();
+    await recovery.cleanup;
+
+    if (phase === "rolling-back") {
+      assert.equal(recovery.outcome, "rolled-back");
+      assert.deepEqual(await repository.exportFullBackupData(), previous);
+      assert.equal(await fs.readFile(path.join(moved, "browser-data", scene.backupId, "Cookies"), "utf8"), "current");
+    } else {
+      assert.equal(recovery.outcome, "completed");
+      assert.deepEqual((await repository.listEnvironments()).map((environment) => environment.id), [scene.backupId]);
+      const extension = await repository.getExtension("retained-extension");
+      assert.equal(extension?.localPath, path.join(moved, "extensions", "retained-extension"));
+      assert.equal(extension?.artifactArchivePath, path.join(moved, "extension-artifacts", "retained-extension", "current.crx"));
+      assert.equal(extension?.sourceUrl, extension?.artifactArchivePath);
+    }
+    assert.deepEqual(await fs.readdir(path.join(moved, "backup-work")), []);
+    repository.close();
+  });
+}
+
+test("a linked extension file that cannot be restored everywhere is left out of the backup with a warning", async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const service = makeService(directory, repository);
+  const linked = await writeExtensionDirectory(path.join(directory, "development"), "linked");
+  await fs.mkdir(path.join(linked, "lib"));
+  await fs.writeFile(path.join(linked, "lib", "ok.js"), "ok");
+  // Windows itself refuses to create the first and resolves the second to a trimmed name.
+  const names = process.platform === "win32" ? [] : ["aux.js", "lib/trailing."];
+  for (const name of names) await fs.writeFile(path.join(linked, name), "x");
+  const extension = await repository.createExtension({
+    name: "Linked",
+    sourceKind: "local-directory",
+    sourceUrl: linked,
+    directoryMode: "reference",
+    version: "1.0.0",
+    manifestVersion: 3,
+    installState: "installed",
+    localPath: linked,
+  });
+  const backupPath = path.join(directory, "linked.cbpb");
+
+  await repository.createProfile({ name: "Never Launched" });
+
+  const exported = await service.exportToBackup({ outputPath: backupPath });
+
+  // What is missing from the backup comes before what was never there, because the UI shows the first few.
+  assert.equal(exported.warnings.length, names.length > 0 ? 2 : 1);
+  assert.match(exported.warnings.at(-1)!, /Browser data not found for Never Launched/);
+  for (const name of names) assert.ok(exported.warnings.some((warning) => warning.includes("Linked") && warning.includes(JSON.stringify(name))), name);
+  await service.restoreFromBackup({ inputPath: backupPath });
+  const restored = await repository.getExtension(extension.id);
+  assert.equal(restored?.installState, "installed");
+  assert.deepEqual((await fs.readdir(restored!.localPath!, { recursive: true })).sort(), ["lib", path.join("lib", "ok.js"), "manifest.json"]);
+
+  // Browser data is the user's own: a file that a restore would refuse still fails the backup.
+  if (names.length > 0) {
+    const profile = await repository.createProfile({ name: "Hard Failure" });
+    await fs.mkdir(path.join(directory, "browser-data", profile.id), { recursive: true });
+    await fs.writeFile(path.join(directory, "browser-data", profile.id, "aux.js"), "x");
+    await assert.rejects(service.exportToBackup({ outputPath: backupPath }), /cannot be restored on every platform/);
+  }
+  repository.close();
+});
+
+for (const interruptedAfter of ["journal", "one-directory", "all-directories", "database", "rollback-started"] as const) {
+  test(`a restore interrupted after ${interruptedAfter} is settled at the next start`, async () => {
+    const scene = await makeRestoreScene();
+    const previous = await scene.repository.exportFullBackupData();
+    const restored = {
+      ...previous,
+      profiles: previous.profiles.filter((profile) => profile.id === scene.backupId),
+      environments: previous.environments.filter((environment) => environment.id === scene.backupId),
+    };
+    const workDir = await createWorkDirectory(path.join(scene.directory, "backup-work"), "restore-");
+    const staged = path.join(RestoreTransaction.stagingDir(workDir), "browser-data", scene.backupId);
+    await fs.mkdir(staged, { recursive: true });
+    await fs.writeFile(path.join(staged, "Cookies"), "backup");
+    const transaction = await RestoreTransaction.begin(workDir, {
+      "browser-data": path.join(scene.directory, "browser-data"),
+      extensions: path.join(scene.directory, "extensions"),
+      "extension-artifacts": path.join(scene.directory, "extension-artifacts"),
+      "extension-acquisition-journal": path.join(scene.directory, "extension-acquisition-journal"),
+    }, restored, (targetPath) => scene.repository.writeSnapshot(targetPath));
+    if (interruptedAfter !== "journal") await transaction.publishDirectory("browser-data");
+    if (interruptedAfter !== "journal" && interruptedAfter !== "one-directory") {
+      await transaction.publishDirectory("extensions");
+      await transaction.publishDirectory("extension-artifacts");
+      await transaction.enter("files-published");
+    }
+    if (interruptedAfter === "database" || interruptedAfter === "rollback-started") {
+      await scene.repository.restoreFullBackupData(restored);
+    }
+    if (interruptedAfter === "rollback-started") await transaction.enter("rolling-back");
+    scene.repository.close();
+
+    const reopened = new SqlitePanelRepository({ dataDir: scene.directory });
+    const service = makeService(scene.directory, reopened);
+    const expected = interruptedAfter === "all-directories" || interruptedAfter === "database" ? "completed" : "rolled-back";
+    const recovery = await service.recoverInterruptedRestore();
+    await recovery.cleanup;
+
+    assert.equal(recovery.outcome, expected);
+    await scene.assertState(expected === "completed" ? "backup" : "current", reopened);
+    assert.deepEqual(await fs.readdir(path.join(scene.directory, "backup-work")), []);
+    assert.equal((await service.recoverInterruptedRestore()).outcome, undefined);
+    reopened.close();
+  });
+}
+
+test("startup removes copies left by interrupted runs but keeps old rollback snapshots", async () => {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const unfinished = path.join(directory, "backup-work", "restore-abc123");
+  const legacyCopy = path.join(directory, "browser-data.restore-1700000000000-abc");
+  const live = path.join(directory, "browser-data");
+  const oldStaging = path.join(os.tmpdir(), "cbpanel-backup-restore-oldOld");
+  const recentStaging = path.join(os.tmpdir(), "cbpanel-backup-restore-newNew");
+  const snapshot = path.join(os.tmpdir(), "cbpanel-backup-rollback-keepMe");
+  for (const item of [unfinished, legacyCopy, live, oldStaging, recentStaging, snapshot]) await fs.mkdir(item, { recursive: true });
+  const twoDaysAgo = new Date(Date.now() - 48 * 60 * 60 * 1000);
+  for (const item of [oldStaging, snapshot]) await fs.utimes(item, twoDaysAgo, twoDaysAgo);
+  try {
+    await (await makeService(directory, repository).recoverInterruptedRestore()).cleanup;
+
+    for (const item of [unfinished, legacyCopy, oldStaging]) assert.equal(await fileExists(item), false, item);
+    for (const item of [live, recentStaging, snapshot]) assert.equal(await fileExists(item), true, item);
+  } finally {
+    for (const item of [oldStaging, recentStaging, snapshot]) await fs.rm(item, { recursive: true, force: true });
+    repository.close();
+  }
+});
+
+// What the browser-data prune has to be able to see. publishFiles replaces `browser-data` while the
 // rows still describe the old data, so a prune running in that window finds every restored directory
 // unaccounted for and deletes it. The window opens before the first await, which is why the assertion sits
 // immediately after startRestore returns — the restore itself is allowed to fail on the missing archive,
@@ -638,6 +908,7 @@ function makeService(
   activeIds = new Set<string>(),
   settingsChanged?: ConstructorParameters<typeof AppBackupService>[0]["settingsChanged"],
   verifyStoreCrxFileForTesting?: ReturnType<typeof createCrx3VerifierForTesting>["verifyFile"],
+  mutationCoordinator?: DataMutationCoordinator,
 ): AppBackupService {
   return new AppBackupService({
     repository,
@@ -648,7 +919,89 @@ function makeService(
     activeEnvironmentIds: () => activeIds,
     settingsChanged,
     verifyStoreCrxFileForTesting,
+    mutationCoordinator,
   });
+}
+
+/** A store extension as the panel records it: its paths are absolute and lie inside the data directory. */
+async function addRetainedExtension(repository: SqlitePanelRepository, directory: string): Promise<void> {
+  const storeId = "a".repeat(32);
+  const listingUrl = `https://chromewebstore.google.com/detail/${storeId}`;
+  const artifactPath = path.join(directory, "extension-artifacts", "retained-extension", "current.crx");
+  await repository.createExtension({
+    id: "retained-extension",
+    name: "Retained",
+    sourceKind: "local-crx",
+    sourceUrl: artifactPath,
+    artifactArchivePath: artifactPath,
+    localPath: path.join(directory, "extensions", "retained-extension"),
+    storeId,
+    storeUrl: listingUrl,
+    storeIdentity: { namespace: "chrome-web-store", storeId, listingUrl },
+    provenance: {
+      schemaVersion: 1,
+      artifact: {
+        providerId: "chrome-web-store",
+        finalByteHost: "clients2.googleusercontent.com",
+        fetchedAt: "2026-08-26T00:00:01.000Z",
+        format: "crx3",
+        size: 1,
+        sha256: "1".repeat(64),
+        retained: true,
+      },
+      verification: {
+        level: "cws-publisher-verified",
+        verifiedAt: "2026-08-26T00:00:02.000Z",
+        proofDerivedStoreId: storeId,
+        developerKeySha256: "2".repeat(64),
+        publisherKeySha256: "3".repeat(64),
+        publisherTrustRootId: "cbpanel-test-only-cws",
+        publisherTrustRootVersion: 0,
+        manifestSha256: "4".repeat(64),
+        treeSha256: "5".repeat(64),
+      },
+    },
+    updateProviderId: "chrome-web-store",
+    updateState: { status: "idle" },
+    version: "1.0.0",
+    manifestVersion: 3,
+    installState: "installed",
+    updatePolicy: "auto",
+    sha256: "1".repeat(64),
+    manifestSha256: "4".repeat(64),
+  });
+}
+
+/** A backup holding one environment, on a panel that has since changed it and gained another. */
+async function makeRestoreScene() {
+  const directory = await makeTempDir();
+  const repository = new SqlitePanelRepository({ dataDir: directory });
+  const service = makeService(directory, repository);
+  const cookiesPath = (id: string) => path.join(directory, "browser-data", id, "Cookies");
+  const writeCookies = async (id: string, value: string) => {
+    await fs.mkdir(path.dirname(cookiesPath(id)), { recursive: true });
+    await fs.writeFile(cookiesPath(id), value);
+  };
+  const { id: backupId } = await repository.createProfile({ name: "In Backup" });
+  await writeCookies(backupId, "backup");
+  const backupPath = path.join(directory, "scene.cbpb");
+  await service.exportToBackup({ outputPath: backupPath });
+  const { id: currentId } = await repository.createProfile({ name: "Only Current" });
+  await writeCookies(backupId, "current");
+  await writeCookies(currentId, "current");
+  return {
+    directory,
+    repository,
+    service,
+    backupPath,
+    backupId,
+    async assertState(expected: "backup" | "current", source = repository): Promise<void> {
+      const ids = (await source.listEnvironments()).map((environment) => environment.id).sort();
+      assert.deepEqual(ids, expected === "backup" ? [backupId] : [backupId, currentId].sort());
+      assert.equal(await fs.readFile(cookiesPath(backupId), "utf8"), expected);
+      assert.equal(await fileExists(cookiesPath(currentId)), expected === "current");
+    },
+  };
 }
 
 async function makeTempDir(): Promise<string> {

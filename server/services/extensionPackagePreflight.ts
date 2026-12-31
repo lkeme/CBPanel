@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
-import { isIP } from "node:net";
 import path from "node:path";
 import type { ExtensionPermissionRisk } from "../../src/shared/entities";
+import { isChromeMatchPattern } from "./extensionMatchPatterns";
 import { analyzePermissionRisks } from "./extensionService";
 import {
   analyzeAndStageBoundedZip,
@@ -133,71 +133,16 @@ export async function preflightExtensionPackage(
     const rawManifest = parseManifest(rawManifestText);
     const normalizedManifest = validateManifest(rawManifest);
 
-    const localizedManifest = await resolveDefaultLocaleManifest(
+    const fields = await deriveManifestFields(
       analysis.stagedRoot,
       normalizedManifest,
       input.limits?.maxLocaleMessagesBytes ?? 4 * 1024 * 1024,
       input.signal,
     );
     throwIfPreflightAborted(input.signal);
-    const name = requiredBoundedString(
-      localizedManifest.name,
-      "Manifest name",
-      MAX_MANIFEST_NAME_CHARACTERS,
-    );
-    const description = optionalBoundedString(
-      localizedManifest.description,
-      "Manifest description",
-      MAX_MANIFEST_DESCRIPTION_CHARACTERS,
-    ) ?? "";
-
-    const manifestPermissions = strictStringArray(normalizedManifest.permissions, "Manifest permissions");
-    const declaredHostPermissions = strictStringArray(
-      normalizedManifest.host_permissions,
-      "Manifest host permissions",
-    );
-    const optionalManifestPermissions = strictStringArray(
-      normalizedManifest.optional_permissions,
-      "Manifest optional permissions",
-    );
-    const optionalDeclaredHostPermissions = strictStringArray(
-      normalizedManifest.optional_host_permissions,
-      "Manifest optional host permissions",
-    );
-    if (
-      declaredHostPermissions.some((permission) => !isChromeMatchPattern(permission))
-      || optionalDeclaredHostPermissions.some((permission) => !isChromeMatchPattern(permission))
-    ) {
-      throw manifestError("Manifest host permissions contain an invalid match pattern.");
-    }
-    const contentScriptMatches = readContentScriptMatches(normalizedManifest.content_scripts);
-    assertNoMalformedUrlPermissions(manifestPermissions, "Manifest permissions");
-    assertNoMalformedUrlPermissions(optionalManifestPermissions, "Manifest optional permissions");
-    const permissions = uniqueStrings(manifestPermissions.filter((permission) => !isChromeMatchPattern(permission)));
-    const hostPermissions = uniqueStrings([
-      ...declaredHostPermissions,
-      ...manifestPermissions.filter(isChromeMatchPattern),
-      ...contentScriptMatches,
-    ]);
-    const optionalPermissions = uniqueStrings(
-      optionalManifestPermissions.filter((permission) => !isChromeMatchPattern(permission)),
-    );
-    const optionalHostPermissions = uniqueStrings([
-      ...optionalDeclaredHostPermissions,
-      ...optionalManifestPermissions.filter(isChromeMatchPattern),
-    ]);
-    const permissionRisks = analyzePermissionRisks({
-      permissions,
-      hostPermissions,
-      optionalPermissions,
-      optionalHostPermissions,
-      contentScriptMatches,
-    });
-    const version = normalizedManifest.version as string;
-    const manifestVersion = normalizedManifest.manifest_version as 2 | 3;
     await validateReferencedResources(analysis.stagedRoot, normalizedManifest);
     const icon = await readSelectedIconMetadata(analysis.stagedRoot, rawManifest);
-    const discrepancies = compareCatalogFacts(input.catalog, { name, version });
+    const discrepancies = compareCatalogFacts(input.catalog, fields);
     throwIfPreflightAborted(input.signal);
 
     stagedOutput = undefined;
@@ -205,15 +150,7 @@ export async function preflightExtensionPackage(
       stagedRoot: analysis.stagedRoot,
       treeSha256: analysis.treeSha256,
       manifestSha256: fingerprintManifest(rawManifest),
-      name,
-      description,
-      version,
-      manifestVersion,
-      permissions,
-      hostPermissions,
-      optionalPermissions,
-      optionalHostPermissions,
-      permissionRisks,
+      ...fields,
       icon,
       discrepancies,
       entryCount: analysis.entryCount,
@@ -232,6 +169,119 @@ export async function preflightExtensionPackage(
     if (error instanceof Error && error.name === "AbortError") throw error;
     throw manifestError("Extension Manifest could not be safely parsed or analyzed.");
   }
+}
+
+/** The row fields a verified package declares; the same rules apply to the archive and to its tree. */
+export type ExtensionPackageFields = Pick<
+  ExtensionPackagePreflightResult,
+  | "name"
+  | "description"
+  | "version"
+  | "manifestVersion"
+  | "permissions"
+  | "hostPermissions"
+  | "optionalPermissions"
+  | "optionalHostPermissions"
+  | "permissionRisks"
+>;
+
+/** Only those fields, copied, for a row built from a larger set of package facts. */
+export function packageRowFields(fields: ExtensionPackageFields): ExtensionPackageFields {
+  return {
+    name: fields.name,
+    description: fields.description,
+    version: fields.version,
+    manifestVersion: fields.manifestVersion,
+    permissions: [...fields.permissions],
+    hostPermissions: [...fields.hostPermissions],
+    optionalPermissions: [...fields.optionalPermissions],
+    optionalHostPermissions: [...fields.optionalHostPermissions],
+    permissionRisks: fields.permissionRisks.map((risk) => ({ ...risk })),
+  };
+}
+
+/** Reads those fields back from an unpacked tree whose fingerprint the caller has already matched. */
+export async function readStagedExtensionPackageFields(stagedRoot: string): Promise<ExtensionPackageFields> {
+  const raw = await readBoundedRegularFileInsideRoot(
+    stagedRoot,
+    "manifest.json",
+    4 * 1024 * 1024,
+    "Extension Manifest",
+  );
+  return deriveManifestFields(
+    stagedRoot,
+    validateManifest(parseManifest(decodeManifestText(raw))),
+    4 * 1024 * 1024,
+  );
+}
+
+async function deriveManifestFields(
+  stagedRoot: string,
+  manifest: ManifestRecord,
+  maxMessagesBytes: number,
+  signal?: AbortSignal,
+): Promise<ExtensionPackageFields> {
+  const localizedManifest = await resolveDefaultLocaleManifest(stagedRoot, manifest, maxMessagesBytes, signal);
+  const name = requiredBoundedString(
+    localizedManifest.name,
+    "Manifest name",
+    MAX_MANIFEST_NAME_CHARACTERS,
+  );
+  const description = optionalBoundedString(
+    localizedManifest.description,
+    "Manifest description",
+    MAX_MANIFEST_DESCRIPTION_CHARACTERS,
+  ) ?? "";
+
+  const manifestPermissions = strictStringArray(manifest.permissions, "Manifest permissions");
+  const declaredHostPermissions = strictStringArray(manifest.host_permissions, "Manifest host permissions");
+  const optionalManifestPermissions = strictStringArray(
+    manifest.optional_permissions,
+    "Manifest optional permissions",
+  );
+  const optionalDeclaredHostPermissions = strictStringArray(
+    manifest.optional_host_permissions,
+    "Manifest optional host permissions",
+  );
+  if (
+    declaredHostPermissions.some((permission) => !isChromeMatchPattern(permission))
+    || optionalDeclaredHostPermissions.some((permission) => !isChromeMatchPattern(permission))
+  ) {
+    throw manifestError("Manifest host permissions contain an invalid match pattern.");
+  }
+  const contentScriptMatches = readContentScriptMatches(manifest.content_scripts);
+  assertNoMalformedUrlPermissions(manifestPermissions, "Manifest permissions");
+  assertNoMalformedUrlPermissions(optionalManifestPermissions, "Manifest optional permissions");
+  const permissions = uniqueStrings(manifestPermissions.filter((permission) => !isChromeMatchPattern(permission)));
+  const hostPermissions = uniqueStrings([
+    ...declaredHostPermissions,
+    ...manifestPermissions.filter(isChromeMatchPattern),
+    ...contentScriptMatches,
+  ]);
+  const optionalPermissions = uniqueStrings(
+    optionalManifestPermissions.filter((permission) => !isChromeMatchPattern(permission)),
+  );
+  const optionalHostPermissions = uniqueStrings([
+    ...optionalDeclaredHostPermissions,
+    ...optionalManifestPermissions.filter(isChromeMatchPattern),
+  ]);
+  return {
+    name,
+    description,
+    version: manifest.version as string,
+    manifestVersion: manifest.manifest_version as 2 | 3,
+    permissions,
+    hostPermissions,
+    optionalPermissions,
+    optionalHostPermissions,
+    permissionRisks: analyzePermissionRisks({
+      permissions,
+      hostPermissions,
+      optionalPermissions,
+      optionalHostPermissions,
+      contentScriptMatches,
+    }),
+  };
 }
 
 function decodeManifestText(bytes: Uint8Array): string {
@@ -405,7 +455,12 @@ function validateManifestObjectFields(manifest: ManifestRecord): void {
     }
     if (
       manifest.manifest_version === 3
-      && (background.scripts !== undefined || background.page !== undefined || background.persistent !== undefined)
+      && (
+        // Chrome ignores `scripts` next to a service worker; it is the documented cross-browser form.
+        (background.scripts !== undefined && background.service_worker === undefined)
+        || background.page !== undefined
+        || background.persistent !== undefined
+      )
     ) {
       throw manifestError("Manifest MV3 background cannot declare MV2 background fields.");
     }
@@ -784,59 +839,6 @@ function optionalBoundedString(
   return value.trim();
 }
 
-function isChromeMatchPattern(value: string): boolean {
-  if (value === "<all_urls>") return true;
-  const schemeSeparator = value.indexOf("://");
-  if (schemeSeparator <= 0) return false;
-  const scheme = value.slice(0, schemeSeparator).toLowerCase();
-  if (
-    scheme !== "*"
-    && scheme !== "http"
-    && scheme !== "https"
-    && scheme !== "file"
-    && scheme !== "ftp"
-    && scheme !== "chrome"
-  ) {
-    return false;
-  }
-  const authorityAndPath = value.slice(schemeSeparator + 3);
-  const pathStart = authorityAndPath.indexOf("/");
-  if (pathStart < 0) return false;
-  const host = authorityAndPath.slice(0, pathStart);
-  const resourcePath = authorityAndPath.slice(pathStart);
-  if (!isValidMatchPatternPath(resourcePath)) return false;
-  if (scheme === "file") return host === "";
-  return isValidMatchPatternHost(host);
-}
-
-function isValidMatchPatternPath(value: string): boolean {
-  return value.startsWith("/")
-    && !value.includes("\\")
-    && !value.includes("#")
-    && !/[\u0000-\u0020\u007f]/.test(value);
-}
-
-function isValidMatchPatternHost(value: string): boolean {
-  if (!value || value.endsWith(".") || value.includes("@") || value.includes("%")) return false;
-  if (value === "*") return true;
-  if (value.startsWith("[")) {
-    return value.endsWith("]") && isIP(value.slice(1, -1)) === 6;
-  }
-  if (value.includes(":")) return false;
-  const wildcard = value.startsWith("*.");
-  const hostname = wildcard ? value.slice(2) : value;
-  if (!hostname || hostname.includes("*")) return false;
-  if (/^[0-9.]+$/.test(hostname)) return !wildcard && isIP(hostname) === 4;
-  if (hostname.length > 253) return false;
-  return hostname.split(".").every((label) => (
-    label.length >= 1
-    && label.length <= 63
-    && /^[A-Za-z0-9-]+$/.test(label)
-    && !label.startsWith("-")
-    && !label.endsWith("-")
-  ));
-}
-
 function assertNoMalformedUrlPermissions(values: string[], label: string): void {
   if (values.some((value) => value.includes("://") && !isChromeMatchPattern(value))) {
     throw manifestError(`${label} contains an invalid match pattern.`);
@@ -851,6 +853,10 @@ async function validateReferencedResources(stagedRoot: string, manifest: Manifes
   const addArray = (value: unknown): void => {
     if (Array.isArray(value)) for (const item of value) add(item);
   };
+  // Pages are opened as URLs, so they may carry a query or fragment. Scripts, icons and data files may not.
+  const addPage = (value: unknown): void => {
+    if (typeof value === "string" && value.trim()) resources.add(value.trim().replace(/[?#].*$/s, ""));
+  };
   const addIcons = (value: unknown): void => {
     if (typeof value === "string") {
       add(value);
@@ -862,7 +868,7 @@ async function validateReferencedResources(stagedRoot: string, manifest: Manifes
   const addAction = (value: unknown): void => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
     const action = value as Record<string, unknown>;
-    add(action.default_popup);
+    addPage(action.default_popup);
     addIcons(action.default_icon);
   };
 
@@ -870,17 +876,17 @@ async function validateReferencedResources(stagedRoot: string, manifest: Manifes
   addAction(manifest.action);
   addAction(manifest.browser_action);
   addAction(manifest.page_action);
-  add(manifest.options_page);
-  add(manifest.devtools_page);
+  addPage(manifest.options_page);
+  addPage(manifest.devtools_page);
   if (manifest.options_ui && typeof manifest.options_ui === "object" && !Array.isArray(manifest.options_ui)) {
-    add((manifest.options_ui as ManifestRecord).page);
+    addPage((manifest.options_ui as ManifestRecord).page);
   }
   if (manifest.side_panel && typeof manifest.side_panel === "object" && !Array.isArray(manifest.side_panel)) {
-    add((manifest.side_panel as ManifestRecord).default_path);
+    addPage((manifest.side_panel as ManifestRecord).default_path);
   }
   if (manifest.background && typeof manifest.background === "object" && !Array.isArray(manifest.background)) {
     const background = manifest.background as ManifestRecord;
-    add(background.page);
+    addPage(background.page);
     add(background.service_worker);
     addArray(background.scripts);
   }
@@ -893,10 +899,11 @@ async function validateReferencedResources(stagedRoot: string, manifest: Manifes
     }
   }
   if (manifest.chrome_url_overrides && typeof manifest.chrome_url_overrides === "object" && !Array.isArray(manifest.chrome_url_overrides)) {
-    for (const value of Object.values(manifest.chrome_url_overrides as ManifestRecord)) add(value);
+    for (const value of Object.values(manifest.chrome_url_overrides as ManifestRecord)) addPage(value);
   }
   if (manifest.sandbox && typeof manifest.sandbox === "object" && !Array.isArray(manifest.sandbox)) {
-    addArray((manifest.sandbox as ManifestRecord).pages);
+    const pages = (manifest.sandbox as ManifestRecord).pages;
+    if (Array.isArray(pages)) for (const page of pages) addPage(page);
   }
   if (manifest.declarative_net_request && typeof manifest.declarative_net_request === "object" && !Array.isArray(manifest.declarative_net_request)) {
     const resourcesValue = (manifest.declarative_net_request as ManifestRecord).rule_resources;
@@ -915,7 +922,7 @@ async function validateReferencedResources(stagedRoot: string, manifest: Manifes
       : Object.values(manifest.file_handlers as ManifestRecord);
     for (const value of handlers) {
       if (!value || typeof value !== "object" || Array.isArray(value)) continue;
-      add((value as ManifestRecord).action);
+      addPage((value as ManifestRecord).action);
       addIcons((value as ManifestRecord).icons);
     }
   }
@@ -1045,15 +1052,16 @@ async function readSelectedIconMetadata(
   if (!relativePath) return undefined;
   const mimeType = ICON_MIME_TYPES[path.extname(relativePath).toLowerCase()];
   if (!mimeType) return undefined;
+  // The icon is display metadata only. An oversized or mislabelled one costs the preview, not the install.
+  const { size } = await inspectRegularFileInsideRoot(stagedRoot, relativePath, "Manifest icon");
+  if (size > MAX_ICON_ASSET_BYTES) return undefined;
   const bytes = await readBoundedRegularFileInsideRoot(
     stagedRoot,
     relativePath,
     MAX_ICON_ASSET_BYTES,
     "Manifest icon",
   );
-  if (!matchesIconMagic(bytes, mimeType)) {
-    throw manifestError("Manifest icon bytes do not match the declared image type.");
-  }
+  if (!matchesIconMagic(bytes, mimeType)) return undefined;
   return Object.freeze({ relativePath, mimeType, size: bytes.byteLength });
 }
 

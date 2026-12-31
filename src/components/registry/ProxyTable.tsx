@@ -217,7 +217,7 @@ export function ProxyTableRow({
             </button>
             {/* Disabling a managed proxy also turns it off for every environment that routes through
                 it (the server maps status onto the profile's proxy.enabled), so this is the button
-                that stops those environments from using it. */}
+                that stops those environments from using it. `updateProxy` asks first when there are any. */}
             <button
               aria-label={t(disabled ? "actions.enable" : "actions.disable")}
               aria-pressed={!disabled}

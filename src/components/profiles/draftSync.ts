@@ -6,12 +6,16 @@ import type { BrowserProfile } from "../../shared/profile";
  * - `skip`: leave draft, selection and preflight untouched.
  * - `clear`: nothing is stored, so there is nothing to edit.
  * - `keep`: settle the selection on `selectedId` but leave the draft alone — it holds unsaved edits.
+ * - `rebase`: the record changed under unsaved edits; continue with `draft`, which has both.
  * - `adopt`: rebuild the draft from `profile`.
+ *
+ * `rebase` and `adopt` also make `profile` the new baseline.
  */
 export type DraftSyncPlan =
   | { action: "skip" }
   | { action: "clear" }
   | { action: "keep"; selectedId: string }
+  | { action: "rebase"; selectedId: string; draft: BrowserProfile; profile: BrowserProfile }
   | { action: "adopt"; selectedId: string; profile: BrowserProfile };
 
 /** A profile field the user can type into: everything the editor form owns. */
@@ -22,18 +26,24 @@ export type EditableProfile = Omit<BrowserProfile, "createdAt" | "id" | "updated
  *
  * The panel re-reads the whole state every 1.8s while a session runs, so "the store changed" is no
  * signal that the user wants their form reset — usually it only means a session status moved. The draft
- * is therefore rebuilt only when it does not belong to the selected record, or when it still matches
- * that record field for field, in which case the rebuild cannot be noticed.
+ * is therefore rebuilt only when it does not belong to the selected record, or when the user has not
+ * edited it.
+ *
+ * "Edited" is judged against `baseline`, the stored record the draft was cloned from, not against the
+ * record as it is now: a batch edit or a group merge changes the latter, and an untouched draft judged by
+ * it would look edited, stay stale, and be written back over that change by the next save.
  *
  * Detecting a selection change needs no previous-selection bookkeeping: picking another row leaves the
  * draft carrying the previously selected id, which is exactly the mismatch that triggers a rebuild.
  */
 export function planDraftSync({
+  baseline,
   draft,
   draftIsNew,
   profiles,
   selectedId,
 }: {
+  baseline: BrowserProfile | null;
   draft: BrowserProfile | null;
   draftIsNew: boolean;
   profiles: BrowserProfile[] | undefined;
@@ -50,10 +60,56 @@ export function planDraftSync({
   // which is what the table shows in that situation.
   const selected = profiles.find((profile) => profile.id === selectedId) ?? profiles[0];
   if (!selected) return { action: "skip" };
-  if (draft && draft.id === selected.id && hasUnsavedEdits(draft, selected)) {
-    return { action: "keep", selectedId: selected.id };
+  if (draft?.id === selected.id) {
+    const known = baseline?.id === selected.id ? baseline : selected;
+    if (hasUnsavedEdits(draft, known) && hasUnsavedEdits(draft, selected)) {
+      if (!hasUnsavedEdits(known, selected)) return { action: "keep", selectedId: selected.id };
+      return { action: "rebase", selectedId: selected.id, draft: rebaseDraft(draft, known, selected), profile: selected };
+    }
   }
   return { action: "adopt", selectedId: selected.id, profile: selected };
+}
+
+/**
+ * The draft to continue with once `sent` was stored as `saved`, or null when the editor has moved on to
+ * another draft. Whatever was typed while the request was running is kept on top of the saved record.
+ */
+export function draftAfterSave({
+  current,
+  saved,
+  sent,
+}: {
+  current: BrowserProfile | null;
+  saved: BrowserProfile;
+  sent: BrowserProfile;
+}): BrowserProfile | null {
+  return current?.id === sent.id ? rebaseDraft(current, sent, saved) : null;
+}
+
+/** `stored`, with every field the user changed since `baseline` taken from the draft. */
+function rebaseDraft(draft: BrowserProfile, baseline: BrowserProfile, stored: BrowserProfile): BrowserProfile {
+  const before: Record<string, unknown> = editableSnapshot(baseline);
+  const edits = Object.entries(editableSnapshot(draft)).filter(([key, value]) => !deepEqual(value, before[key]));
+  return structuredClone({ ...stored, ...Object.fromEntries(edits) });
+}
+
+/**
+ * True when closing the editor would throw away something the user entered. A saved environment never
+ * qualifies: its draft outlives the drawer. `initial` is the draft as "New" created it.
+ */
+export function newDraftNeedsDiscardPrompt({
+  draft,
+  draftIsNew,
+  initial,
+  proxyPicked = false,
+}: {
+  draft: BrowserProfile | null;
+  draftIsNew: boolean;
+  initial: BrowserProfile | null;
+  proxyPicked?: boolean;
+}): boolean {
+  if (!draftIsNew || !draft) return false;
+  return proxyPicked || !initial || initial.id !== draft.id || hasUnsavedEdits(draft, initial);
 }
 
 /**

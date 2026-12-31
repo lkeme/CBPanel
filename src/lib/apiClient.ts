@@ -3,6 +3,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { TranslationKey } from "../i18n";
 import type { ReferenceUsage } from "../shared/entities";
 import type { BrowserCoreUpdateCheck } from "../shared/browserCore";
+import { PROXY_REMOVED_CODE, proxyRemovalText } from "../shared/proxyRemoval";
 import type { DesktopRuntimeInfo, PlatformChrome, RuntimePlatform, ShellMode } from "../shared/settings";
 
 export type RuntimeError = {
@@ -11,6 +12,7 @@ export type RuntimeError = {
 };
 
 export type ApiError = Error & {
+  status?: number;
   code?: string;
   params?: Record<string, unknown>;
   usage?: ReferenceUsage;
@@ -89,6 +91,9 @@ export async function initializeDesktopBridge(
     return null;
   } catch (error) {
     runtime.__CBPANEL_DESKTOP_BRIDGE_FAILED__ = true;
+    if (error instanceof SidecarExitedError) {
+      return { title: t("error.desktopRuntimeTitle"), detail: error.message };
+    }
     return runtimeError(t, "error.desktopRuntimeApi", { message: errorMessage(error) });
   }
 }
@@ -112,6 +117,7 @@ export async function api<T = unknown>(url: string, init?: RequestInit): Promise
   if (!response.ok) {
     const errorResponse = (parsed ?? {}) as ApiErrorResponse;
     const error = new Error(errorResponse.error ?? `HTTP ${response.status}`) as ApiError;
+    error.status = response.status;
     error.code = errorResponse.code;
     error.params = errorResponse.params;
     error.usage = errorResponse.usage;
@@ -194,6 +200,19 @@ export async function apiNdjson<T = unknown>(
   }
 }
 
+/** Tells a server that refuses the address the panel was opened under apart from one that is not running. */
+export function workspaceLoadErrorMessage(
+  error: unknown,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): string {
+  const apiError = error as ApiError | undefined;
+  if (apiError?.code === "REQUEST_HOST_NOT_ALLOWED") {
+    return t("error.requestHostNotAllowed", { host: String(apiError.params?.host ?? "") });
+  }
+  if (apiError?.code === "REQUEST_ORIGIN_NOT_ALLOWED") return t("error.requestOriginNotAllowed");
+  return t("error.workspaceLoadFailedDetail", { message: errorMessage(error) });
+}
+
 const PROXY_FETCH_REASON_KEYS: Record<string, TranslationKey> = {
   dns: "error.proxyFetch.dns",
   refused: "error.proxyFetch.refused",
@@ -256,7 +275,7 @@ export function referenceErrorMessage(
   if (isReferenceConflict(error)) {
     return t("error.referenceConflict", { count: error.usage.count });
   }
-  return errorMessage(error);
+  return profileErrorMessage(error, t);
 }
 
 const EXTENSION_ERROR_KEYS: Record<string, TranslationKey> = {
@@ -268,6 +287,8 @@ const EXTENSION_ERROR_KEYS: Record<string, TranslationKey> = {
   EXTENSION_IMPORT_CONFLICT: "error.extensionImportConflict",
   EXTENSION_IMPORT_DISPOSITION_INVALID: "error.extensionImportDispositionInvalid",
   EXTENSION_IMPORT_CONFLICT_TARGET: "error.extensionImportConflictTarget",
+  EXTENSION_OVERWRITE_VERIFIED: "error.extensionOverwriteVerified",
+  EXTENSION_UPDATE_PERMISSIONS: "error.extensionUpdatePermissions",
 };
 
 export function extensionErrorMessage(
@@ -340,6 +361,19 @@ export function browserCoreUpdateErrorMessage(
   return browserCoreErrorMessage(Object.assign(new Error(update.error), { code: update.errorCode }), t);
 }
 
+const XRAY_ERROR_KEYS: Record<string, TranslationKey> = {
+  XRAY_DIGEST_UNAVAILABLE: "error.xrayDigestUnavailable",
+};
+
+export function xrayErrorMessage(
+  error: unknown,
+  t: (key: TranslationKey, params?: Record<string, string | number>) => string,
+): string {
+  const code = error instanceof Error ? (error as ApiError).code : undefined;
+  const key = code ? XRAY_ERROR_KEYS[code] : undefined;
+  return key ? t(key) : errorMessage(error);
+}
+
 const LAUNCH_ERROR_KEYS: Record<string, TranslationKey> = {
   // The reason is upstream's, and it is the only accurate account of why the core refused; the key wraps it
   // with where to act, which the reason alone cannot say.
@@ -369,6 +403,11 @@ export function launchErrorMessage(
 const PROFILE_ERROR_KEYS: Record<string, TranslationKey> = {
   PROFILE_NAME_DUPLICATE: "form.profileNameDuplicate",
   PROFILE_NAME_DUPLICATE_IN_TRASH: "form.profileNameDuplicateInTrash",
+  PROFILE_IMPORT_INVALID: "error.profileImportInvalid",
+  PROFILE_IMPORT_PROXY_SCHEME_UNSUPPORTED: "error.profileImportProxyScheme",
+  PROXY_DISABLED: "error.proxyDisabled",
+  XRAY_PRE_PROXY_MISSING: "error.preProxyMissing",
+  XRAY_PRE_PROXY_CHAINED: "error.preProxyChained",
 };
 
 // The store phrases its 409 bodies as Chinese literals, so the code has to be translated rather than
@@ -380,21 +419,32 @@ export function profileErrorMessage(
   t: (key: TranslationKey, params?: Record<string, string | number>) => string,
 ): string {
   const code = error instanceof Error ? (error as ApiError).code : undefined;
+  const params = error instanceof Error ? (error as ApiError).params : undefined;
+  if (code === PROXY_REMOVED_CODE) {
+    const removal = { proxyName: String(params?.proxy ?? ""), subscriptionName: String(params?.subscription ?? ""), removedAt: "" };
+    const text = proxyRemovalText(params?.disabled ? { ...removal, disabled: true } : removal);
+    return t(text.key, text.params);
+  }
   const key = code ? PROFILE_ERROR_KEYS[code] : undefined;
   if (!key) return errorMessage(error);
-  return t(key);
+  return t(key, { name: String(params?.name ?? ""), scheme: String(params?.scheme ?? ""), proxy: String(params?.proxy ?? "") });
 }
 
 export function isReferenceConflict(error: unknown): error is ApiError & { usage: ReferenceUsage } {
   return error instanceof Error && (error as ApiError).code === "REFERENCE_CONFLICT" && Boolean((error as ApiError).usage);
 }
 
+/** Carries the shell's account of why the sidecar ended, which is the whole message to show. */
+class SidecarExitedError extends Error {}
+
 async function waitForDesktopApi(
   baseUrl: string,
   token: string,
   t: (key: TranslationKey, params?: Record<string, string | number>) => string,
 ): Promise<void> {
-  const deadline = Date.now() + 8_000;
+  // Longer than the 15 s a new sidecar waits for a previous one to release the data directory. A sidecar
+  // that has exited ends the wait below, so only one that is still starting uses the whole budget.
+  const deadline = Date.now() + 20_000;
   let lastError: unknown;
   while (Date.now() < deadline) {
     try {
@@ -408,9 +458,19 @@ async function waitForDesktopApi(
     } catch (error) {
       lastError = error;
     }
+    const sidecar = await readSidecarStatus();
+    if (sidecar?.status === "error" || sidecar?.status === "stopped") throw new SidecarExitedError(sidecar.detail);
     await sleep(250);
   }
   throw lastError instanceof Error ? lastError : new Error(t("error.desktopRuntimeWait"));
+}
+
+async function readSidecarStatus(): Promise<DesktopBridgeRuntimeConfig["sidecar"] | undefined> {
+  try {
+    return (await invoke<DesktopBridgeRuntimeConfig>("cbpanel_runtime_config")).sidecar;
+  } catch {
+    return undefined;
+  }
 }
 
 function sleep(ms: number): Promise<void> {

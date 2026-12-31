@@ -154,6 +154,25 @@ test("deleting a subscription keeps members in use and can delete the rest", asy
   }
 });
 
+test("deleting a subscription with its nodes keeps the front proxy of an environment's own proxy", async () => {
+  const { repository, directory } = await makeRepository();
+  try {
+    const subscription = await repository.createProxySubscription({ url: "https://sub.example.com/a" });
+    const [front, idle] = await Promise.all(["10.0.0.1", "10.0.0.2"].map((host) =>
+      repository.createProxy({ scheme: "socks5", host, port: "1080", subscriptionId: subscription.id })));
+    const own = { ...defaultProfile().proxy, scheme: "socks5" as const, host: "10.0.0.9", port: "1080" };
+    const { id } = await repository.createEnvironment({ name: "Own", proxy: { ...own, enabled: true, preProxyId: front.id } });
+    await repository.createEnvironment({ name: "Direct", proxy: { ...own, enabled: false, preProxyId: idle.id } });
+
+    const outcome = await repository.deleteProxySubscription(subscription.id, { proxies: "delete" });
+    assert.deepEqual(outcome, { detached: [front.id], deleted: [idle.id] });
+    assert.equal((await repository.getProfile(id))?.proxy.preProxyId, front.id);
+  } finally {
+    repository.close();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("a full backup carries subscriptions, and a backup without them leaves every proxy standalone", async () => {
   const source = await makeRepository();
   const target = await makeRepository();

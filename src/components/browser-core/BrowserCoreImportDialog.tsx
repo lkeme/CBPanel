@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 
 import type { TranslationKey } from "../../i18n";
 import type { BrowserCoreImportAnalysis, BrowserCoreImportRefusal } from "../../shared/browserCore";
@@ -43,6 +43,44 @@ export function importVersionHintNeedsValidation(state: NonNullable<BrowserCoreI
   return draft.trim() !== (state.analysis?.versionHint ?? state.versionHint ?? "").trim();
 }
 
+type AnalyzeImport = (
+  filePath: string,
+  options?: Partial<Pick<BrowserCoreImportAnalysis, "targetTier" | "targetChannel" | "versionHint">>,
+) => Promise<BrowserCoreImportAnalysis>;
+
+/** Analyses the package the dialog names whenever its state holds no verdict yet; returns the last error. */
+export function useImportAnalysis({ analyzeImport, setState, state }: {
+  analyzeImport: AnalyzeImport;
+  setState: React.Dispatch<React.SetStateAction<BrowserCoreImportDialogState>>;
+  state: NonNullable<BrowserCoreImportDialogState>;
+}): string {
+  const [error, setError] = useState("");
+  // App hands down new functions on every render, and it re-renders on every poll while a session runs.
+  // Neither may restart an analysis: each one reads and hashes the whole archive on the server.
+  const requestAnalysis = useEffectEvent(() =>
+    analyzeImport(state.filePath, { targetTier: state.targetTier, targetChannel: state.targetChannel, versionHint: state.versionHint }));
+  const applyAnalysis = useEffectEvent((analysis: BrowserCoreImportAnalysis) =>
+    setState((current) => (current ? { ...current, analysis } : current)));
+
+  useEffect(() => {
+    let cancelled = false;
+    async function analyze() {
+      setError("");
+      try {
+        const analysis = await requestAnalysis();
+        if (!cancelled) applyAnalysis(analysis);
+      } catch (analysisError) {
+        if (!cancelled) setError((analysisError as Error).message);
+      }
+    }
+    if (!state.analysis) void analyze();
+    return () => {
+      cancelled = true;
+    };
+  }, [state.analysis, state.filePath, state.targetChannel, state.targetTier, state.versionHint]);
+  return error;
+}
+
 export function BrowserCoreImportDialog({
   analyzeImport,
   binaryPathOverride,
@@ -53,10 +91,7 @@ export function BrowserCoreImportDialog({
   state,
   t,
 }: {
-  analyzeImport: (
-    filePath: string,
-    options?: Partial<Pick<BrowserCoreImportAnalysis, "targetTier" | "targetChannel" | "versionHint">>,
-  ) => Promise<BrowserCoreImportAnalysis>;
+  analyzeImport: AnalyzeImport;
   binaryPathOverride?: string;
   busy: string;
   close: () => void;
@@ -65,27 +100,12 @@ export function BrowserCoreImportDialog({
   state: NonNullable<BrowserCoreImportDialogState>;
   t: (key: TranslationKey, params?: Record<string, string | number>) => string;
 }) {
-  const [error, setError] = useState("");
+  const error = useImportAnalysis({ analyzeImport, setState, state });
   const [versionHintDraft, setVersionHintDraft] = useState(state.versionHint ?? state.analysis?.versionHint ?? "");
+  // Validating a version keeps it in `state`, which closing drops just the same.
+  const [versionHintTyped, setVersionHintTyped] = useState(false);
   const isBusy = busy === "browser-core-import";
   useEffect(() => { setVersionHintDraft(state.versionHint ?? state.analysis?.versionHint ?? ""); }, [state.targetChannel, state.versionHint, state.analysis?.versionHint]);
-
-  useEffect(() => {
-    let cancelled = false;
-    async function analyze() {
-      setError("");
-      try {
-        const analysis = await analyzeImport(state.filePath, { targetTier: state.targetTier, targetChannel: state.targetChannel, versionHint: state.versionHint });
-        if (!cancelled) setState((current) => (current ? { ...current, analysis } : current));
-      } catch (analysisError) {
-        if (!cancelled) setError((analysisError as Error).message);
-      }
-    }
-    if (!state.analysis) void analyze();
-    return () => {
-      cancelled = true;
-    };
-  }, [analyzeImport, setState, state.analysis, state.filePath, state.targetChannel, state.targetTier, state.versionHint]);
 
   const analysis = state.analysis;
   // The channel is chosen by the card that opened this dialog, not here: the panel shows one channel at
@@ -121,6 +141,7 @@ export function BrowserCoreImportDialog({
       }
       close={close}
       closeDisabled={isBusy}
+      dirty={versionHintTyped}
       labelledBy="browser-core-import-title"
       panelClassName="registry-editor-panel"
       t={t}
@@ -140,7 +161,10 @@ export function BrowserCoreImportDialog({
           <input
             aria-label={t("browserCore.importFullVersion")}
             value={versionHintDraft}
-            onChange={(event) => setVersionHintDraft(event.target.value)}
+            onChange={(event) => {
+              setVersionHintDraft(event.target.value);
+              setVersionHintTyped(Boolean(event.target.value.trim()));
+            }}
             disabled={isBusy}
             placeholder={analysis?.embeddedVersion ? `${analysis.embeddedVersion}.…` : undefined}
             aria-invalid={hintInvalid && Boolean(versionHintDraft) || undefined}

@@ -11,6 +11,7 @@ import {
   isPanelSettingCloakBrowserEnvKey,
   normalizeCloakBrowserEnvKey,
 } from "../../shared/settings";
+import { DraftInput } from "../ui/DraftInput";
 import { Switch } from "../ui/switch";
 import { EnvKeyCombobox } from "./EnvKeyCombobox";
 
@@ -24,6 +25,7 @@ export function BrowserCoreEnvironmentEditor({ binary, saveBinary, t }: {
     sensitive: false, description: "", valueKind: "text",
   });
   const [draft, setDraft] = useState<BrowserCoreEnvVarSetting>(blank);
+  const [keyErrors, setKeyErrors] = useState<Record<string, string>>({});
   const customRows = binary.customEnvVars;
   const keyOptions = CLOAKBROWSER_ENV_SUGGESTION_KEYS;
   const normalizedKey = normalizeCloakBrowserEnvKey(draft.key);
@@ -34,6 +36,21 @@ export function BrowserCoreEnvironmentEditor({ binary, saveBinary, t }: {
 
   function updateCustomEnv(id: string, patch: Partial<BrowserCoreEnvVarSetting>) {
     saveBinary({ customEnvVars: customRows.map((item) => item.id === id ? { ...item, ...patch } : item) });
+  }
+
+  /** Storage drops a row whose key it cannot accept, value included, so such a key must not reach it. */
+  function keyIssue(id: string, text: string): string | undefined {
+    const key = normalizeCloakBrowserEnvKey(text);
+    if (!key) return t("browserCore.envKeyInvalid");
+    if (isManagedCloakBrowserEnvKey(key)) return t("browserCore.envManagedBlocked");
+    if (isPanelSettingCloakBrowserEnvKey(key)) return t("browserCore.envPanelSettingBlocked");
+    if (customRows.some((item) => item.id !== id && item.key === key)) return t("browserCore.envKeyDuplicate", { key });
+    return undefined;
+  }
+
+  function renameCustomEnv(item: BrowserCoreEnvVarSetting, text: string) {
+    const key = normalizeCloakBrowserEnvKey(text);
+    if (key && key !== item.key) updateCustomEnv(item.id, keyPatch(key, item.valueKind));
   }
 
   function addCustomEnv() {
@@ -60,23 +77,22 @@ export function BrowserCoreEnvironmentEditor({ binary, saveBinary, t }: {
             title={panelOwned ? t("browserCore.envPanelSettingWarning", { key: item.key }) : envDescription(item.key, t) || undefined}>
             <Switch aria-label={`${t("browserCore.envEnabled")} ${item.key}`} checked={item.enabled}
               className="toggle-switch" onCheckedChange={(enabled) => updateCustomEnv(item.id, { enabled })} />
-            <input aria-label={`${t("browserCore.envKeyOptions")} ${item.key}`} className="mono-cell"
+            <DraftInput aria-label={`${t("browserCore.envKeyOptions")} ${item.key}`} className="mono-cell"
               disabled={panelOwned}
               title={item.key} value={item.key.replace(/^CLOAKBROWSER_/, "")}
-              onChange={(event) => updateCustomEnv(item.id, { key: event.target.value })}
-              onBlur={(event) => {
-                const key = normalizeCloakBrowserEnvKey(event.target.value);
-                if (key && !isManagedCloakBrowserEnvKey(key)) updateCustomEnv(item.id, keyPatch(key, item.valueKind));
-              }} />
-            <input aria-label={`${t("browserCore.envValue")} ${item.key}`} autoComplete="off" className="mono-cell"
+              validate={(text) => keyIssue(item.id, text)} revertInvalid
+              onErrorChange={(error) => setKeyErrors((current) => ({ ...current, [item.id]: error }))}
+              onCommit={(text) => renameCustomEnv(item, text)} />
+            <DraftInput aria-label={`${t("browserCore.envValue")} ${item.key}`} autoComplete="off" className="mono-cell"
               type={item.sensitive || envSensitiveForKey(item.key) ? "password" : "text"} value={item.value}
-              onChange={(event) => updateCustomEnv(item.id, { value: event.target.value })}
+              onCommit={(value) => updateCustomEnv(item.id, { value })}
               placeholder={t("browserCore.envValuePlaceholder")} />
             <button aria-label={`${t("actions.delete")} ${item.key}`} className="icon-button compact danger"
               onClick={() => saveBinary({ customEnvVars: customRows.filter((row) => row.id !== item.id) })}
               title={t("actions.delete")} type="button">
               <Trash2 size={15} aria-hidden="true" />
             </button>
+            {keyErrors[item.id] && <span className="field-error custom-env-error" role="alert">{keyErrors[item.id]}</span>}
             {panelOwned && <small className="custom-env-note">{t("browserCore.envPanelSettingWarning", { key: item.key })}</small>}
           </div>
           );

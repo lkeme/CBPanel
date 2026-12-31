@@ -1,6 +1,9 @@
 import { rewriteGithubDownloadUrl } from "../../src/shared/githubMirror";
 import { resolveGithubMirrorPrefix, type AppSettings } from "../../src/shared/settings";
 
+// The SDK allows ten seconds for the manifest, so a mirror that hangs has to leave time for the direct request.
+const MANIFEST_MIRROR_TIMEOUT_MS = 5_000;
+
 let originalFetch: typeof fetch | undefined;
 let installedFetch: typeof fetch | undefined;
 let installedPrefix: string | undefined;
@@ -17,10 +20,14 @@ export function applyGithubMirrorFetch(settings: AppSettings, resolvedPrefix?: s
   const baseFetch = globalThis.fetch;
   originalFetch = baseFetch;
   installedFetch = (input, init) => {
+    // Read per request: another layer can sit on top of this wrapper when the mirror changes, and then
+    // it cannot be unwound, only told what to do.
     const originalUrl = fetchInputUrl(input);
-    const rewrite = originalUrl ? rewriteGithubDownloadUrl(originalUrl, prefix) : undefined;
+    const rewrite = originalUrl ? rewriteGithubDownloadUrl(originalUrl, installedPrefix) : undefined;
     if (!rewrite) return baseFetch(input, init);
-    return baseFetch(rebuildFetchInput(input, rewrite.rewrittenUrl), init);
+    const mirrored = rebuildFetchInput(input, rewrite.rewrittenUrl);
+    if (rewrite.kind !== "cloakbrowser-pro-manifest") return baseFetch(mirrored, init);
+    return fetchMirroredManifest(baseFetch, mirrored, init).then((response) => response ?? baseFetch(input, init));
   };
   installedPrefix = prefix;
   globalThis.fetch = installedFetch;
@@ -33,6 +40,32 @@ export function restoreGithubMirrorFetch(): void {
   originalFetch = undefined;
   installedFetch = undefined;
   installedPrefix = undefined;
+}
+
+/**
+ * The manifest is requested after the whole browser archive has been downloaded, and a failure throws
+ * that archive away. So a mirror that is down, refuses the asset or answers with an HTML page yields
+ * undefined, and the caller asks the original address. The SDK checks the signature either way.
+ */
+async function fetchMirroredManifest(
+  baseFetch: typeof fetch,
+  input: Parameters<typeof fetch>[0],
+  init: Parameters<typeof fetch>[1],
+): Promise<Response | undefined> {
+  const signals = [AbortSignal.timeout(MANIFEST_MIRROR_TIMEOUT_MS)];
+  const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+  if (callerSignal) signals.push(callerSignal);
+  try {
+    const response = await baseFetch(input, { ...init, signal: AbortSignal.any(signals) });
+    if (!response.ok || response.headers.get("content-type")?.includes("text/html")) {
+      await response.body?.cancel();
+      return undefined;
+    }
+    // Read here, so that a body the mirror never finishes counts as a failure too.
+    return new Response(await response.arrayBuffer(), response);
+  } catch {
+    return undefined;
+  }
 }
 
 function fetchInputUrl(input: Parameters<typeof fetch>[0]): string | undefined {

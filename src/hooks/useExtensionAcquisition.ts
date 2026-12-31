@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 
 import {
   createExtensionAcquisitionClient,
@@ -43,10 +43,6 @@ export interface ExtensionAcquisitionControllerOptions {
   pollIntervalMs?: number;
   pollDelay?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
   now?: () => string;
-}
-
-export interface UseExtensionAcquisitionOptions extends ExtensionAcquisitionControllerOptions {
-  autoLoadCapabilities?: boolean;
 }
 
 export interface ExtensionAcquisitionController {
@@ -121,33 +117,9 @@ export function createExtensionAcquisitionController(
   return new ExtensionAcquisitionControllerImpl(initialOptions);
 }
 
-export function useExtensionAcquisition(options: UseExtensionAcquisitionOptions): UseExtensionAcquisitionResult {
-  const controllerRef = useRef<ExtensionAcquisitionController | null>(null);
-  if (!controllerRef.current) controllerRef.current = createExtensionAcquisitionController(options);
-  const controller = controllerRef.current;
-  controller.updateOptions(options);
-
+/** Subscribes a view to a controller it does not own. */
+export function useExtensionAcquisition(controller: ExtensionAcquisitionController): UseExtensionAcquisitionResult {
   const state = useSyncExternalStore(controller.subscribe, controller.getState, controller.getState);
-
-  useEffect(() => {
-    controller.activate();
-    return () => controller.dispose();
-  }, [controller]);
-
-  useEffect(() => {
-    controller.syncSettings(options.settings);
-  }, [
-    controller,
-    options.settings.artifactProviderId,
-    options.settings.crxsosoDisclosureVersionAccepted,
-  ]);
-
-  useEffect(() => {
-    // Search and the chosen package channel are settings contracts, not a
-    // background availability probe. Callers may explicitly opt in when they
-    // need the diagnostic descriptors.
-    if (options.autoLoadCapabilities === true) void controller.refreshCapabilities();
-  }, [controller, options.autoLoadCapabilities]);
 
   return useMemo(() => ({
     state,
@@ -230,7 +202,8 @@ class ExtensionAcquisitionControllerImpl implements ExtensionAcquisitionControll
     abortRequest(this.capabilitiesController);
     abortRequest(this.discoveryController);
     abortRequest(this.catalogDetailController);
-    abortRequest(this.sessionController);
+    // The server may already be committing; confirmNow still has to reload the library afterwards.
+    if (this.state.session.operation !== "confirming") abortRequest(this.sessionController);
     abortRequest(this.updateProviderController);
     abortRequest(this.settingsController);
     this.capabilitiesController = undefined;
@@ -522,7 +495,13 @@ class ExtensionAcquisitionControllerImpl implements ExtensionAcquisitionControll
       return cancelled;
     } catch (error) {
       if (controller.signal.aborted || !this.isCurrentSession(sequence, controller)) return undefined;
-      this.dispatch({ type: "session-failed", sequence, error: acquisitionFailure(error) });
+      const failure = acquisitionFailure(error);
+      const ended = endedSessionView(view, failure, "cancelled");
+      if (ended) {
+        await this.endSession(sequence, ended);
+        return ended;
+      }
+      this.dispatch({ type: "session-failed", sequence, error: failure });
       return undefined;
     }
   };
@@ -719,8 +698,17 @@ class ExtensionAcquisitionControllerImpl implements ExtensionAcquisitionControll
       }
     } catch (error) {
       if (controller.signal.aborted || !this.isCurrentSession(sequence, controller)) return;
-      this.dispatch({ type: "session-failed", sequence, error: acquisitionFailure(error) });
+      const failure = acquisitionFailure(error);
+      const ended = this.state.session.view && endedSessionView(this.state.session.view, failure, "expired");
+      if (ended) await this.endSession(sequence, ended);
+      else this.dispatch({ type: "session-failed", sequence, error: failure });
     }
+  }
+
+  private async endSession(sequence: number, view: ExtensionAcquisitionSessionView): Promise<void> {
+    this.dispatch({ type: "session-view-received", sequence, view });
+    // Its commit may have landed without this client hearing about it, so the library decides.
+    await this.options.reloadState().catch(() => undefined);
   }
 
   private async confirmNow(
@@ -740,7 +728,10 @@ class ExtensionAcquisitionControllerImpl implements ExtensionAcquisitionControll
     this.dispatch({ type: "session-confirm-requested", sequence });
     try {
       const result = await client.confirmSession(view.sessionId, request, controller.signal);
-      if (!this.isCurrentSession(sequence, controller)) return undefined;
+      if (!this.isCurrentSession(sequence, controller)) {
+        await reloadState().catch(() => undefined);
+        return undefined;
+      }
       this.dispatch({ type: "session-confirmed", sequence, result });
       try {
         await reloadState();
@@ -754,8 +745,27 @@ class ExtensionAcquisitionControllerImpl implements ExtensionAcquisitionControll
       }
       return result;
     } catch (error) {
-      if (controller.signal.aborted || !this.isCurrentSession(sequence, controller)) return undefined;
-      this.dispatch({ type: "session-failed", sequence, error: acquisitionFailure(error) });
+      if (controller.signal.aborted || !this.isCurrentSession(sequence, controller)) {
+        // The outcome of a request that was already sent is unknown here, so the library decides.
+        await reloadState().catch(() => undefined);
+        return undefined;
+      }
+      const failure = acquisitionFailure(error);
+      const ended = endedSessionView(view, failure, "expired");
+      if (ended) {
+        await this.endSession(sequence, ended);
+        return undefined;
+      }
+      if (failure.code === "ACQUISITION_PERMISSION_INCREASE") {
+        // The installed row changed since the report was built; the refreshed report carries the
+        // permissions the user is now asked to approve.
+        const refreshed = await client.getSession(view.sessionId, controller.signal).catch(() => undefined);
+        if (!this.isCurrentSession(sequence, controller)) return undefined;
+        if (refreshed) this.dispatch({ type: "session-view-received", sequence, view: refreshed });
+      }
+      this.dispatch({ type: "session-failed", sequence, error: failure });
+      // Without an API error code the response was lost, not refused, and the commit may have landed.
+      if (!failure.code) await reloadState().catch(() => undefined);
       return undefined;
     }
   }
@@ -986,6 +996,29 @@ function automaticSessionConfirmation(
   return request.purpose === "install" && view.purpose === "install" && conflicts.length === 0
     ? { disposition: "create" }
     : undefined;
+}
+
+/**
+ * The cached view is only the server's last answer. Once the server refuses to go on with the session, the
+ * view has to be terminal too: left as `ready` it could not be confirmed, cancelled or replaced any more.
+ */
+function endedSessionView(
+  view: ExtensionAcquisitionSessionView,
+  { code, message }: ExtensionAcquisitionFailure,
+  goneStatus: "cancelled" | "expired",
+): ExtensionAcquisitionSessionView | undefined {
+  switch (code) {
+    case "ACQUISITION_SESSION_NOT_FOUND":
+    case "ACQUISITION_EXPIRED":
+      return { ...view, status: goneStatus, error: goneStatus === "expired" ? { code, message } : undefined };
+    case "ACQUISITION_SESSION_CONSUMED":
+      return { ...view, status: "consumed", error: undefined };
+    case "ACQUISITION_RECONCILIATION_REQUIRED":
+      // Only the next start can settle this commit, so there is nothing left to wait for here.
+      return { ...view, status: "rejected", error: { code, message } };
+    default:
+      return undefined;
+  }
 }
 
 function acquisitionFailure(error: unknown): ExtensionAcquisitionFailure {

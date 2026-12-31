@@ -8,7 +8,7 @@ CBPanel is a local Web + Desktop management shell for [CloakBrowser](https://git
 
 ## Compatibility Note
 
-The development and CI toolchain requires Node.js 26 or newer (with npm 11 or newer) and Rust 1.90.0 or newer for the Tauri desktop shell. Only the Windows portable build has been tested. Other artifacts are provided as-is and are not guaranteed to work.
+The development and CI toolchain requires Node.js 26 or newer (with npm 11 or newer) and Rust 1.94.0 or newer for the Tauri desktop shell. Only the Windows portable build has been tested. Other artifacts are provided as-is and are not guaranteed to work.
 
 ## Quick Start
 
@@ -25,6 +25,14 @@ The development server runs at:
 http://127.0.0.1:4173
 ```
 
+Only one server can use a data directory at a time; a second start on the same one exits with a message.
+
+The server listens on `127.0.0.1` and answers requests only from its own page and from programs that are not browsers. `localhost` and IP addresses are accepted on any port, for example through an SSH tunnel. To open the panel under another host name, such as a reverse proxy's, list it in `CBPANEL_ALLOWED_HOSTS` (comma-separated, without ports). There is no login in web mode, so protect such an address yourself.
+
+```bash
+CBPANEL_ALLOWED_HOSTS=panel.example.com npm run dev
+```
+
 Useful checks:
 
 ```bash
@@ -32,6 +40,8 @@ npm run typecheck
 npm test
 npm run build
 ```
+
+On macOS, run the tests with `TMPDIR=/private/tmp npm test`: the default temp directory is behind a symbolic link, which the data directory checks refuse.
 
 Desktop commands:
 

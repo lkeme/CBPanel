@@ -2,6 +2,9 @@ import { randomUUID } from "node:crypto";
 
 export type DataMutationKind = "app-backup" | "environment-package" | "extension-cache-commit";
 
+/** Why no new operation may start: the process is exiting, or a failed restore needs a restart to recover. */
+export type DataMutationClosedReason = "shutdown" | "recovery";
+
 export interface DataMutationLease {
   readonly id: string;
   readonly kind: DataMutationKind;
@@ -29,11 +32,16 @@ export class DataMutationCoordinatorError extends Error {
 export class DataMutationCoordinator {
   private exclusive?: { id: string; kind: Exclude<DataMutationKind, "extension-cache-commit"> };
 
+  private closed?: DataMutationClosedReason;
+
+  private idleWaiters: Array<() => void> = [];
+
   private readonly extensionLeases = new Set<string>();
 
   private readonly extensionTails = new Map<string, Promise<void>>();
 
   enter(kind: DataMutationKind): DataMutationLease {
+    if (this.closed) throw closedError(this.closed);
     if (kind === "extension-cache-commit") {
       if (this.exclusive) throw busyError(this.exclusive.kind);
     } else if (this.exclusive || this.extensionLeases.size > 0) {
@@ -63,6 +71,7 @@ export class DataMutationCoordinator {
       } else if (this.exclusive?.id === id) {
         this.exclusive = undefined;
       }
+      this.notifyIdle();
     };
 
     return {
@@ -90,6 +99,7 @@ export class DataMutationCoordinator {
            if (releaseRequested && !released) {
              released = true;
              this.extensionLeases.delete(id);
+             this.notifyIdle();
            }
          }
       },
@@ -97,8 +107,39 @@ export class DataMutationCoordinator {
     };
   }
 
+  /** Refuses every later `enter()`. Operations that already hold a lease run to their end. */
+  close(reason: DataMutationClosedReason): void {
+    // A restore can fail while the process is already shutting down; the need to recover is the stricter one.
+    if (this.closed !== "recovery") this.closed = reason;
+  }
+
+  closedReason(): DataMutationClosedReason | undefined {
+    return this.closed;
+  }
+
+  /** Resolves true once nothing holds a lease, or false when that takes longer than `timeoutMs`. */
+  async waitForIdle(timeoutMs: number): Promise<boolean> {
+    if (!this.activeReason()) return true;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        new Promise<boolean>((resolve) => this.idleWaiters.push(() => resolve(true))),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   activeReason(): DataMutationKind | undefined {
     return this.exclusive?.kind ?? (this.extensionLeases.size > 0 ? "extension-cache-commit" : undefined);
+  }
+
+  private notifyIdle(): void {
+    if (this.activeReason()) return;
+    for (const resolve of this.idleWaiters.splice(0)) resolve();
   }
 
   private async acquireExtensionKeys(keys: readonly string[]): Promise<() => void> {
@@ -144,6 +185,12 @@ function normalizeExtensionIds(values: readonly string[]): string[] {
     throw new TypeError("Extension mutation keys must be non-empty bounded strings.");
   }
   return ids;
+}
+
+function closedError(reason: DataMutationClosedReason): DataMutationCoordinatorError {
+  return new DataMutationCoordinatorError(reason === "shutdown"
+    ? "Cannot start a data operation while CBPanel is shutting down."
+    : "Cannot start a data operation until CBPanel is restarted to recover an interrupted restore.");
 }
 
 function busyError(kind: DataMutationKind): DataMutationCoordinatorError {

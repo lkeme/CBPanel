@@ -24,6 +24,7 @@ import {
   browserCoreOperationActive,
   isBrowserCoreBusy,
 } from "../browser-core/BrowserCoreStatusPanels";
+import { DraftInput } from "../ui/DraftInput";
 import { Field, InfoTip, Segmented, ToggleField } from "../ui/form-controls";
 import { CopyableValueRow, KeyValueList } from "../ui/KeyValueList";
 import { StatusPill } from "../ui/StatusPill";
@@ -181,6 +182,9 @@ export function BrowserCoreSettingsPanel({
   // leave.
   const officialLicense = binaryInfo?.core?.officialLicense;
   const licenseBlocked = official && !officialLicenseUsable({ displayIsActive, license, licenseIssue, officialLicense });
+  // Checking is how a rejected key is asked about again, so the rejection itself must not disable it: the
+  // key may have been renewed since. An absent key still does.
+  const licenseCheckBlocked = licenseBlocked && !officialLicenseRejected({ displayIsActive, license, officialLicense });
   // A key that is merely unvalidated is not a rejected one. Hiding the target-version query in that state
   // hid it for every install that had not run yet — which is precisely when the number is useful — so it
   // is gated on the key being absent or rejected instead.
@@ -445,7 +449,7 @@ export function BrowserCoreSettingsPanel({
             <Download size={16} aria-hidden="true" />
             {t("actions.install")}
           </button>}
-          {onlineCheckSupported && <button className="command" data-core-action="true" disabled={downloadActionBusy || licenseBlocked || (display === "private" && (!binaryInfo?.core?.privateTokenConfigured || !binary.privateRepositoryUrl.trim()))} onClick={() => void runCoreAction(() => checkBrowserCoreUpdate({ targetChannel: display })).catch(() => undefined)} type="button">
+          {onlineCheckSupported && <button className="command" data-core-action="true" disabled={downloadActionBusy || licenseCheckBlocked || (display === "private" && (!binaryInfo?.core?.privateTokenConfigured || !binary.privateRepositoryUrl.trim()))} onClick={() => void runCoreAction(() => checkBrowserCoreUpdate({ targetChannel: display })).catch(() => undefined)} type="button">
             <Activity size={16} aria-hidden="true" />
             {t("actions.checkUpdate")}
           </button>}
@@ -508,9 +512,9 @@ export function BrowserCoreSettingsPanel({
           </Field>
           {binary.cacheDirMode === "custom" && <>
             <div className={`inline-file-row browser-core-cache-picker${isTauri() ? "" : " no-picker"}`}>
-              <input aria-label={t("browserCore.customCacheDir")} readOnly={isTauri()} disabled={operationBusy || directoryPicking}
+              <DraftInput aria-label={t("browserCore.customCacheDir")} readOnly={isTauri()} disabled={operationBusy || directoryPicking}
                 value={binary.customCacheDir}
-                onChange={(event) => saveBinary({ customCacheDir: event.target.value })}
+                onCommit={(customCacheDir) => saveBinary({ customCacheDir })}
                 placeholder={t(isTauri() ? "browserCore.cacheDirectoryEmpty" : "browserCore.customCacheDirPlaceholder")}
               />
               {isTauri() && <button className="command subtle" disabled={operationBusy || directoryPicking} onClick={() => void pickCacheDirectory()} type="button">{t("browserCore.chooseCacheDirectory")}</button>}
@@ -546,6 +550,7 @@ export function BrowserCoreSettingsPanel({
               : <BrowserCoreLicenseIndicator
                 license={displayIsActive ? license : { configured: Boolean(officialLicense?.configured), active: Boolean(officialLicense?.configured), valid: officialLicense?.valid, plan: officialLicense?.plan }}
                 saving={licenseSaving}
+                suspended={!displayIsActive}
                 installed={displayInstalled}
                 source={licenseEnv ? envSourceText(licenseEnv.source, t) : undefined}
                 t={t} />}
@@ -619,13 +624,13 @@ export function BrowserCoreSettingsPanel({
           />
           {binary.customBinaryPathEnabled && (
             <div className={`inline-file-row browser-core-cache-picker${isTauri() ? "" : " no-picker"}`}>
-              <input
+              <DraftInput
                 aria-label={t("browserCore.customBinaryPath")}
                 disabled={actionBusy}
                 readOnly={isTauri()}
                 placeholder={t(isTauri() ? "browserCore.customBinaryPlaceholder" : "browserCore.customBinaryPlaceholderWeb")}
                 value={binary.customBinaryPath}
-                onChange={(event) => saveBinary({ customBinaryPath: event.target.value })}
+                onCommit={(customBinaryPath) => saveBinary({ customBinaryPath })}
               />
               {isTauri() && (
                 <button className="command subtle" disabled={actionBusy || directoryPicking} onClick={() => void pickCustomBinary()} type="button">
@@ -1015,6 +1020,16 @@ export function officialLicenseUsable(input: {
   const official = input.officialLicense;
   if (!official?.configured) return false;
   return official.valid !== false;
+}
+
+export function officialLicenseRejected(input: {
+  displayIsActive: boolean;
+  license?: BrowserCoreLicenseState;
+  officialLicense?: BrowserCoreOfficialLicenseState;
+}): boolean {
+  return input.displayIsActive
+    ? Boolean(input.license?.active) && input.license?.valid === false
+    : Boolean(input.officialLicense?.configured) && input.officialLicense?.valid === false;
 }
 
 function coreSourceDraftFromBinary(binary: BinarySettings): CoreSourceDraft {

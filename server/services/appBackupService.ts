@@ -18,14 +18,17 @@ import { createId, type BrowserProfile, normalizeProfile, nowIso } from "../../s
 import type { PanelRepository } from "../storage/types";
 import {
   type ArchiveEntry,
-  directoryArchiveEntries,
+  MAX_ARCHIVE_DATA_BYTES,
+  MAX_ARCHIVE_MANIFEST_BYTES,
+  USER_ARCHIVE_LIMITS,
+  extensionArchiveEntries,
   extractZipArchive,
   jsonArchiveEntry,
   pathExists,
   readJsonArchiveFile,
-  replaceDirectory,
   writeZipArchive,
 } from "./archiveUtils";
+import { browserDataArchiveEntries } from "./browserDataArchive";
 import {
   DataMutationCoordinator,
   type DataMutationLease,
@@ -35,8 +38,19 @@ import {
 } from "./crx3Verifier";
 import {
   preflightExtensionPackage,
+  type ExtensionPackageFields,
 } from "./extensionPackagePreflight";
+import { extensionCommitJournalDir } from "./extensionAcquisitionCommitJournal";
 import { validateTransferredExtensionArtifact } from "./extensionArtifactTransferVerifier";
+import {
+  type ManagedDirectoryName,
+  type RestoreRecoveryOutcome,
+  RestoreTransaction,
+  createWorkDirectory,
+  defaultDataWorkDir,
+  listLegacyLeftovers,
+  listWorkDirectories,
+} from "./restoreWorkspace";
 import { toPortableExtension } from "../../src/shared/extensionAcquisition";
 
 type AppBackupServiceOptions = {
@@ -45,6 +59,8 @@ type AppBackupServiceOptions = {
   extensionCacheDir: string;
   extensionRuntimeDir?: string;
   extensionArtifactDir?: string;
+  /** Holds unpacked backups and the restore journal; must share a volume with the managed directories. */
+  workDir?: string;
   activeEnvironmentIds: () => Set<string>;
   /** Runs synchronously after a restore/rollback commits settings so in-flight derived work can abort. */
   settingsChanged?: (settings: AppBackupData["settings"]) => void;
@@ -65,17 +81,8 @@ type RestoreRequest = {
 
 type PreparedRestore = {
   data: AppBackupData;
-  stagingDir: string;
   counts: AppBackupCounts;
   warnings: string[];
-};
-
-type RollbackSnapshot = {
-  data: AppBackupData;
-  directory: string;
-  browserDataExisted: boolean;
-  extensionCacheExisted: boolean;
-  extensionArtifactExisted: boolean;
 };
 
 const MANIFEST_ENTRY = "manifest.json";
@@ -88,6 +95,8 @@ export class AppBackupService {
 
   private readonly extensionArtifactDir: string;
 
+  private readonly workRoot: string;
+
   private readonly verifyStoreCrxFile: typeof verifyChromeWebStoreCrx3File;
 
   private readonly preflightPackage: typeof preflightExtensionPackage;
@@ -96,6 +105,7 @@ export class AppBackupService {
     this.mutationCoordinator = options.mutationCoordinator ?? new DataMutationCoordinator();
     this.extensionArtifactDir = options.extensionArtifactDir
       ?? path.join(path.dirname(path.resolve(options.extensionCacheDir)), "extension-artifacts");
+    this.workRoot = options.workDir ?? defaultDataWorkDir(options.browserDataDir);
     this.verifyStoreCrxFile = options.verifyStoreCrxFileForTesting ?? verifyChromeWebStoreCrx3File;
     this.preflightPackage = options.preflightPackageForTesting ?? preflightExtensionPackage;
   }
@@ -124,7 +134,7 @@ export class AppBackupService {
   }
 
   /**
-   * Whether a restore may already have written into the managed directories. `restoreFilesystem` replaces
+   * Whether a restore may already have written into the managed directories. `publishFiles` replaces
    * `browser-data` wholesale before `restoreFullBackupData` commits the rows, so between those two steps
    * every directory the restore laid down matches the browser-data prune's definition of an orphan — a
    * prune running then deletes exactly the data being restored. The prune route reads this to refuse.
@@ -174,53 +184,108 @@ export class AppBackupService {
 
   private async restoreFromBackupInternal(request: RestoreRequest, operationId?: string): Promise<AppBackupOperationResult> {
     this.assertNoActiveEnvironment("Stop running environments before restoring a full backup.");
+    const { pending } = await listWorkDirectories(this.workRoot);
+    if (pending.length > 0) throw recoveryRequired(pending[0]!);
     const inputPath = path.resolve(request.inputPath);
-    const prepared = await this.prepareRestore(inputPath, operationId);
-    let rollback: RollbackSnapshot | undefined;
+    const workDir = await createWorkDirectory(this.workRoot, "restore-");
     let rollbackFailed = false;
     try {
+      const prepared = await this.prepareRestore(inputPath, RestoreTransaction.stagingDir(workDir), operationId);
       const publish = async () => {
-        const snapshot = await this.createRollbackSnapshot(operationId);
-        rollback = snapshot;
-        let publicationStarted = false;
+        this.setProgress(operationId, "snapshot-current", 0, 1, "Snapshotting current app data for rollback.");
+        const transaction = await RestoreTransaction.begin(
+          workDir,
+          this.managedDirectories(),
+          prepared.data,
+          (targetPath) => this.options.repository.writeSnapshot(targetPath),
+        );
         try {
-          // Preparation and rollback snapshotting are both asynchronous. Re-read the runtime hold at the
-          // publication boundary so a browser that appeared in that interval cannot have its files replaced.
+          // Preparation and snapshotting are both asynchronous. Re-read the runtime hold at the publication
+          // boundary so a browser that appeared in that interval cannot have its files replaced.
           this.assertNoActiveEnvironment("Stop running environments before restoring a full backup.");
-          publicationStarted = true;
-          await this.restoreFilesystem(prepared, operationId);
+          await this.publishFiles(transaction, operationId);
           this.setProgress(operationId, "restoring-database", 0, prepared.data.environments.length, "Replacing app data.");
           await this.options.repository.restoreFullBackupData(prepared.data);
           this.options.settingsChanged?.(prepared.data.settings);
-          this.setProgress(operationId, "finalizing", prepared.data.environments.length, prepared.data.environments.length, "Full backup restored.");
-          return {
-            inputPath,
-            counts: prepared.counts,
-            warnings: prepared.warnings,
-          };
+          await transaction.end();
         } catch (error) {
-          // The boundary recheck can fail before a single managed path was touched. Rolling back in that case
-          // is itself a destructive publication under the browser that just appeared.
-          if (publicationStarted) {
-            try {
-              await this.rollbackRestore(snapshot);
-            } catch {
-              rollbackFailed = true;
-            }
-          }
-          if (rollbackFailed) {
-            throw backupInvalid("Full backup restore needs recovery from its preserved rollback snapshot.");
+          try {
+            await this.rollbackRestore(transaction);
+          } catch (rollbackError) {
+            rollbackFailed = true;
+            // Anything written on top of the half-restored state would be lost to the recovery.
+            this.mutationCoordinator.close("recovery");
+            throw recoveryRequired(workDir, new AggregateError([error, rollbackError]));
           }
           throw error;
         }
+        this.setProgress(operationId, "finalizing", prepared.data.environments.length, prepared.data.environments.length, "Full backup restored.");
+        return {
+          inputPath,
+          counts: prepared.counts,
+          warnings: prepared.warnings,
+        };
       };
       return await (this.options.runSettingsMutation ? this.options.runSettingsMutation(publish) : publish());
     } finally {
-      await Promise.all([
-        fs.rm(prepared.stagingDir, { recursive: true, force: true }).catch(() => undefined),
-        ...(!rollback || rollbackFailed ? [] : [fs.rm(rollback.directory, { recursive: true, force: true }).catch(() => undefined)]),
-      ]);
+      if (!rollbackFailed) await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  /**
+   * Finishes or undoes a restore that a crash, a kill or a power loss interrupted. Must run before anything
+   * reads the database: until then its rows and the managed directories may describe different data.
+   * `cleanup` removes what earlier runs left behind and never rejects.
+   */
+  async recoverInterruptedRestore(): Promise<{ outcome?: RestoreRecoveryOutcome; cleanup: Promise<void> }> {
+    const { pending } = await listWorkDirectories(this.workRoot);
+    let outcome: RestoreRecoveryOutcome | undefined;
+    for (const workDir of pending) {
+      try {
+        const transaction = await RestoreTransaction.open(workDir, this.managedDirectories());
+        if (transaction) outcome = await this.recoverTransaction(transaction);
+      } catch (error) {
+        throw recoveryRequired(workDir, error);
+      }
+    }
+    // Listed before the server accepts requests, so a restore started meanwhile is never among them.
+    const { stale } = await listWorkDirectories(this.workRoot);
+    const leftovers = [...stale, ...await listLegacyLeftovers(path.dirname(path.resolve(this.options.browserDataDir)), os.tmpdir())];
+    const cleanup = (async () => {
+      for (const directory of leftovers) {
+        await fs.rm(directory, { recursive: true, force: true }).catch(() => undefined);
+      }
+    })();
+    return { outcome, cleanup };
+  }
+
+  private async recoverTransaction(transaction: RestoreTransaction): Promise<RestoreRecoveryOutcome> {
+    if (transaction.phase === "files-published") {
+      try {
+        // The rows may or may not have been committed. Writing the same ones again settles it either way.
+        const data = await transaction.readRestoredData();
+        await this.options.repository.restoreFullBackupData({
+          ...data,
+          extensions: data.extensions.map((extension) => this.rebaseRestoredExtension(extension)),
+        });
+        await transaction.end();
+        return "completed";
+      } catch {
+        // The previous state is still complete on disk; fall back to it.
+      }
+    }
+    await this.rollbackRestore(transaction);
+    return "rolled-back";
+  }
+
+  /** The data directory may have moved since the rows were prepared, and every path in them lies inside it. */
+  private rebaseRestoredExtension(extension: ExtensionEntity): ExtensionEntity {
+    const artifactPath = path.join(this.extensionArtifactDir, extension.id, "current.crx");
+    return {
+      ...extension,
+      ...(extension.localPath ? { localPath: path.join(this.options.extensionCacheDir, extension.id) } : {}),
+      ...(extension.provenance?.artifact.retained ? { sourceUrl: artifactPath, artifactArchivePath: artifactPath } : {}),
+    };
   }
 
   private async runExport(operationId: string, request: ExportRequest, lease: DataMutationLease): Promise<void> {
@@ -254,8 +319,9 @@ export class AppBackupService {
   }> {
     const warnings: string[] = [];
     const entries: ArchiveEntry[] = [];
-    const browserDataEntries = await this.browserDataEntries(data, warnings);
+    // Before the browser data, so that files left out are not hidden behind environments that never ran.
     const extensionEntries = await this.extensionEntries(data.extensions, warnings);
+    const browserDataEntries = await this.browserDataEntries(data, warnings);
     const artifactEntries = await this.retainedArtifactEntries(data);
     const manifest: AppBackupManifest = {
       kind: APP_BACKUP_KIND,
@@ -267,11 +333,14 @@ export class AppBackupService {
       counts: backupCounts(data, browserDataEntries.count, extensionEntries.count),
     };
 
-    entries.push(jsonArchiveEntry(MANIFEST_ENTRY, manifest));
-    entries.push(jsonArchiveEntry(DATA_ENTRY, portableBackupData(data)));
-    entries.push(...browserDataEntries.entries);
-    entries.push(...extensionEntries.entries);
-    entries.push(...artifactEntries);
+    const portableData = portableBackupData(data);
+    // Decoded the way a restore will, so data that a restore would reject fails here instead.
+    validateManifestData(manifest, parseBackupData(structuredClone(portableData)));
+    entries.push(jsonArchiveEntry(MANIFEST_ENTRY, manifest, MAX_ARCHIVE_MANIFEST_BYTES));
+    entries.push(jsonArchiveEntry(DATA_ENTRY, portableData, MAX_ARCHIVE_DATA_BYTES));
+    for (const list of [browserDataEntries.entries, extensionEntries.entries, artifactEntries]) {
+      for (const entry of list) entries.push(entry);
+    }
     this.setProgress(operationId, "collecting", entries.length, entries.length, "Collected full backup entries.");
     return { entries, manifest, warnings };
   }
@@ -285,8 +354,9 @@ export class AppBackupService {
         warnings.push(`Browser data not found for ${environment.name}.`);
         continue;
       }
-      count += 1;
-      entries.push(...await directoryArchiveEntries(directory, `browser-data/${environment.id}`));
+      const files = await browserDataArchiveEntries(directory, `browser-data/${environment.id}`);
+      if (files.length > 0) count += 1;
+      for (const file of files) entries.push(file);
     }
     return { count, entries };
   }
@@ -302,7 +372,7 @@ export class AppBackupService {
         continue;
       }
       count += 1;
-      entries.push(...await directoryArchiveEntries(directory, `extensions/${extension.id}`));
+      for (const file of await extensionArchiveEntries(directory, extension, warnings)) entries.push(file);
     }
     return { count, entries };
   }
@@ -342,42 +412,38 @@ export class AppBackupService {
     return entries;
   }
 
-  private async prepareRestore(inputPath: string, operationId?: string): Promise<PreparedRestore> {
+  private async prepareRestore(inputPath: string, stagingDir: string, operationId?: string): Promise<PreparedRestore> {
     this.setProgress(operationId, "extracting", 0, 1, "Extracting full backup.");
-    const stagingDir = await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-backup-restore-"));
-    try {
-      await extractZipArchive(inputPath, stagingDir, "App backup contains an unsafe path.");
-      const manifest = parseManifest(await readJsonArchiveFile(path.join(stagingDir, MANIFEST_ENTRY), 1 * 1024 * 1024));
-      const decodedData = parseBackupData(await readJsonArchiveFile(path.join(stagingDir, DATA_ENTRY), 16 * 1024 * 1024));
-      validateManifestData(manifest, decodedData);
-      const data = normalizeRestoredBackupData(decodedData);
-      const browserDataCount = await countExistingDirectories(data.environments.map((environment) => path.join(stagingDir, "browser-data", environment.id)));
-      const extensionFileCount = await countExistingDirectories(data.extensions.map((extension) => path.join(stagingDir, "extensions", extension.id)));
-      const warnings: string[] = [];
-      if (manifest.counts.browserData > browserDataCount) {
-        warnings.push("Backup metadata references browser data missing from the archive.");
-      }
-      if (manifest.counts.runtimeExtensions > extensionFileCount) {
-        warnings.push("Backup metadata references extension files missing from the archive.");
-      }
-      await validateStagedRetainedArtifacts(
-        data,
-        stagingDir,
-        this.verifyStoreCrxFile,
-        this.preflightPackage,
-      );
-      const restoredData = await this.materializeRestoredExtensionPaths(data, stagingDir, warnings);
-      this.setProgress(operationId, "validating", restoredData.environments.length, restoredData.environments.length, "Validated full backup.");
-      return {
-        data: restoredData,
-        stagingDir,
-        counts: backupCounts(restoredData, browserDataCount, extensionFileCount),
-        warnings,
-      };
-    } catch (error) {
-      await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
-      throw error;
+    await extractZipArchive(inputPath, stagingDir, "App backup contains an unsafe path.", {
+      limits: USER_ARCHIVE_LIMITS,
+      onProgress: (current, total) => this.setProgress(operationId, "extracting", current, total, "Extracting full backup."),
+    });
+    const manifest = parseManifest(await readJsonArchiveFile(path.join(stagingDir, MANIFEST_ENTRY), MAX_ARCHIVE_MANIFEST_BYTES));
+    const decodedData = parseBackupData(await readJsonArchiveFile(path.join(stagingDir, DATA_ENTRY), MAX_ARCHIVE_DATA_BYTES));
+    validateManifestData(manifest, decodedData);
+    const data = normalizeRestoredBackupData(decodedData);
+    const browserDataCount = await countExistingDirectories(data.environments.map((environment) => path.join(stagingDir, "browser-data", environment.id)));
+    const extensionFileCount = await countExistingDirectories(data.extensions.map((extension) => path.join(stagingDir, "extensions", extension.id)));
+    const warnings: string[] = [];
+    if (manifest.counts.browserData > browserDataCount) {
+      warnings.push("Backup metadata references browser data missing from the archive.");
     }
+    if (manifest.counts.runtimeExtensions > extensionFileCount) {
+      warnings.push("Backup metadata references extension files missing from the archive.");
+    }
+    const verifiedData = await validateStagedRetainedArtifacts(
+      data,
+      stagingDir,
+      this.verifyStoreCrxFile,
+      this.preflightPackage,
+    );
+    const restoredData = await this.materializeRestoredExtensionPaths(verifiedData, stagingDir, warnings);
+    this.setProgress(operationId, "validating", restoredData.environments.length, restoredData.environments.length, "Validated full backup.");
+    return {
+      data: restoredData,
+      counts: backupCounts(restoredData, browserDataCount, extensionFileCount),
+      warnings,
+    };
   }
 
   private async materializeRestoredExtensionPaths(data: AppBackupData, stagingDir: string, warnings: string[]): Promise<AppBackupData> {
@@ -460,50 +526,42 @@ export class AppBackupService {
     };
   }
 
-  private async createRollbackSnapshot(operationId?: string): Promise<RollbackSnapshot> {
-    this.setProgress(operationId, "snapshot-current", 0, 1, "Snapshotting current app data for rollback.");
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-backup-rollback-"));
-    const browserDataExisted = await pathExists(this.options.browserDataDir);
-    const extensionCacheExisted = await pathExists(this.options.extensionCacheDir);
-    const extensionArtifactExisted = await pathExists(this.extensionArtifactDir);
-    if (browserDataExisted) await fs.cp(this.options.browserDataDir, path.join(directory, "browser-data"), { recursive: true, force: false });
-    if (extensionCacheExisted) await fs.cp(this.options.extensionCacheDir, path.join(directory, "extensions"), { recursive: true, force: false });
-    if (extensionArtifactExisted) {
-      await fs.cp(this.extensionArtifactDir, path.join(directory, "extension-artifacts"), { recursive: true, force: false });
-    }
+  private managedDirectories(): Record<ManagedDirectoryName, string> {
     return {
-      data: await this.options.repository.exportFullBackupData(),
-      directory,
-      browserDataExisted,
-      extensionCacheExisted,
-      extensionArtifactExisted,
+      "browser-data": this.options.browserDataDir,
+      extensions: this.options.extensionCacheDir,
+      "extension-artifacts": this.extensionArtifactDir,
+      "extension-acquisition-journal": extensionCommitJournalDir(this.options.extensionCacheDir),
     };
   }
 
-  private async restoreFilesystem(prepared: PreparedRestore, operationId?: string): Promise<void> {
+  private async publishFiles(transaction: RestoreTransaction, operationId?: string): Promise<void> {
     this.setProgress(operationId, "restoring-files", 0, 3, "Replacing browser data.");
-    await replaceManagedDirectory(path.join(prepared.stagingDir, "browser-data"), this.options.browserDataDir);
+    await transaction.publishDirectory("browser-data");
     this.setProgress(operationId, "restoring-files", 1, 3, "Replacing extension files.");
-    await replaceManagedDirectory(path.join(prepared.stagingDir, "extensions"), this.options.extensionCacheDir);
+    await transaction.publishDirectory("extensions");
     this.setProgress(operationId, "restoring-files", 2, 3, "Replacing retained extension artifacts.");
-    await replaceManagedDirectory(path.join(prepared.stagingDir, "extension-artifacts"), this.extensionArtifactDir);
+    await transaction.publishDirectory("extension-artifacts");
+    // An unfinished extension commit describes the rows and files that were just replaced.
+    await transaction.clearDirectory("extension-acquisition-journal");
     await fs.rm(
       this.options.extensionRuntimeDir ?? path.join(path.dirname(this.options.extensionCacheDir), "extension-runtimes"),
       { recursive: true, force: true },
     );
+    await transaction.enter("files-published");
     this.setProgress(operationId, "restoring-files", 3, 3, "Runtime files restored.");
   }
 
-  private async rollbackRestore(snapshot: RollbackSnapshot): Promise<void> {
-    await rollbackDirectory(path.join(snapshot.directory, "browser-data"), this.options.browserDataDir, snapshot.browserDataExisted);
-    await rollbackDirectory(path.join(snapshot.directory, "extensions"), this.options.extensionCacheDir, snapshot.extensionCacheExisted);
-    await rollbackDirectory(
-      path.join(snapshot.directory, "extension-artifacts"),
-      this.extensionArtifactDir,
-      snapshot.extensionArtifactExisted,
-    );
-    await this.options.repository.restoreFullBackupData(snapshot.data);
-    this.options.settingsChanged?.(snapshot.data.settings);
+  private async rollbackRestore(transaction: RestoreTransaction): Promise<void> {
+    // The database is only touched after every directory was published, so before that it needs no undoing.
+    const databaseTouched = transaction.phase !== "publishing";
+    if (databaseTouched) await transaction.enter("rolling-back");
+    await transaction.rollbackDirectories();
+    if (databaseTouched) {
+      await this.options.repository.restoreSnapshot(transaction.previousDatabasePath);
+      this.options.settingsChanged?.(await this.options.repository.getSettings());
+    }
+    await transaction.end();
   }
 
   private assertNoActiveEnvironment(message: string): void {
@@ -685,13 +743,15 @@ async function countExistingDirectories(paths: string[]): Promise<number> {
   return count;
 }
 
+/** Returns the data with every retained extension described by its verified package, not by the archive. */
 async function validateStagedRetainedArtifacts(
   data: AppBackupData,
   stagingDir: string,
   verifyFile: typeof verifyChromeWebStoreCrx3File,
   preflightPackage: typeof preflightExtensionPackage,
-): Promise<void> {
+): Promise<AppBackupData> {
   const extensionById = new Map(data.extensions.map((extension) => [extension.id, extension]));
+  const verifiedFields = new Map<string, ExtensionPackageFields>();
   for (const artifact of data.retainedExtensionArtifacts) {
     const extension = extensionById.get(artifact.extensionId);
     if (!extension?.storeIdentity || !extension.provenance || !extension.manifestKey) {
@@ -710,7 +770,7 @@ async function validateStagedRetainedArtifacts(
     }
     const validationDir = path.join(stagingDir, ".artifact-validation", artifact.extensionId);
     const unpackedRoot = path.join(stagingDir, "extensions", extension.id);
-    await validateTransferredExtensionArtifact({
+    verifiedFields.set(extension.id, await validateTransferredExtensionArtifact({
       extension,
       artifactPath: stagedPath,
       expectedSha256: artifact.sha256,
@@ -718,8 +778,12 @@ async function validateStagedRetainedArtifacts(
       unpackedRoot: await pathExists(unpackedRoot) ? unpackedRoot : undefined,
       verifyFile,
       preflightPackage,
-    });
+    }));
   }
+  return {
+    ...data,
+    extensions: data.extensions.map((extension) => ({ ...extension, ...verifiedFields.get(extension.id) })),
+  };
 }
 
 async function sha256File(filePath: string): Promise<string> {
@@ -744,21 +808,11 @@ function backupInvalid(message: string): Error {
   return Object.assign(new Error(message), { status: 400, code: "APP_BACKUP_SCHEMA_INVALID" });
 }
 
-async function replaceManagedDirectory(source: string, target: string): Promise<void> {
-  if (await pathExists(source)) {
-    await replaceDirectory(source, target);
-  } else {
-    await fs.rm(target, { recursive: true, force: true });
-    await fs.mkdir(target, { recursive: true });
-  }
-}
-
-async function rollbackDirectory(source: string, target: string, existed: boolean): Promise<void> {
-  if (existed) {
-    await replaceDirectory(source, target);
-  } else {
-    await fs.rm(target, { recursive: true, force: true });
-  }
+function recoveryRequired(workDir: string, cause?: unknown): Error {
+  return Object.assign(
+    new Error(`An interrupted full backup restore has to be recovered first; restart CBPanel to retry. The previous data is preserved in ${workDir}.`, { cause }),
+    { status: 409, code: "APP_BACKUP_RECOVERY_REQUIRED" },
+  );
 }
 
 function ensureBackupExtension(filePath: string): string {

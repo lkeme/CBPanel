@@ -622,6 +622,66 @@ test("confirmation requests can only name server-issued eligible candidates and 
   });
 });
 
+test("reuse needs no approval, and an equal version is offered only to adopt a manual copy", () => {
+  const candidate = {
+    extensionId: "extension_existing",
+    name: "Example",
+    version: preflight().package.version,
+    installState: "installed" as const,
+    matchBy: "developer-identity" as const,
+    eligible: true,
+    permissionApproval: { token: "candidate-token", added: ["tabs"] },
+  };
+  const managed = extensionAcquisitionConfirmationChoices(readySession(preflight({ conflicts: [candidate] })));
+  assert.deepEqual(managed.map((choice) => choice.request.disposition), ["reuse"]);
+
+  const report = preflight({ conflicts: [{ ...candidate, adoptsStoreIdentity: true }] });
+  const [reuse, adopt] = extensionAcquisitionConfirmationChoices(readySession(report));
+  assert.deepEqual(buildExtensionAcquisitionConfirmationRequest(reuse, report, false), {
+    disposition: "reuse",
+    targetExtensionId: "extension_existing",
+  });
+  assert.equal(adopt?.adoptsSameVersion, true);
+  assert.equal(buildExtensionAcquisitionConfirmationRequest(adopt, report, false), undefined);
+  assert.deepEqual(buildExtensionAcquisitionConfirmationRequest(adopt, report, true), {
+    disposition: "upgrade",
+    targetExtensionId: "extension_existing",
+    permissionApprovalToken: "candidate-token",
+  });
+});
+
+test("a copy that only claims the store key is never offered for reuse, whatever its version says", () => {
+  for (const version of ["0.0.1", preflight().package.version, "999.0.0"]) {
+    const session = readySession(preflight({
+      conflicts: [{
+        extensionId: "extension_existing",
+        name: "Example",
+        version,
+        installState: "installed",
+        matchBy: "developer-identity",
+        eligible: true,
+        adoptsStoreIdentity: true,
+        unprovenCopy: true,
+      }],
+    }));
+    const choices = extensionAcquisitionConfirmationChoices(session);
+    assert.deepEqual(choices.map((choice) => choice.request), [
+      { disposition: "upgrade", targetExtensionId: "extension_existing" },
+    ]);
+    const html = renderToStaticMarkup(React.createElement(ExtensionAcquisitionSessionPanel, {
+      locale: "en-US",
+      onCancel: () => undefined,
+      onConfirm: () => undefined,
+      onDone: () => undefined,
+      onRetry: () => undefined,
+      operation: "idle",
+      session,
+      t,
+    }));
+    assert.ok(html.includes("extension.acquisition.confirm.replaceUnproven"));
+  }
+});
+
 test("the permission checkbox overrides the full-width text input dimensions", () => {
   const styles = readFileSync(new URL("../../styles.css", import.meta.url), "utf8");
   assert.match(styles, /\.acquisition-permission-approval > input\s*\{[^}]*width:\s*18px;[^}]*height:\s*18px;[^}]*padding:\s*0;/);

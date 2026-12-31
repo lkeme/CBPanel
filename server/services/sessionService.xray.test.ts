@@ -205,6 +205,37 @@ test("an engine that fails to start fails the launch before any browser is spawn
   assert.match(session?.lastError ?? "", /Xray 引擎未安装/);
 });
 
+test("stopping a launch cancels an engine that is still starting", async () => {
+  const record = bridgeStub();
+  let aborted = false;
+  let starting!: () => void;
+  const started = new Promise<void>((resolve) => { starting = resolve; });
+  const service = new RecordingSessionService({
+    browserDataDir: "data/browser-data-test",
+    readBinaryInfo: async () => ({ installed: true, binaryPath: "C:/fake/chrome.exe", version: "test" }),
+    checkNetwork: async () => okCheck(),
+    xray: {
+      ...record.bridge,
+      start: (_profile, _ownerId, _onEvent, signal) => new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => {
+          aborted = true;
+          reject(signal.reason as Error);
+        });
+        starting();
+      }),
+    },
+  });
+  const profile = xrayProfile("xray-stop-while-starting-test");
+  const launching = service.launchProfile(profile);
+  await started;
+  const stopped = await service.stopProfile(profile.id);
+  assert.equal(stopped.status, "stopped");
+  assert.equal(aborted, true);
+  assert.notEqual((await launching).status, "running");
+  assert.equal(service.listSessions().find((item) => item.profileId === profile.id)?.status, "stopped");
+  assert.equal(service.launchedProfiles.length, 0);
+});
+
 test("an exit check that fails after the engine started stops the engine again", async () => {
   const record = bridgeStub();
   const service = new RecordingSessionService({
