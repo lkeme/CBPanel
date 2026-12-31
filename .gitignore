@@ -43,6 +43,8 @@ blob-report/
 # Tauri / release artifacts
 src-tauri/target/
 src-tauri/.tauri/
+src-tauri/gen/schemas/macOS-schema.json
+src-tauri/gen/schemas/linux-schema.json
 src-tauri/tauri.release.sidecar.conf.json
 release/
 
