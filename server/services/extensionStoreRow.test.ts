@@ -566,7 +566,8 @@ function rewriteArchiveData(file: string, change: (data: Pick<AppBackupData, "ex
 }
 
 async function createPanel(t: test.TestContext) {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-store-row-"));
+  // Windows runners can spell TEMP with a short name. Both services need the same canonical root.
+  const directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "cbpanel-store-row-")));
   const repository = new SqlitePanelRepository({ dataDir: directory });
   const settings = normalizeSettings({ extensionAcquisition: { artifactProviderId: "chrome-web-store" } });
   await repository.saveSettings({ extensionAcquisition: settings.extensionAcquisition });

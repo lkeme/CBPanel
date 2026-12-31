@@ -155,7 +155,8 @@ test("batch check streams one JSON line per proxy when the client asks for ndjso
     assert.match(response.headers.get("content-type") ?? "", /application\/x-ndjson/);
     const lines = (await response.text()).trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
     const results = lines.filter((line) => typeof line.id === "string");
-    assert.deepEqual(results.map((line) => line.id), ids);
+    // Concurrent probes stream in completion order. Each requested ID must occur exactly once.
+    assert.deepEqual(results.map((line) => line.id).sort(), [...ids].sort());
     assert.deepEqual(results.map((line) => (line.result as { ok: boolean }).ok), [false, false]);
     assert.deepEqual(lines.at(-1), { done: true });
   } finally {
