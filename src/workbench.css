@@ -387,6 +387,7 @@ select:focus-visible,
 /* The footer reuses the nav row's box model exactly (18px icon, 10px gap, 6px 10px padding), so the
    collapse and settings rows share the trash row's icon centre and label edge instead of drifting. */
 .sidebar-utility {
+  position: relative;
   display: flex;
   align-items: center;
   grid-template-columns: none;
@@ -406,31 +407,24 @@ select:focus-visible,
   stroke-width: 1.8;
 }
 
-.sidebar-utility-icon {
-  position: relative;
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-}
-
-.sidebar-utility-icon > svg {
-  width: 18px;
-  height: 18px;
-  stroke-width: 1.8;
-}
-
+/* In icon-only mode the centre of the dot sits at the 18px gear's top-right corner. */
 .sidebar-utility-dot {
   position: absolute;
-  top: -2px;
-  right: -3px;
-  width: 8px;
-  height: 8px;
+  transform: translate(9px, -9px);
+  width: 6px;
+  height: 6px;
   background: var(--warning);
-  border: 2px solid var(--rail);
   border-radius: 50%;
-  box-sizing: content-box;
   pointer-events: none;
+}
+
+@media (width > 900px) {
+  .sidebar:not(.collapsed) .sidebar-utility-dot {
+    position: static;
+    flex: none;
+    margin-inline-start: -3px;
+    transform: none;
+  }
 }
 
 .sidebar.collapsed .sidebar-nav,
@@ -446,8 +440,7 @@ select:focus-visible,
   padding: 0;
 }
 
-.sidebar.collapsed .sidebar-utility > svg,
-.sidebar.collapsed .sidebar-utility-icon > svg {
+.sidebar.collapsed .sidebar-utility > svg {
   justify-self: auto;
 }
 
@@ -1668,7 +1661,7 @@ select:focus-visible,
   .sidebar-create > span:not(.new-profile-icon),
   .sidebar-nav-label,
   .sidebar-button > span,
-  .sidebar-utility > span:not(.sidebar-utility-icon) {
+  .sidebar-utility > span {
     display: none;
   }
 

@@ -3,7 +3,7 @@ import {
   FilePlus2,
   PanelLeftClose,
   PanelLeftOpen,
-  Settings2,
+  Settings,
 } from "lucide-react";
 
 import type { TranslationKey } from "../../i18n";
@@ -165,7 +165,7 @@ export function AppSidebar({
           active={settingsActive}
           badge={updateAvailable}
           hint={updateHint}
-          icon={<Settings2 size={19} aria-hidden="true" />}
+          icon={<Settings size={19} aria-hidden="true" />}
           label={t("nav.settings")}
           onClick={openSettings}
         />
@@ -242,11 +242,9 @@ function SidebarUtilityButton({
           title={accessibleLabel}
           type="button"
         >
-          <span className="sidebar-utility-icon">
-            {icon}
-            {badge && <i className="sidebar-utility-dot" aria-hidden="true" />}
-          </span>
+          {icon}
           <span>{label}</span>
+          {badge && <i className="sidebar-utility-dot" aria-hidden="true" />}
         </button>
       </TooltipTrigger>
       <TooltipContent side="right">

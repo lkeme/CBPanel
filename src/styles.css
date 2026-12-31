@@ -2252,7 +2252,7 @@ button:disabled {
   justify-self: center;
 }
 
-.sidebar-utility span:not(.sidebar-utility-icon) {
+.sidebar-utility > span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2299,7 +2299,7 @@ button:disabled {
 }
 
 .sidebar.collapsed .sidebar-button span,
-.sidebar.collapsed .sidebar-utility span:not(.sidebar-utility-icon) {
+.sidebar.collapsed .sidebar-utility > span {
   display: none;
 }
 

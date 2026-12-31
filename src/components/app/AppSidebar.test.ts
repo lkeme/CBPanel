@@ -46,10 +46,11 @@ test("the settings button carries no dot when no update is known", () => {
   assert.ok(html.includes(`aria-label="${t("nav.settings")}"`));
 });
 
-test("an available update puts a decorative dot on the settings button and names the version", () => {
+test("an available update puts one decorative dot after the settings label and names the version", () => {
   const html = renderSidebar({ updateAvailable: true, updateVersion: "1.0.11" });
+  const hint = t("about.update.available", { version: "1.0.11" });
 
-  assert.ok(html.includes("sidebar-utility-dot"));
-  assert.match(html, /class="sidebar-utility-dot" aria-hidden="true"/);
-  assert.ok(html.includes(t("about.update.available", { version: "1.0.11" })));
+  assert.equal(html.match(/sidebar-utility-dot/g)?.length, 1);
+  assert.ok(html.includes(`<span>${t("nav.settings")}</span><i class="sidebar-utility-dot" aria-hidden="true"`));
+  assert.ok(html.includes(`aria-label="${t("nav.settings")} · ${hint}"`));
 });
