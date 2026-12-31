@@ -45,7 +45,7 @@ export function ProxySubscriptionPanel({
   updateSubscription: (subscription: ProxySubscriptionEntity, patch: Partial<ProxySubscriptionEntity>) => Promise<void>;
 }) {
   const refreshingAll = busy === "subscription-refresh-all";
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
   const compact = subscriptions.length === 0;
   const toggleLabel = t(collapsed ? "subscription.expand" : "subscription.collapse");
   return (

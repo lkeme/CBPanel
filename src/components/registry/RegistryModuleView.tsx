@@ -46,7 +46,7 @@ import { RegistryListShell } from "./RegistryModuleShell";
 import { proxyHaystack, statHaystack, trashHaystack } from "./registrySearch";
 import { RegistrySummaryStrip } from "./RegistrySummaryStrip";
 
-const PROXY_PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+const PROXY_PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
 const PROXY_PAGE_SIZE_DEFAULT = PROXY_PAGE_SIZE_OPTIONS[0];
 
 const RuntimeCheckContent = lazy(() =>
